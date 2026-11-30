@@ -52,6 +52,14 @@ The Dot runs emOS, a small Linux that replaces Fire OS. The program on it is one
 
 If you want the Dot as a Home Assistant voice satellite, use [EchoMuse](https://github.com/wilbowes/EchoMuse) instead.
 
+## Later: tools
+
+This version talks and remembers. A later one, written up separately and not started until this one works end to end, would let the Dot do a fixed list of things when you ask. The model does not send the mail or place the call itself. It asks the program on the Dot to run one named tool. The Dot checks the request. Before it sends a message or dials, it reads the action back and waits for a yes.
+
+The first set named for that version is email, contacts, calendar, a web lookup, notes and reminders, changing the Dot's own settings by voice, and calling. Calling means an internet call through a voice provider, such as “Call Mom,” after the contact is confirmed. The Dot cannot do a phone's carrier Wi-Fi calling. It has no SIM.
+
+After that first set, the same pattern could cover texts, announcements between Dots, voicemail, lights and locks, timers and lists, weather, a short news brief, and music. Spending money waits until confirmation and limits exist. None of this needs new hardware, and none of it changes the version described above.
+
 ## License
 
 openDot is [MIT](LICENSE). It is based on [EchoMuse](https://github.com/wilbowes/EchoMuse) by Wil Bowes, which is also MIT. EchoMuse's license notices, and the licenses of bundled third-party pieces, stay with this project.
