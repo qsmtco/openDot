@@ -1,12 +1,14 @@
 package server
 
 import (
-	"golang.org/x/sys/unix"
+	"errors"
 	"log"
 	"math"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	internalLed "github.com/wilbowes/EchoMuse/internal/bindings/led"
 	"github.com/wilbowes/EchoMuse/pkg/board"
@@ -318,6 +320,25 @@ func (s *Server) SetLinkDown(down bool) {
 // LinkDown reports whether the device is without a controller session.
 func (s *Server) LinkDown() bool {
 	return s.linkDown.Load()
+}
+
+// PaintSolid paints every LED one colour. It uses the ring the server
+// already owns. A nil ring (hardware not up yet) returns an error.
+func (s *Server) PaintSolid(r, g, b uint8) error {
+	lc := s.gatedLED()
+	if lc == nil {
+		return errors.New("led ring not ready")
+	}
+	n, err := lc.GetNumLEDs()
+	if err != nil {
+		return err
+	}
+	leds := make([]led.Led, n)
+	for i := 0; i < n; i++ {
+		leds[i].ID = i
+		leds[i].SetColor(r, g, b)
+	}
+	return lc.SetLEDs(leds...)
 }
 
 func clearLeds(ledController led.Controller) {
