@@ -34,8 +34,10 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/config"
 	"github.com/wilbowes/EchoMuse/internal/cue"
 	"github.com/wilbowes/EchoMuse/internal/listen"
+	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/platform"
 	"github.com/wilbowes/EchoMuse/internal/server"
+	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/wakeword"
 	"github.com/wilbowes/EchoMuse/internal/wakeword/shadow"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
@@ -143,29 +145,23 @@ func main() {
 	// speaker, rather than exiting into start_server.sh's rollback: no "mic"
 	// capability, listen_state degraded with the reason, and the controller
 	// starts no turn from the button (em_button.NO_MIC).
+	var microphone *mic.PcmMicrophone
 	var micIn pkgmic.Microphone
-	var micSub pkgmic.Subscribable
-	if microphone, err := mic.NewMicrophone(); err != nil {
+	if m, err := mic.NewMicrophone(); err != nil {
 		log.Printf("[mic] %v — running without microphones", err)
 		client.SetMicUnavailable("no microphone this firmware can read — speaker only")
 	} else {
-		micIn, micSub = microphone, microphone
+		microphone = m
+		micIn = m
 	}
 
-	// AEC canceller — far end fed by the speaker's echo tap, near end run
-	// by the data client on the mono mic stream. Starts disabled; armed by
-	// applyAecConfig from env defaults below and on every config push.
-	mics := board.CurrentLayout().Mics
-	canceller := aec.NewFrame(mics.NumMics(), mics.AECFrame)
-	// Before the speaker exists: its write loop feeds the de-aliasing ring
-	// from the first period, on the side the loopback carries (#273).
-	canceller.SetRefSide(mics.EchoRefSide)
-
+	// The turn path does not run acoustic echo cancellation: capture is
+	// stopped while a reply is playing, so the buffer does not contain it.
 	// The level tap drives the energy-reactive LED ring ("meter" pattern).
 	// The Server doesn't exist yet when the speaker starts its pump loop,
 	// so the tap goes through an atomic pointer armed just below.
 	var srvPtr atomic.Pointer[server.Server]
-	pcmSpeaker, err := speaker.NewPcmSpeaker(canceller.WriteFar, func(rms float64) {
+	pcmSpeaker, err := speaker.NewPcmSpeaker(nil, func(rms float64) {
 		if srv := srvPtr.Load(); srv != nil {
 			srv.SetAudioLevel(rms)
 		}
@@ -185,13 +181,6 @@ func main() {
 	}
 
 	buttonController.SetVolumeCallback(func(direction string) {
-		// Inert without a controller: nothing is playing to be louder or
-		// quieter, and showing the arc would acknowledge a device that
-		// cannot act. The mute button stays live — see Server.SetLinkDown.
-		if s.LinkDown() {
-			log.Println("[cmd] volume button ignored — no controller session")
-			return
-		}
 		changed := false
 		if direction == "up" {
 			changed = s.VolumeStepUp()
@@ -213,604 +202,55 @@ func main() {
 		s.MuteToggle()
 	})
 
-	ctx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 
-	dataClient := client.NewDataClient(deviceID, micSub, pcmSpeaker, canceller)
-	canceller.SetStatePath(aec.DefaultStatePath) // saved echo path: loaded on the hardware reference
-	aec.RemoveLegacyState()
-	applyAecConfig(canceller, dataClient) // arm from env defaults before any config push
+	// Volume is applied in software by the speaker. SeedVolume honours the
+	// first call, so this is the level from the config file, or 100 when
+	// the file has no level.
+	s.SetVolumeApply(pcmSpeaker.SetVolume)
+	s.SeedVolume(opendotcfg.Volume())
 
-	// Direction callback — update LED ring to show estimated source angle
-	dataClient.OnDirectionChanged(func(angle float64) {
-		s.SetDirectionLEDs(angle)
-	})
-	controlClient := client.NewControlClient(
-		deviceID,
-		func(leds []led.Led, listening *bool) {
-			// A raw frame from the controller supersedes any running
-			// device-local animation — stop it so its next tick can't
-			// paint over this frame.
-			s.StopAnim()
-			s.SetLEDs(leds, listening)
-		},
-		func(lockMic bool) {
-			if s.IsMuted() {
-				// Mute is device-sovereign — the physical button cannot be
-				// overridden remotely. Refuse the controller's mic_start.
-				log.Println("[cmd] mic_start from controller rejected — device is muted")
-				return
-			}
-			// Under private listening the wake stream belongs to the device
-			// (see the mic_stop callback), so a button turn's lock_mic must
-			// REPLACE it rather than being refused as "already active".
-			if lockMic && dataClient.ListenState() != client.ListenStream &&
-				!dataClient.TurnStreamActive() {
-				dataClient.StopMic()
-			}
-			dataClient.StartMic(lockMic)
-		},
-		func() {
-			// Under private listening the wake stream sends nothing, and it
-			// is what hears a barge-in over the reply, so the controller's
-			// mic_stop ends a button or follow-up turn but never the local
-			// listening. A turn's end hands straight back to it.
-			//
-			// Nor does it touch a SESSION: those end only by id
-			// (listen_close). mic_stop carries none, so one crossing a
-			// barge-in's oww_wake on the wire would close the new session
-			// the controller is about to take.
-			if dataClient.ListenState() != client.ListenStream {
-				if dataClient.TurnStreamActive() {
-					dataClient.StopMic()
-					if !s.IsMuted() {
-						dataClient.StartMic(false)
+	// No controller and no data client. The voice loop captures on the
+	// device and posts to the configured endpoint. Memory and the settings
+	// page are not linked here: an empty config takes the voice defaults,
+	// and a present /data/opendot/config.json is read by opendotcfg.Current.
+	if microphone != nil {
+		go turn.Run(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, nil, nil)
+	} else {
+		go func() {
+			t := time.NewTicker(200 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if err := s.PaintSolid(180, 0, 0); err == nil {
+						return
 					}
 				}
-				return
 			}
-			dataClient.StopMic()
-		},
-	)
+		}()
+	}
 
-	// Private-listening sessions (docs/listening.md). The gate ignores any id
-	// that is not the open session, so a late message cannot touch a new one.
-	controlClient.OnListen(func(kind string, session uint32) {
-		switch kind {
-		case "listen_ack":
-			// The wake sound waits for the ack: it means this Echo won
-			// arbitration and has something to talk to, so one that cedes
-			// (or has no HA) stays silent. Costs one RTT against playing it
-			// at the crossing.
-			if dataClient.AckListen(session) {
-				playWakeCue(pcmSpeaker)
-			}
-		case "listen_close":
-			// A session the controller closes before confirming a duck is a
-			// wake it did not take (ceded, or refused): un-duck the music.
-			localDuck.Cancel()
-			if dataClient.CloseListen(session) {
-				log.Printf("[listen] session %d closed by the controller", session)
-			}
-		}
-	})
-	// A turn the device ended itself (no speech) hands back to the wake
-	// stream here: nothing else will, under private listening. In stream
-	// mode the controller restarts the stream itself, as it always has.
-	dataClient.OnTurnEnded(func() {
-		if s.IsMuted() || dataClient.ListenState() == client.ListenStream {
-			return
-		}
-		log.Println("[data] turn ended on the device — back to the wake stream")
-		dataClient.StartMic(false)
-	})
-	dataClient.OnListenEnd(func(e listen.End) {
-		localDuck.Cancel()
-		controlClient.SendListenEnd(e.Session, string(e.Reason))
-	})
-
-	// Device-rendered ring animations (led_anim) — the animation engine
-	// runs on the device's own ticker, immune to controller/WiFi jitter.
-	controlClient.OnLEDAnim(func(raw json.RawMessage) {
-		var spec server.AnimSpec
-		if err := json.Unmarshal(raw, &spec); err != nil {
-			log.Printf("[cmd] bad led_anim spec: %v", err)
-			return
-		}
-		s.StartAnim(spec)
-	})
-
-	// BLE proxy scanner — passive scan over /dev/stpbt, batches forwarded to
-	// the controller on the DATA plane where the controller can read them
-	// there, and on the control plane otherwise (#404). Armed from env
-	// defaults here and toggled live on config push (bleProxyEnabled,
-	// applyBleConfig).
-	//
-	// The plane is chosen per batch rather than once at registration: the
-	// control connection can drop and re-register against a different
-	// controller without this callback being rebuilt, and a stale choice
-	// would either strand the adverts or put them back on the liveness
-	// channel. It is two map reads on a path that runs a few times a second.
-	bleScanner := bluetooth.NewScanner(func(batch []bluetooth.Advert) {
-		if controlClient.HasFeature(client.FeatureBleAdvertsData) {
-			payload, err := json.Marshal(map[string]interface{}{"adverts": batch})
-			if err != nil {
-				log.Printf("[cmd] ble adverts: marshal failed: %v", err)
-				return
-			}
-			// Dropped rather than falling back: see DataClient.SendBleAdverts.
-			dataClient.SendBleAdverts(payload)
-			return
-		}
-		controlClient.SendBleAdverts(batch)
-	})
-	// Connections for Home Assistant's active proxy (#656). Every Dot reports
-	// the same public Bluetooth address, so links use a random static one
-	// derived from the serial. The bridge speaks only to a controller that
-	// announced ble_connect; to any other, results would be frames it ignores.
-	bleScanner.Conns().SetOwnAddress(bluetooth.StaticRandomAddr(deviceID))
-	bleBridge := bluetooth.NewBridge(bleScanner.Conns(), func(msg []byte) {
-		if controlClient.HasFeature(client.FeatureBleConnect) {
-			dataClient.SendBleGatt(msg)
-		}
-	})
-	dataClient.OnBleGatt(func(msg []byte) {
-		if controlClient.HasFeature(client.FeatureBleConnect) {
-			bleBridge.Handle(msg)
-		}
-	})
-	applyBleConfig(bleScanner, bleBridge)
-
-	// The BLE scan costs this device's WiFi dearly (see Scanner.Yield), so it
-	// stops whenever the link carries something that cannot wait: the user's
-	// words going up (a button turn, or a private-listening session), a reply
-	// coming down, or a shell session (the console, OTA and asset pushes).
-	// Polled rather than signalled at each edge: the answer is recomputed from
-	// live state every tick, so no missed "done" can leave the proxy silent.
-	// Music gets bursts rather than a yield (bluetooth.MusicDuty).
-	go func() {
-		t := time.NewTicker(100 * time.Millisecond)
-		defer t.Stop()
-		duty := bluetooth.NewMusicDuty()
-		bleScanner.SetMusicDuty(duty)
-		for now := range t.C {
-			// Synced music (Sendspin) is music too: it streams for hours
-			// and has its own buffer, so it gets the same bursts.
-			ssOn, ssLead := sendspinMusic()
-			music := duty.Yield(now, pcmSpeaker.MusicArriving() || ssOn,
-				max(pcmSpeaker.MusicLead(), ssLead))
-			sendspinPoll(pcmSpeaker)
-			bleScanner.Yield(music ||
-				dataClient.TurnStreamActive() ||
-				dataClient.ListenOpen() ||
-				pcmSpeaker.VoiceArriving() ||
-				controlClient.ShellActive())
-		}
-	}()
-
-	// A 7 s hold of the action button asks to pair, unless the Echo is on
-	// the encrypted link (client/pairing.go, #841). The white flash says the
-	// hold registered: on a connected device nothing else changes on the
-	// ring until an admin approves.
-	pairHold := client.NewPairHold(controlClient.PairingNeeded, func() {
-		s.Flash(150, 150, 150, 400*time.Millisecond)
-		controlClient.StartPairing()
-	})
-
-	// Button events — forward to controller via control plane
 	_, err = buttonController.SubscribeToButton(func(event pkgbuttons.ButtonClickEvent) {
 		log.Printf("Button event: clickType=%d down=%v", event.ClickType, event.Down)
-		// Ahead of the link-down gate: a device that cannot connect is the one
-		// that most needs to ask. The release ending a pairing hold is not
-		// forwarded, so it does not also reach HA as a long press.
-		if event.ClickType == pkgbuttons.DotClick && pairHold.Event(event.Down) {
-			log.Println("[cmd] action button release ended a pairing hold — not forwarded")
+		if event.ClickType != pkgbuttons.DotClick || event.Down {
 			return
 		}
-		// Inert without a controller session: the dot cannot start a turn
-		// with nothing to send it to, and the ring flash CancelVolumeDisplay
-		// produces would acknowledge a press that achieves nothing. Dropped
-		// here rather than at the binding — the binding is the portable
-		// hardware layer and knows nothing about sessions.
-		if s.LinkDown() {
-			log.Println("[cmd] action button ignored — no controller session")
-			return
-		}
-		// Muted presses are FORWARDED, with the mute state attached, and the
-		// controller decides what the gesture is allowed to do. Dropping them
-		// here was right while the dot button meant only "start a voice turn";
-		// it became wrong when a hold started firing an HA event, because a
-		// hold bound to something unrelated to speech then stopped working
-		// whenever the mic was muted.
-		//
-		// This does not weaken mute. The mic_start rejection above is what
-		// makes mute sovereign — the controller cannot open the mic while
-		// muted however it reads this event, and the ADC is muted in hardware
-		// regardless.
-		event.Muted = s.IsMuted()
-		// A press outranks the volume arc: adjusting volume and immediately
-		// pressing the button used to leave the arc holding the ring for the
-		// rest of its 2s window, with nothing showing that the device had
-		// started listening. Release, not press, so it lines up with the
-		// event the controller actually starts a turn on.
-		if event.ClickType == pkgbuttons.DotClick && !event.Down {
-			s.CancelVolumeDisplay()
-		}
-		controlClient.SendButton(event)
+		s.CancelVolumeDisplay()
+		turn.Trigger(ctx)
 	})
 	if err != nil {
 		log.Fatalf("Button subscription failed: %v", err)
 	}
 
-	// Disconnected — orange pulse
-	//
-	// pulseKind is what the ring is CURRENTLY showing, and restarting a pulse
-	// that is already running is the bug it exists to prevent. OnDisconnected
-	// fires once per reconnect-loop iteration, not once per disconnection —
-	// so every retry used to cancel the goroutine mid-cycle and start a new
-	// one from phase zero, which is mid-brightness and rising. The ring ran
-	// roughly two smooth cycles and then hard-cut back to the middle, at an
-	// interval that is not a multiple of the pulse period, so the jump landed
-	// somewhere different each time. Reported as "like a poorly repeating
-	// gif" and it is exactly that: a loop being restarted, not a loop.
-	var (
-		pulseCancel context.CancelFunc
-		pulseKind   string
-	)
-	// Watch the ambient light sensor for step changes (a lamp switching on)
-	// and report them immediately; the steady-state value rides the ~30s
-	// stats tick. No-ops on a device without the sensor.
-	//
-	// Started here rather than earlier because it captures controlClient,
-	// which does not exist until above — and the amd64 build cannot catch
-	// that, since this package is excluded from it by build constraints
-	// (mic/speaker are ARM-only). Only compile.sh compiles this file.
-	go als.Watch(ctx, func(lux int) {
-		controlClient.SendAmbientLight(lux)
-	})
-
-	// Headphone jack. BOTH directions need work from us, and so does the
-	// state the device booted into — accdet acts only on a transition, and
-	// Init leaves the internal amp on regardless of what is plugged in.
-	// SetJackRouting owns the whole mapping (issue #80 for the removal half,
-	// measured against a stock Dot 2026-09-03 for the rest).
 	go jack.Watch(ctx, func(inserted bool) {
 		pcmSpeaker.SetJackRouting(inserted)
 	})
-	// Android's audio HAL rewrites the codec on every mediaserver restart —
-	// roughly once a minute with a plug inserted — so applying the routing on
-	// the jack edge alone holds for about a minute and then the jack goes
-	// quiet again. Measured 2026-09-03. Nothing can stop mediaserver (the
-	// framework crash-loops without it), so the routing is reconciled instead.
 	go pcmSpeaker.WatchJackRouting(ctx)
 
-	controlClient.OnDisconnected(func() {
-		// A Bluetooth link's results have nowhere to go now, and a
-		// controller that comes back starts from no links.
-		bleBridge.DropAll()
-		// The controller's duck went with the link: it will not send
-		// `duck off` for that turn, so the local duck must not wait for it.
-		localDuck.Reset()
-		// Stop any device-local animation: the controller that owned it is
-		// gone, and the pulse below would otherwise fight its ticker. Safe to
-		// repeat — StopAnim only bumps the animator generation, and the pulse
-		// paints through SetLEDs rather than the animator, so it is not what
-		// this cancels.
-		s.StopAnim()
-		if pulseKind == "orange" {
-			return // already pulsing; restarting is what breaks the cycle
-		}
-		if pulseCancel != nil {
-			pulseCancel()
-		}
-		pulseCtx, cancel := context.WithCancel(ctx)
-		pulseCancel = cancel
-		pulseKind = "orange"
-		// Ring belongs to the link state from here, and the action/volume
-		// buttons go inert. Set BEFORE the pulse starts, or its first frames
-		// are swallowed by the mute suppression on a muted device.
-		s.SetLinkDown(true)
-		sendspinLinkDown(pcmSpeaker)
-		go pulseOrange(pulseCtx, s)
-	})
-
-	// Pending approval — slow white pulse
-	controlClient.OnPending(func() {
-		if pulseKind == "white" {
-			return
-		}
-		if pulseCancel != nil {
-			pulseCancel()
-		}
-		pulseCtx, cancel := context.WithCancel(ctx)
-		pulseCancel = cancel
-		pulseKind = "white"
-		// Pending approval is the same condition one step earlier: there is
-		// nothing above this device, so the white pulse owns the ring and the
-		// buttons do nothing.
-		s.SetLinkDown(true)
-		sendspinLinkDown(pcmSpeaker)
-		go pulseWhite(pulseCtx, s)
-	})
-
-	// Refused — a controller answered and would not accept this device's
-	// credentials. Orange like disconnected, since it is a link problem, but
-	// alternating odd and even LEDs, so it reads differently: this one the
-	// owner can fix, by holding the action button 7 s to pair.
-	controlClient.OnRefused(func() {
-		s.StopAnim()
-		if pulseKind == "refused" {
-			return
-		}
-		if pulseCancel != nil {
-			pulseCancel()
-		}
-		pulseCtx, cancel := context.WithCancel(ctx)
-		pulseCancel = cancel
-		pulseKind = "refused"
-		s.SetLinkDown(true)
-		sendspinLinkDown(pcmSpeaker)
-		go pulseRefused(pulseCtx, s)
-	})
-
-	// Connected — stop pulse, report current mute state, restore ring or hand
-	// back to direction arc depending on mute state.
-	controlClient.OnConnected(func() {
-		// A part opened by its old number, or not found at all, is reported
-		// once per process: it is how a kernel that names something
-		// differently is learned about from the field (#541).
-		boardReport.Do(func() {
-			if layout.Board == nil {
-				controlClient.SendLog("warn", "[board] not identified — using biscuit's layout")
-			}
-			for _, p := range layout.Problems {
-				controlClient.SendLog("warn", "[board] "+p)
-			}
-			for _, p := range pcmSpeaker.Problems() {
-				controlClient.SendLog("warn", "[board] "+p)
-			}
-		})
-		if pulseCancel != nil {
-			pulseCancel()
-			pulseCancel = nil
-		}
-		pulseKind = ""
-		// Who runs the output chain is decided by THIS controller's ack, and
-		// settled before any of its audio can arrive.
-		pcmSpeaker.SetOutputChainActive(controlClient.HasFeature(client.FeatureOutputChain))
-		// Session restored: the ring goes back to the controller, the mute
-		// ring reasserts below if it applies, and the buttons work again.
-		s.SetLinkDown(false)
-		// Always report mute state on (re)connect — the controller may have
-		// restarted and lost its record of our state. Volume is only
-		// reported once the device holds an authoritative level (seeded
-		// from config or set locally): the controller persists every
-		// volume_state into startupVolume, so reporting the boot-default
-		// level here is what used to clobber the saved volume on reboot.
-		// On a fresh boot the config push seeds the volume, and Set()'s
-		// change callback sends the report instead.
-		muted := s.IsMuted()
-		controlClient.SendMuteState(muted)
-		// The features just arrived on the ack, and a restarted controller
-		// has no record of what this device is doing — so resolve and report
-		// unconditionally.
-		syncListenState(dataClient, controlClient, true)
-		if s.VolumeSeeded() {
-			controlClient.SendVolumeState(s.VolumeLevel())
-		}
-		s.StopAnim() // fresh controller session owns the ring from here
-		if muted {
-			// Orange pulse overwrote the red ring — restore it.
-			s.RestoreMuteRing()
-		} else {
-			s.SetLEDs(allLEDs(0, 0, 0), nil)
-			s.LEDModeDirection()
-		}
-		// Send an immediate stats snapshot so the dashboard populates on
-		// (re)connect rather than waiting up to 30s for the first tick.
-		go func() {
-			st := collectStats()
-			st.Ble = bleScanner.Stats()
-			st.OwwShadow = shadowStats(dataClient)
-			st.AecRef = canceller.RefSource()
-			st.Sendspin = sendspinStatus()
-			controlClient.SendStats(st)
-		}()
-		// Deliver any unacknowledged WiFi change outcome (including the
-		// "restarted before commit" result RecoverIfPending leaves
-		// behind). Not cleared here — the controller's wifi_commit ack
-		// does that (wifi.Commit), so a result lost in transit re-sends.
-		if r := wifi.PendingResult(); r != nil {
-			controlClient.SendWifiResult(r.OK, r.SSID, r.Error)
-		}
-	})
-
-	// Config applied — apply hardware changes to the mixer, AEC params to
-	// the canceller. AEC/BLE read the merged post-Apply snapshot rather than
-	// the (partial) message so unmentioned fields keep their values.
-	controlClient.OnConfigApplied(func(msg config.ConfigMessage) {
-		applyHardwareConfig(msg)
-		s.SetRemoteVolumeArc(config.Get().RemoteVolumeArcEnabled())
-		pcmSpeaker.SetResponseGainDB(config.Get().ResponseGainDB())
-		// The merged config, not the partial message, for the reason given
-		// above. Active is re-read from the ack on every push: a reconnect
-		// can land on a controller that does not hand the chain over.
-		pcmSpeaker.SetOutputChain(config.Get().OutputChain())
-		pcmSpeaker.SetOutputChainActive(controlClient.HasFeature(client.FeatureOutputChain))
-		// startupVolume is the controller's persisted record of this
-		// device's volume (updated on every volume_state report) — restore
-		// it through the Server, not a raw tinymix write: SeedVolume keeps
-		// the recorded level in sync and only honours the first push per
-		// run, so a reconnect's config can't stomp a live volume change.
-		if msg.StartupVolume > 0 {
-			s.SeedVolume(msg.StartupVolume)
-		}
-		applyAecConfig(canceller, dataClient)
-		applyBleConfig(bleScanner, bleBridge)
-		applySendspinConfig(pcmSpeaker, controlClient, s, deviceID)
-		applyShadowConfig(dataClient, controlClient, pcmSpeaker, s)
-		syncListenState(dataClient, controlClient, false)
-	})
-
-	// Wake sound on request (#120), for wakes outside a private-listening
-	// session; the controller sends it only once the wake has won
-	// arbitration. A session's wake sound plays on its listen_ack instead.
-	controlClient.OnPlayCue(func(name string) {
-		if name != "wake" {
-			log.Printf("[cue] unknown cue %q — ignored", name)
-			return
-		}
-		playWakeCue(pcmSpeaker)
-	})
-
-	// Identify (#860): the dashboard asks which Echo this is, and the device
-	// takes the whole ring for its own fixed time.
-	controlClient.OnIdentify(s.Identify)
-
-	controlClient.OnSendspinToken(sendspinToken)
-
-	// Speaker flush — barge-in: cut buffered TTS the moment the controller
-	// hears the wake word during playback.
-	controlClient.OnSpeakerFlush(func() {
-		pcmSpeaker.Flush()
-	})
-
-	// Music flush — the user genuinely stopped or paused. A voice turn ducks
-	// instead and must never send this.
-	controlClient.OnMusicFlush(func() {
-		pcmSpeaker.FlushMusic()
-	})
-
-	// Duck — music is attenuated under a voice turn and restored at the end.
-	// The depth is read at duck time rather than latched, so a config change
-	// takes effect on the next turn without a restart.
-	controlClient.OnDuck(func(on bool) {
-		localDuck.Confirm(on)
-		if on {
-			pcmSpeaker.SetDuck(config.Get().DuckDb)
-		} else {
-			pcmSpeaker.SetDuck(0)
-		}
-	})
-
-	// Per-stream playback stats — underrun/period counts reported upstream
-	// once per completed TTS stream, persisted against the voice turn.
-	pcmSpeaker.OnStreamStats(func(st speaker.StreamStats) {
-		// How close the Echo came to hearing a barge-in over this stream.
-		// Under private listening nothing else can say: the controller
-		// hears no audio during a reply.
-		var barge map[string]interface{}
-		if sc := dataClient.ShadowScorer(); sc != nil {
-			peak, bar, frames := sc.TakeBargeWindow()
-			barge = map[string]interface{}{"peak": peak, "bar": bar, "frames": frames}
-			log.Printf("[listen] over playback: %d frames at the barge bar %.2f, peak %.3f",
-				frames, bar, peak)
-		}
-		controlClient.SendPlaybackStats(st.Periods, st.Underruns, st, barge)
-	})
-
-	// WiFi change — the executor owns the whole switch/rollback sequence
-	// (internal/wifi); the reconnect gate polls IsConnected. The outcome
-	// is sent as wifi_result with at-least-once delivery: retried on a
-	// ticker (and by the OnConnected drain above) until the controller's
-	// wifi_commit ack clears it. IsConnected can report true against a
-	// half-open TCP connection the interface bounce killed, so a single
-	// send is not enough — the very first hardware success vanished that
-	// way while the WS looked connected the whole time.
-	controlClient.OnWifiChange(func(ssid []byte, psk string) {
-		go func() {
-			wifi.Change(ssid, psk, controlClient.IsConnected)
-			for i := 0; i < 30; i++ { // ~5 min, then give up (dashboard TTL is 4)
-				r := wifi.PendingResult()
-				if r == nil {
-					return
-				}
-				if controlClient.IsConnected() {
-					controlClient.SendWifiResult(r.OK, r.SSID, r.Error)
-				}
-				time.Sleep(10 * time.Second)
-			}
-		}()
-	})
-	controlClient.OnWifiCommit(wifi.Commit)
-	controlClient.OnWifiScan(func() {
-		go func() {
-			nets, err := wifi.Scan()
-			if err != nil {
-				controlClient.SendWifiScanResult(nil, err.Error())
-				return
-			}
-			controlClient.SendWifiScanResult(nets, "")
-		}()
-	})
-
-	// Beam lock/unlock — controller locks the beamformer onto the speaker's
-	// perimeter mic at wake detection (mid-stream, no restart) and releases
-	// it at turn end. Requests are consumed by the mic streaming goroutine.
-	controlClient.OnBeamLock(func(lock bool) {
-		if lock {
-			dataClient.RequestBeamLock()
-		} else {
-			dataClient.RequestBeamUnlock()
-		}
-	})
-
-	// Mute state change — notify controller so dashboard can reflect it,
-	// and stop/restart the mic stream device-side so mute is authoritative
-	// regardless of controller state (C5 fix, 2026-07-05 review). Previously
-	// only the *controller-initiated* mic_start was refused while muted (see
-	// the mic_start callback above) — an already-running stream (e.g. the
-	// permanent OWW listening stream) kept running if mute was toggled
-	// mid-stream, so audio kept leaving the device while the ring showed
-	// red. Note this is a partial fix: it stops audio leaving the device
-	// over the network, but does not address the still-open, hardware-
-	// unverified half of C5 — whether tinymix ctls 105/106 (chip A only)
-	// actually silence the physical ADC path for ch6 and the perimeter
-	// mics on chips B–D. That requires an on-device `tinymix -D 0` full
-	// dump to confirm the sibling mute controls before touching them (see
-	// review C5 fix sequence) — deliberately not guessed at here.
-	s.SetMuteChangeCallback(func(muted bool) {
-		controlClient.SendMuteState(muted)
-		if muted {
-			// Reported as muted rather than as the stream stopping, which
-			// StopMic would otherwise record.
-			dataClient.CloseAnyListen(listen.ReasonMuted)
-			dataClient.StopMic()
-		} else {
-			// Restore the permanent OWW listening stream on unmute — no
-			// lock_mic, matching the normal idle state. If the controller
-			// also sends its own mic_start around the same time, StartMic
-			// is idempotent (ignores the call while already active).
-			dataClient.StartMic(false)
-		}
-	})
-
-	// Volume is applied in software by the speaker; the DAC stays at unity.
-	// The hardware echo reference is the bytes written to ALSA, so it is
-	// post-volume by construction and the canceller needs no scalar.
-	if pcmSpeaker != nil {
-		s.SetVolumeApply(pcmSpeaker.SetVolume)
-	}
-	// Volume change — notify controller so HA entity and dashboard reflect it.
-	// Fires on every Set() call: physical button press or future volume_set command.
-	s.SetVolumeChangeCallback(func(level int) {
-		controlClient.SendVolumeState(level)
-		sendspinVolumeChanged(level)
-	})
-
-	// Volume set from controller (HA MediaPlayerCommandRequest forwarded down).
-	// Calls Set() which applies the volume, updates LEDs, and fires the change
-	// callback above — so SendVolumeState fires automatically, closing the loop.
-	controlClient.OnVolumeSet(func(level int) {
-		s.SetVolume(level)
-	})
-
-	// Heap-profile dump on SIGUSR1 — the ~1MB/h leak hunt (2026-07-17).
-	// The device accepts no inbound connections, so instead of an HTTP pprof
-	// endpoint the profile is written to /tmp and pulled over the shell
-	// proxy: `kill -USR1 $(pidof server)` then base64 the file out. A GC
-	// runs first so the profile reflects live objects, not garbage awaiting
-	// collection. Fixed filenames (2 slots, alternating) so repeated dumps
-	// for before/after diffing can't fill /tmp.
 	usrCh := make(chan os.Signal, 1)
 	signal.Notify(usrCh, syscall.SIGUSR1)
 	go func() {
@@ -834,62 +274,6 @@ func main() {
 	}()
 
 	log.Println("Ready")
-	time.Sleep(2 * time.Second)
-
-	go func() {
-		if err := controlClient.Run(ctx, dataClient); err != nil && err != context.Canceled {
-			log.Printf("Control client stopped: %v", err)
-		}
-	}()
-
-	// Periodic stats reporter — every 30s. SendStats silently drops when
-	// the device is not connected, so this goroutine runs unconditionally.
-	// Every 10th tick (~5min) a [mem] line goes to the local log: the
-	// process RSS is growing ~1.2MB/h (measured 2026-07-16) and the Go
-	// runtime's own accounting is what distinguishes heap growth (leak —
-	// HeapAlloc climbs), fragmentation/retained-but-free memory (HeapAlloc
-	// flat, HeapSys/RSS climb), and goroutine leaks (goroutines climb).
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		tick := 0
-		// Drained only here, on this one goroutine, so LinkLoss needs no lock;
-		// the on-connect snapshot above simply leaves the fields unset.
-		var upLoss client.LinkLoss
-		for range ticker.C {
-			st := collectStats()
-			st.Ble = bleScanner.Stats()
-			st.OwwShadow = shadowStats(dataClient)
-			st.AecRef = canceller.RefSource()
-			var snaps []client.TCPSnap
-			if sn, ok := controlClient.TCPSnapshot(); ok {
-				snaps = append(snaps, sn)
-			}
-			if sn, ok := dataClient.TCPSnapshot(); ok {
-				snaps = append(snaps, sn)
-			}
-			st.TcpUpRetrans, st.TcpUpSegs = upLoss.Drain(snaps...)
-			st.Sendspin = sendspinStatus()
-			controlClient.SendStats(st)
-			if tick%10 == 0 {
-				var ms runtime.MemStats
-				runtime.ReadMemStats(&ms)
-				memLine := fmt.Sprintf("[mem] goroutines=%d heap_alloc=%dKB heap_sys=%dKB heap_idle=%dKB released=%dKB stack=%dKB rss=%dKB num_gc=%d pause_total=%dms",
-					runtime.NumGoroutine(),
-					ms.HeapAlloc/1024, ms.HeapSys/1024, ms.HeapIdle/1024,
-					ms.HeapReleased/1024, ms.StackSys/1024, selfRSSKb(),
-					ms.NumGC, ms.PauseTotalNs/1e6)
-				log.Print(memLine)
-				// Forward to the controller's device_logs too — the local
-				// /tmp/server.log is RAM-backed and dies with every reboot,
-				// and the 2026-07 leak hunt needed these lines pulled over
-				// the shell proxy by hand. One message per ~5min; SendLog
-				// silently drops while disconnected, same as SendStats.
-				controlClient.SendLog("info", memLine)
-			}
-			tick++
-		}
-	}()
 
 	// Graceful shutdown on SIGTERM/SIGINT — both the OTA restart
 	// (`kill $PPID` from the deploy shell) and start_server.sh's trap send
@@ -903,7 +287,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	sig := <-sigCh
 	log.Printf("Received %v — shutting down (muting output, amp off)", sig)
-	bleScanner.SetEnabled(false) // scan off + /dev/stpbt closed so the chip idles
+	stop()
 	// "restart", not "shutdown": this is an OTA or a supervisor restart far
 	// more often than a power-off, and restart asks the server to redial.
 	if c := sendspinPlayer(); c != nil {
