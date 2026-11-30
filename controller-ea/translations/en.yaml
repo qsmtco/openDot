@@ -1,0 +1,106 @@
+---
+configuration:
+  server_host:
+    name: Bind address
+    description: >-
+      Network address the controller listens on. Leave this as 0.0.0.0
+      to listen on all container interfaces.
+  server_port:
+    name: Device port
+    description: >-
+      The port Echo devices connect to for the control, audio and shell
+      connections. Changing it moves the port every device dials; the new
+      port is advertised over mDNS, so devices pick it up when they
+      reconnect. Change this only if something else on this host already
+      uses port 8767.
+  server_tls_port:
+    name: Encrypted device port
+    description: >-
+      The wss (TLS) port used by devices that hold pushed credentials,
+      advertised to them over the network. Change it only if another service
+      on this host already uses it — the port is meant to move, and switching
+      the listener off is not a way back: a device holding a certificate will
+      not reconnect until it is re-paired by hand.
+  server_ip:
+    name: Controller LAN IP address
+    description: >-
+      The LAN IP address of this Home Assistant host. Echo devices are told
+      to connect here, so it must be reachable from them. Leave empty to
+      detect it automatically, which is correct unless this host has more
+      than one network interface and devices are on a specific one. The
+      address in use is logged at startup.
+  mdns_name:
+    name: mDNS service name
+    description: >-
+      The name advertised on your local network as
+      <name>._emcontroller._tcp.local. Use lowercase letters, numbers, and
+      hyphens.
+  esphome_project_version:
+    name: ESPHome project version
+    description: >-
+      Version reported to Home Assistant in the device's ESPHome info.
+      Normally leave this at the default.
+  esphome_port_base:
+    name: ESPHome satellite base port
+    description: >-
+      First port used for the per-device Home Assistant satellites; Bluetooth
+      proxies use this plus 1000. The stable and Early Access add-ons default
+      to different bases so that a Home Assistant configuration entry left
+      over from one can never reach a device belonging to the other. Changing
+      this affects only devices added from now on — existing devices keep the
+      port they were given.
+  oww_model:
+    name: Wake word model
+    description: >-
+      OpenWakeWord model to use, without the _v0.1.onnx suffix.
+      For example: hey_jarvis.
+  oww_threshold:
+    name: Wake word sensitivity
+    description: >-
+      Detection threshold from 0 to 1. Lower values are more sensitive and
+      may produce more false detections. The upstream default is 0.5.
+  require_device_tls:
+    name: Require encrypted device connections
+    description: >-
+      Reject device connections unless they use TLS and have a valid
+      per-device token. Leave disabled until every device is shown as using
+      wss (TLS) in the dashboard.
+  device_approval:
+    name: Device approval policy
+    description: >-
+      strict holds new devices for administrator approval. auto immediately
+      approves new devices with a generated name.
+  debug:
+    name: Debug logging
+    description: >-
+      Log protocol-level detail for devices and the Home Assistant
+      connection. Verbose — turn it on to diagnose something, then off
+      again.
+  log_levels:
+    name: Per-area log levels
+    description: >-
+      Override the level of individual areas, as comma-separated
+      name=LEVEL pairs. For example echomuse.esphome=DEBUG,
+      aiohttp.access=INFO. Names follow the logger hierarchy, so
+      echomuse=DEBUG covers every EchoMuse area and aiohttp.access covers
+      the dashboard's own request log. Each name overrides the level set
+      above it, so this can both add detail to one area and quiet another.
+      Leave empty unless you are narrowing down a specific fault.
+  extra_ca_cert:
+    name: Private CA certificate
+    description: >-
+      Only needed if Home Assistant is served over HTTPS using your own
+      internal certificate authority. Put the CA certificate (PEM format)
+      in Home Assistant's ssl folder and enter /ssl/<filename> here.
+      Without it, fetching the spoken response fails certificate
+      verification and turns end with no audio.
+  tts_wait_timeout:
+    name: Reply wait (seconds)
+    description: >-
+      How long the controller waits for Home Assistant to start answering
+      before it gives up on the turn, in seconds. Raise it if your
+      conversation agent uses tools: such an agent legitimately needs longer
+      than 30 seconds for a real question, and a turn that is given up is
+      silent — no audio and no error, which looks like a deaf Echo. Above
+      120 is not accepted, because the ring stops showing that the Echo is
+      working at 135 seconds.
