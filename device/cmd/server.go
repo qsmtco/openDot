@@ -34,6 +34,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/config"
 	"github.com/wilbowes/EchoMuse/internal/cue"
 	"github.com/wilbowes/EchoMuse/internal/listen"
+	"github.com/wilbowes/EchoMuse/internal/memory"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/platform"
 	"github.com/wilbowes/EchoMuse/internal/server"
@@ -211,7 +212,37 @@ func main() {
 	// the file has no level.
 	s.SetVolumeApply(pcmSpeaker.SetVolume)
 	s.SeedVolume(opendotcfg.Volume())
-	setup.Bind(s.SetVolume, nil)
+	memPath := "/data/opendot/memory.json"
+	st, err := memory.Open(memPath)
+	if err != nil {
+		log.Printf("[memory] %v", err)
+		if renErr := os.Rename(memPath, memPath+".bad"); renErr != nil {
+			log.Printf("[memory] rename: %v", renErr)
+			st = nil
+		} else if st, err = memory.Open(memPath); err != nil {
+			log.Printf("[memory] reopen: %v", err)
+			st = nil
+		}
+	}
+	var asm turn.Assembler
+	var sink turn.Sink
+	if st != nil {
+		asm = memory.Assembler{Store: st, Cfg: func() (string, bool, int) {
+			f := opendotcfg.Read(opendotcfg.Path)
+			return f.System, f.MemoryOn, f.RecentTurns
+		}}
+		sink = memory.NewSink(st, func() memory.Settings {
+			f := opendotcfg.Read(opendotcfg.Path)
+			return memory.Settings{
+				Token: f.Token, MemoryOn: f.MemoryOn, CleanupOn: f.CleanupOn,
+				TranscribeURL: f.TranscribeURL, TranscribeModel: f.TranscribeModel,
+				CleanupURL: f.CleanupURL, CleanupModel: f.CleanupModel,
+			}
+		})
+		setup.Bind(s.SetVolume, st)
+	} else {
+		setup.Bind(s.SetVolume, nil)
+	}
 	go func() {
 		if err := setup.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[setup] %v", err)
@@ -223,7 +254,7 @@ func main() {
 	// page are not linked here: an empty config takes the voice defaults,
 	// and a present /data/opendot/config.json is read by opendotcfg.Current.
 	if microphone != nil {
-		go turn.Run(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, nil, nil)
+		go turn.Run(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, asm, sink)
 	} else {
 		go func() {
 			t := time.NewTicker(200 * time.Millisecond)
