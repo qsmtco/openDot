@@ -1,5 +1,5 @@
-// Package opendotcfg reads the voice loop's config file. The settings
-// server is what writes it. A missing file uses defaults and is not created.
+// Package opendotcfg is the on-device settings file. The settings server
+// is the only writer. The voice loop reads Current at the start of a turn.
 package opendotcfg
 
 import (
@@ -7,72 +7,193 @@ import (
 	"errors"
 	"os"
 
+	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/turn"
 )
 
 // Path is the on-device config file.
 const Path = "/data/opendot/config.json"
 
-type file struct {
-	Endpoint    string   `json:"endpoint"`
-	Model       string   `json:"model"`
-	Token       string   `json:"token,omitempty"`
-	Voice       string   `json:"voice"`
-	System      string   `json:"system"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	WakeModel   string   `json:"wakeModel"`
-	MemoryOn    *bool    `json:"memoryOn,omitempty"`
-	Volume      *int     `json:"volume,omitempty"`
+// DefaultSystem is the settings-page system prompt.
+const DefaultSystem = "You are a voice assistant on a small speaker. Be brief."
+
+// File is the on-disk settings document.
+type File struct {
+	Version         int      `json:"version"`
+	PinHash         string   `json:"pinHash,omitempty"`
+	Endpoint        string   `json:"endpoint"`
+	Model           string   `json:"model"`
+	Token           string   `json:"token,omitempty"`
+	Voice           string   `json:"voice"`
+	System          string   `json:"system"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	WakeModel       string   `json:"wakeModel"`
+	TranscribeURL   string   `json:"transcribeUrl"`
+	TranscribeModel string   `json:"transcribeModel"`
+	CleanupURL      string   `json:"cleanupUrl"`
+	CleanupModel    string   `json:"cleanupModel"`
+	CleanupOn       bool     `json:"cleanupOn"`
+	MemoryOn        bool     `json:"memoryOn"`
+	RecentTurns     int      `json:"recentTurns"`
+	SummaryEvery    int      `json:"summaryEvery"`
+	Volume          int      `json:"volume"`
 }
 
-// Current reads Path and returns the voice config. Empty fields take the
-// voice loop's defaults when the caller applies them; this function leaves
-// empty strings empty except MemoryOn, which defaults on.
+// Defaults is a missing file: nothing is created until the first save.
+func Defaults() File {
+	return File{
+		Version:         1,
+		Endpoint:        turn.DefaultEndpoint,
+		Model:           turn.DefaultModel,
+		System:          DefaultSystem,
+		WakeModel:       turn.DefaultWake,
+		TranscribeURL:   "https://openrouter.ai/api/v1/audio/transcriptions",
+		TranscribeModel: "openai/whisper-large-v3-turbo",
+		CleanupURL:      turn.DefaultEndpoint,
+		CleanupModel:    "google/gemini-2.5-flash-lite",
+		CleanupOn:       true,
+		MemoryOn:        true,
+		RecentTurns:     16,
+		SummaryEvery:    10,
+		Volume:          100,
+	}
+}
+
+type overlay struct {
+	Version         *int     `json:"version"`
+	PinHash         *string  `json:"pinHash"`
+	Endpoint        *string  `json:"endpoint"`
+	Model           *string  `json:"model"`
+	Token           *string  `json:"token"`
+	Voice           *string  `json:"voice"`
+	System          *string  `json:"system"`
+	Temperature     *float64 `json:"temperature"`
+	WakeModel       *string  `json:"wakeModel"`
+	TranscribeURL   *string  `json:"transcribeUrl"`
+	TranscribeModel *string  `json:"transcribeModel"`
+	CleanupURL      *string  `json:"cleanupUrl"`
+	CleanupModel    *string  `json:"cleanupModel"`
+	CleanupOn       *bool    `json:"cleanupOn"`
+	MemoryOn        *bool    `json:"memoryOn"`
+	RecentTurns     *int     `json:"recentTurns"`
+	SummaryEvery    *int     `json:"summaryEvery"`
+	Volume          *int     `json:"volume"`
+}
+
+// Read returns defaults when path is missing. It does not create the file.
+func Read(path string) File {
+	f := Defaults()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return f
+	}
+	var o overlay
+	if json.Unmarshal(b, &o) != nil {
+		return f
+	}
+	apply(&f, o)
+	return f
+}
+
+func apply(f *File, o overlay) {
+	if o.Version != nil {
+		f.Version = *o.Version
+	}
+	if o.PinHash != nil {
+		f.PinHash = *o.PinHash
+	}
+	if o.Endpoint != nil {
+		f.Endpoint = *o.Endpoint
+	}
+	if o.Model != nil {
+		f.Model = *o.Model
+	}
+	if o.Token != nil {
+		f.Token = *o.Token
+	}
+	if o.Voice != nil {
+		f.Voice = *o.Voice
+	}
+	if o.System != nil {
+		f.System = *o.System
+	}
+	if o.Temperature != nil {
+		f.Temperature = o.Temperature
+	}
+	if o.WakeModel != nil {
+		f.WakeModel = *o.WakeModel
+	}
+	if o.TranscribeURL != nil {
+		f.TranscribeURL = *o.TranscribeURL
+	}
+	if o.TranscribeModel != nil {
+		f.TranscribeModel = *o.TranscribeModel
+	}
+	if o.CleanupURL != nil {
+		f.CleanupURL = *o.CleanupURL
+	}
+	if o.CleanupModel != nil {
+		f.CleanupModel = *o.CleanupModel
+	}
+	if o.CleanupOn != nil {
+		f.CleanupOn = *o.CleanupOn
+	}
+	if o.MemoryOn != nil {
+		f.MemoryOn = *o.MemoryOn
+	}
+	if o.RecentTurns != nil {
+		f.RecentTurns = *o.RecentTurns
+	}
+	if o.SummaryEvery != nil {
+		f.SummaryEvery = *o.SummaryEvery
+	}
+	if o.Volume != nil {
+		f.Volume = *o.Volume
+	}
+}
+
+// Save writes path atomically at mode 0600. The parent directory is created
+// by atomicfile.
+func Save(path string, f File) error {
+	if f.Version == 0 {
+		f.Version = 1
+	}
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return atomicfile.Write(path, b, 0o600)
+}
+
+// Current reads Path for the voice loop.
 func Current() turn.Config { return Load(Path) }
 
-// Load reads path. A missing file is the default config, not an error.
+// Load reads path into the voice-loop config. A missing file uses defaults.
 func Load(path string) turn.Config {
-	cfg := turn.Config{MemoryOn: true}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return cfg
-		}
-		return cfg
-	}
-	var f file
-	if json.Unmarshal(b, &f) != nil {
-		return cfg
-	}
-	cfg.Endpoint = f.Endpoint
-	cfg.Model = f.Model
-	cfg.Token = f.Token
-	cfg.Voice = f.Voice
-	cfg.System = f.System
-	cfg.Temperature = f.Temperature
-	cfg.WakeModel = f.WakeModel
-	if f.MemoryOn != nil {
-		cfg.MemoryOn = *f.MemoryOn
-	}
-	return cfg
+	return Read(path).AsTurn()
 }
 
-// Volume is the saved playback level, or 100 when the file or the field is
-// absent. The voice spec seeds the speaker with this, or with volumeBoot
-// when the file has no level.
-func Volume() int { return VolumeAt(Path) }
+// AsTurn is the subset the turn loop reads.
+func (f File) AsTurn() turn.Config {
+	return turn.Config{
+		Endpoint:    f.Endpoint,
+		Model:       f.Model,
+		Token:       f.Token,
+		Voice:       f.Voice,
+		System:      f.System,
+		Temperature: f.Temperature,
+		WakeModel:   f.WakeModel,
+		MemoryOn:    f.MemoryOn,
+	}
+}
 
-// VolumeAt is Volume for an explicit path.
+// VolumeAt is the saved level, or 100 when the file or the field is absent.
 func VolumeAt(path string) int {
-	b, err := os.ReadFile(path)
-	if err != nil {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return 100
 	}
-	var f file
-	if json.Unmarshal(b, &f) != nil || f.Volume == nil {
-		return 100
-	}
-	v := *f.Volume
+	v := Read(path).Volume
 	if v < 0 {
 		return 0
 	}
@@ -81,3 +202,6 @@ func VolumeAt(path string) int {
 	}
 	return v
 }
+
+// Volume reads Path.
+func Volume() int { return VolumeAt(Path) }

@@ -37,6 +37,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/platform"
 	"github.com/wilbowes/EchoMuse/internal/server"
+	"github.com/wilbowes/EchoMuse/internal/setup"
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/wakeword"
 	"github.com/wilbowes/EchoMuse/internal/wakeword/shadow"
@@ -210,6 +211,12 @@ func main() {
 	// the file has no level.
 	s.SetVolumeApply(pcmSpeaker.SetVolume)
 	s.SeedVolume(opendotcfg.Volume())
+	setup.Bind(s.SetVolume, nil)
+	go func() {
+		if err := setup.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[setup] %v", err)
+		}
+	}()
 
 	// No controller and no data client. The voice loop captures on the
 	// device and posts to the configured endpoint. Memory and the settings
@@ -240,6 +247,10 @@ func main() {
 			return
 		}
 		s.CancelVolumeDisplay()
+		if setup.Active() {
+			setup.Rearm()
+			return
+		}
 		turn.Trigger(ctx)
 	})
 	if err != nil {

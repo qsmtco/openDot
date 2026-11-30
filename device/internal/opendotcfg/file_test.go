@@ -19,8 +19,11 @@ func TestMissingFileUsesDefaults(t *testing.T) {
 		// endpoint is what Run fills. This test only checks the file seam.
 		return got
 	}()
-	if filled.Endpoint != "" || filled.Model != "" {
-		t.Fatal("missing file should not invent an endpoint string; Run fills defaults")
+	if filled.Endpoint != turn.DefaultEndpoint || filled.Model != turn.DefaultModel {
+		t.Fatalf("missing file defaults: %+v", filled)
+	}
+	if filled.System != DefaultSystem {
+		t.Fatalf("system %q", filled.System)
 	}
 	if VolumeAt(filepath.Join(t.TempDir(), "nope.json")) != 100 {
 		t.Fatal("volume")

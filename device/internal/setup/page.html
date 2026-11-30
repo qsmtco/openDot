@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openDot</title>
+<style>
+body{margin:16px;font:18px/1.45 sans-serif;color:#111}
+main{max-width:40rem}
+input,button,select,textarea{min-height:36px;width:100%;font:inherit;margin:6px 0;box-sizing:border-box}
+textarea{min-height:8rem}
+label{display:block;margin-top:12px}
+button{cursor:pointer}
+.warn{background:#fff4d6;padding:8px}
+footer{margin-top:24px;color:#444}
+</style>
+</head>
+<body>
+<main>
+{{if .Setup}}
+<h1>Join Wi-Fi</h1>
+<p>Choose the home network. This setup network has no internet.</p>
+{{range .Networks}}
+<form method="post" action="/wifi">
+<input type="hidden" name="ssid_hex" value="{{.SSIDHex}}">
+<button class="row" type="submit">{{.SSID}}</button>
+</form>
+{{end}}
+{{if .ScanErr}}<p class="warn">{{.ScanErr}}</p>{{end}}
+<h2>Other network</h2>
+<form method="post" action="/wifi">
+<label>Name<input name="ssid" autocomplete="off"></label>
+<label>Password<input name="psk" type="password"></label>
+<button type="submit">Join</button>
+</form>
+{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+<footer>If this page did not open by itself, go to http://192.168.4.1/</footer>
+{{else if .SetPIN}}
+<h1>Set a PIN</h1>
+<p>The PIN is sent without encryption on this network.</p>
+<form method="post" action="/pin">
+<label>PIN<input name="pin" type="password" required></label>
+<label>PIN again<input name="pin2" type="password" required></label>
+<button type="submit">Save PIN</button>
+</form>
+{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+{{else if .AskPIN}}
+<h1>PIN</h1>
+<p>The PIN is sent without encryption on this network.</p>
+<form method="post" action="/pin">
+<label>PIN<input name="pin" type="password" required></label>
+<button type="submit">Unlock</button>
+</form>
+{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+{{else}}
+<h1>openDot</h1>
+<section>
+<h2>Connection</h2>
+<p>{{.IP}}</p>
+<form method="post" action="/wifi">
+<label>Network hex<input name="ssid_hex" autocomplete="off"></label>
+<label>Or name<input name="ssid" autocomplete="off"></label>
+<label>Password<input name="psk" type="password"></label>
+<button type="submit">Join</button>
+</form>
+<form method="post" action="/wifi/forget">
+<button type="submit">Forget Wi-Fi</button>
+</form>
+{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+</section>
+<section>
+<h2>Provider</h2>
+{{if .ModelWarn}}<p class="warn">{{.ModelWarn}}</p>{{end}}
+{{if .TranscribeWarn}}<p class="warn">{{.TranscribeWarn}}</p>{{end}}
+<form method="post" action="/settings">
+<label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
+<label>Model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
+<datalist id="models">{{range .Models}}<option value="{{.}}">{{end}}</datalist>
+<label>Token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{end}}" autocomplete="off"></label>
+<label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
+<label>System<textarea name="system">{{.Cfg.System}}</textarea></label>
+<button type="submit" name="reset_system" value="1">Reset</button>
+<label>Temperature<input name="temperature" value="{{.Temp}}"></label>
+</section>
+<section>
+<h2>Memory</h2>
+<label><input type="checkbox" name="memoryOn" value="1" style="width:auto;min-height:36px" {{if .Cfg.MemoryOn}}checked{{end}}> Memory on</label>
+<p>{{.MemBytes}} bytes, {{.MemTurns}} turns</p>
+</section>
+<details>
+<summary>Advanced</summary>
+<label>Transcribe URL<input name="transcribeUrl" value="{{.Cfg.TranscribeURL}}"></label>
+<label>Transcribe model<input name="transcribeModel" value="{{.Cfg.TranscribeModel}}"></label>
+<label>Cleanup URL<input name="cleanupUrl" value="{{.Cfg.CleanupURL}}"></label>
+<label>Cleanup model<input name="cleanupModel" value="{{.Cfg.CleanupModel}}"></label>
+<label><input type="checkbox" name="cleanupOn" value="1" style="width:auto;min-height:36px" {{if .Cfg.CleanupOn}}checked{{end}}> Transcript cleanup</label>
+<label>Recent turns<input name="recentTurns" value="{{.Cfg.RecentTurns}}"></label>
+<label>Summary every<input name="summaryEvery" value="{{.Cfg.SummaryEvery}}"></label>
+</details>
+<section>
+<h2>Device</h2>
+<label>Wake word
+<select name="wakeModel">
+{{range .Wake}}<option value="{{.ID}}" {{if .Selected}}selected{{end}}>{{.ID}}</option>{{end}}
+</select>
+</label>
+<label>Volume<input name="volume" value="{{.Cfg.Volume}}"></label>
+<button type="submit">Save</button>
+</form>
+<form method="get" action="/memory/export"><button type="submit">Export memory</button></form>
+<form method="post" action="/memory/import" enctype="multipart/form-data">
+<label>Import<input type="file" name="file"></label>
+<button type="submit">Import memory</button>
+</form>
+<form method="post" action="/memory/clear">
+<input type="hidden" name="confirm" value="clear">
+<button type="submit">Clear memory</button>
+</form>
+<form method="post" action="/reset">
+<p>Factory reset deletes Wi-Fi, the token, settings, and memory.</p>
+<input type="hidden" name="confirm" value="factory">
+<button type="submit">Factory reset</button>
+</form>
+</section>
+{{end}}
+</main>
+</body>
+</html>
