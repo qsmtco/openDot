@@ -129,11 +129,12 @@ func main() {
 	// (#541). A part found by its old number instead of by name says so here.
 	var boardReport sync.Once
 	layout := board.CurrentLayout()
-	if layout.Board == nil {
-		log.Printf("[board] not identified — using biscuit's layout")
-	} else {
-		log.Printf("[board] %s", layout.Board.ID)
+	b := board.Current()
+	if b == nil || b.ID != "biscuit" {
+		log.Printf("[board] %s: openDot runs only on an Echo Dot 2nd Gen (RS03QR)", board.IDOf(b))
+		os.Exit(1)
 	}
+	log.Printf("[board] %s", b.ID)
 	for _, n := range layout.Notes {
 		log.Printf("[board] %s", n)
 	}
