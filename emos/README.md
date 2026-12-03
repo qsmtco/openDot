@@ -685,8 +685,7 @@ reparent to init and nobody else collects them), respawns with backoff, and on
   than one still retrying slowly.
 - `req` means "must exist or give up, reported once"; `after` means "wait for
   this and keep waiting". EchoMuse uses both: it is absent on a device where it
-  is not installed, and it waits on `/run/net-up` so the boot ring has finished
-  before the firmware claims the same twelve LEDs.
+  is not installed, and the daemon waits on `/run/daemon-go`, which init creates after the boot ring is released, both when wlan0 has an address and when the device has entered setup mode.
 - EchoMuse is started through `start_server.sh`, not directly, because that
   script owns the A/B slot symlink and fast-exit backoff the OTA system depends
   on. Starting the binary would silently bypass firmware rollback.

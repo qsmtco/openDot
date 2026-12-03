@@ -2424,10 +2424,10 @@ static int wmt_bringup(const char *patch_dir, int radar)
  * way to report it except over a cable. Same lesson as console.pw: anything
  * on /data belongs to whoever wrote it last, not to us.
  *
- * emOS therefore keeps its own file in a namespace nothing else writes, and
- * falls back to Android's only when it has none of its own -- which is a
- * device that crossed over from a FireOS install and has not been told its
- * network yet. */
+ * emOS therefore keeps its own file in a namespace nothing else writes.
+ * Android's wpa_supplicant.conf is not a network for this device: a leftover
+ * FireOS file must not skip setup or join Amazon's old network.
+ */
 #define EMOS_WPA_CONF    "/data/emos/wpa.conf"
 #define ANDROID_WPA_CONF "/data/misc/wifi/wpa_supplicant.conf"
 
@@ -2435,8 +2435,6 @@ static const char *wpa_conf(void)
 {
     if (access(EMOS_WPA_CONF, R_OK) == 0)
         return EMOS_WPA_CONF;
-    if (access(ANDROID_WPA_CONF, R_OK) == 0)
-        return ANDROID_WPA_CONF;
     return NULL;
 }
 
@@ -2566,8 +2564,107 @@ static void sdio_bt_bringup(void)
 
 #define UDHCPC_SCRIPT "/tmp/udhcpc.sh"
 
-/* 24 turns of a 5s loop = two minutes. */
+/* 24 turns of a 5s loop = two minutes. Kept for the old no-carrier log.
+ * openDot does not sit on that red ring: a wrong passphrase is 9 turns
+ * (45s) and no address is 36 turns (180s), then the daemon owns the radio.
+ */
 #define WIFI_FAIL_TURNS 24
+#define AUTH_FAIL_TURNS 9
+#define NO_IP_TURNS 36
+#define SETUP_MODE_FILE "/run/setup-mode"
+#define DAEMON_GO_FILE "/run/daemon-go"
+#define JOIN_REQUEST_FILE "/run/join-requested"
+#define SETUP_REQUEST_FILE "/data/opendot/setup.requested"
+
+static void touch0644(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* 1 when init should hand wlan0 to the daemon instead of starting station. */
+static int opendot_setup_wanted(int have_conf, int requested,
+                                int auth_fails, int no_ip)
+{
+    return !have_conf || requested
+        || auth_fails >= AUTH_FAIL_TURNS
+        || no_ip >= NO_IP_TURNS;
+}
+
+static int wpa_state_is_auth_fail(const char *st)
+{
+    return st && (strcmp(st, "4WAY_HANDSHAKE") == 0
+               || strcmp(st, "GROUP_HANDSHAKE") == 0
+               || strcmp(st, "DISCONNECTED") == 0);
+}
+
+static void stop_child(pid_t *pid)
+{
+    int st;
+    if (*pid <= 0)
+        return;
+    kill(*pid, SIGTERM);
+    waitpid(*pid, &st, 0);
+    *pid = -1;
+}
+
+/* wpa_state= from `wpa_cli status`, the same field wifi.waitForAssociation
+ * reads. Empty if the cli cannot be run. */
+static void read_wpa_state(const char *cli, const char *ctrl, char *out, size_t n)
+{
+    int pfd[2];
+    char buf[1024];
+    size_t got = 0;
+    ssize_t rd;
+    pid_t pid;
+    char pflag[160];
+    char *argv[5];
+    char *envp[] = { "HOME=/", "PATH=/sbin:/system/bin:/system/xbin", NULL };
+
+    if (n)
+        out[0] = 0;
+    if (!cli || !ctrl || !n || pipe(pfd) < 0)
+        return;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        dup2(pfd[1], 1);
+        close(pfd[0]);
+        close(pfd[1]);
+        snprintf(pflag, sizeof pflag, "-p%s", ctrl);
+        argv[0] = (char *)cli;
+        argv[1] = pflag;
+        argv[2] = "-iwlan0";
+        argv[3] = "status";
+        argv[4] = NULL;
+        execve(argv[0], argv, envp);
+        _exit(127);
+    }
+    close(pfd[1]);
+    while (got + 1 < sizeof buf &&
+           (rd = read(pfd[0], buf + got, sizeof buf - 1 - got)) > 0)
+        got += (size_t)rd;
+    close(pfd[0]);
+    waitpid(pid, NULL, 0);
+    buf[got] = 0;
+    for (char *line = buf; *line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl = 0;
+        if (strncmp(line, "wpa_state=", 10) == 0) {
+            snprintf(out, n, "%s", line + 10);
+            return;
+        }
+        if (!nl)
+            break;
+        line = nl + 1;
+    }
+}
 
 static void net_main(void)
 {
@@ -2612,7 +2709,7 @@ static void net_main(void)
                                          : "system (FireOS 5)",
            sdio ? "none" : loader[0],
            sup ? sup : supps[1]);
-    char cflag[160] = "-c" ANDROID_WPA_CONF;
+    char cflag[160] = "-c" EMOS_WPA_CONF;
     char *supp[]   = { (char *)(sup ? sup : supps[1]), "-iwlan0", "-Dnl80211",
                        cflag, "-e/data/misc/wifi/entropy.bin", NULL };
     /* DHCP: Amazon's dhcpcd on FireOS 5, busybox udhcpc on FireOS 6.
@@ -2646,6 +2743,9 @@ static void net_main(void)
 
     char *dhcp_fos5[] = { "/system/bin/dhcpcd", "-ABK", "-f",
                           "/system/etc/dhcpcd/dhcpcd.conf", "wlan0", NULL };
+    /* Do not add `-x hostname:openDot` here. A flag this busybox rejects
+     * must not stay in the argv, and this tree does not ship the device
+     * applet to check `--help`. The kernel hostname stays em-<serial>. */
     char *dhcp_fos6[] = { "/sbin/udhcpc", "-B", "-f", "-i", "wlan0",
                           "-s", (char *)UDHCPC_SCRIPT, NULL };
     char **dhcp = vendor ? dhcp_fos6 : dhcp_fos5;
@@ -2751,6 +2851,7 @@ static void net_main(void)
      * exist and are not working, which is a fault worth showing. Waiting with
      * NO conf is not a fault and never turns it red -- see below. */
     int nocarrier = 0, said_fail = 0, said_noconf = 0;
+    int auth_fail_turns = 0, no_ip_turns = 0, in_setup = 0, said_setup = 0;
 
     for (;;) {
         pid_t d;
@@ -2770,21 +2871,45 @@ static void net_main(void)
             promote_good();
         }
 
-        /* No credentials yet: hold here rather than failing.
-         *
-         * This is the normal state during provisioning -- the wizard writes
-         * WiFi over the USB console AFTER emOS is already running -- so the
-         * boot waits at stage 11 until a conf appears and then carries on. A
-         * supplicant started without one just exits and respawns for ever. */
+        /* openDot: no usable station, a forget flag, or a failed join.
+         * The daemon is the only process allowed to run wpa_supplicant
+         * while /run/setup-mode exists. This loop does not start one. */
         const char *conf = wpa_conf();
-        if (!conf) {
-            if (wpa > 0) { kill(wpa, SIGTERM); wpa = -1; }
-            if (!said_noconf) {
-                said_noconf = 1;
-                netlog("no wifi conf yet (%s or %s) - waiting\n",
-                       EMOS_WPA_CONF, ANDROID_WPA_CONF);
+        int requested = access(SETUP_REQUEST_FILE, F_OK) == 0;
+        if (!in_setup && opendot_setup_wanted(conf != NULL, requested,
+                                              auth_fail_turns, no_ip_turns))
+            in_setup = 1;
+        if (in_setup) {
+            stop_child(&wpa);
+            stop_child(&dhc);
+            if (!said_setup) {
+                said_setup = 1;
+                if (!said_noconf && !conf) {
+                    said_noconf = 1;
+                    netlog("no wifi conf yet (%s)\n", EMOS_WPA_CONF);
+                }
+                led_finish();
+                touch0644(SETUP_MODE_FILE);
+                touch0644(DAEMON_GO_FILE);
+                netlog("setup mode\n");
             }
-            bootstep = 10; led_step();
+            conf = wpa_conf();
+            if (access(SETUP_MODE_FILE, F_OK) != 0
+                && access(JOIN_REQUEST_FILE, F_OK) == 0
+                && conf) {
+                unlink(JOIN_REQUEST_FILE);
+                auth_fail_turns = 0;
+                no_ip_turns = 0;
+                in_setup = 0;
+                said_setup = 0;
+                said_noconf = 0;
+            } else {
+                bootstep = 10; led_step();
+                sleep(5);
+                continue;
+            }
+        }
+        if (!conf) {
             sleep(5);
             continue;
         }
@@ -2817,9 +2942,17 @@ static void net_main(void)
              * Once, and the loop keeps trying -- it is a clue, not a halt. */
             if (++nocarrier >= WIFI_FAIL_TURNS && !said_fail) {
                 said_fail = 1;
-                netlog("no carrier after %ds with %s - giving up quietly\n",
+                netlog("no carrier after %ds with %s\n",
                        WIFI_FAIL_TURNS * 5, conf);
-                led_fail();
+            }
+            {
+                char wst[64];
+                char ctrl[128];
+                wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
+                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                if (wpa_state_is_auth_fail(wst))
+                    auth_fail_turns++;
+                no_ip_turns++;
             }
         } else {
             nudges = 0;
@@ -2829,6 +2962,8 @@ static void net_main(void)
                 dry = 0;
             } else if (has_ip("wlan0")) {
                 dry = 0;
+                auth_fail_turns = 0;
+                no_ip_turns = 0;
                 /* First address of this boot: DNS, then the clock.
                  *
                  * ntpd is CLIENT-ONLY and must stay that way — busybox ntpd
@@ -2849,6 +2984,7 @@ static void net_main(void)
                     /* Ring handed back and the network is up: services that
                      * wait on the boot completing may now start. */
                     close(open("/run/net-up", O_WRONLY | O_CREAT, 0644));
+                    touch0644(DAEMON_GO_FILE);
                     /* The boot is confirmed: the device is reachable, which
                      * is the property that makes it fixable without hands.
                      * An image on trial waits for the controller instead —
@@ -2867,6 +3003,15 @@ static void net_main(void)
             } else if (++dry >= 4) {
                 kill(dhc, SIGTERM);
                 dry = 0;
+            }
+            if (!has_ip("wlan0")) {
+                char wst[64];
+                char ctrl[128];
+                wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
+                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                if (wpa_state_is_auth_fail(wst))
+                    auth_fail_turns++;
+                no_ip_turns++;
             }
         }
         sleep(5);
@@ -3343,16 +3488,11 @@ int main(int argc, char **argv)
     svc_add("net", NULL, NULL, NULL);       /* forked in-process, see below */
     svc_add("syslogd", syslogd, NULL, NULL);
     svc_add("klogd", klogd, NULL, NULL);
-    /* EchoMuse waits for the network stage to finish, and the wait is about
-     * the LED RING as much as connectivity. The firmware claims the ring the
-     * moment it starts, so a server starting mid-boot drives the same twelve
-     * LEDs as the boot progress bar and the two fight — the identical
-     * two-writer conflict, over the same i2C device, that the kernel's
-     * boot_animation caused. Waiting for /run/net-up means the ring has
-     * finished and faded before the firmware touches it, and EchoMuse has a
-     * controller to reach when it does start. */
+    /* The daemon waits on /run/daemon-go, created after led_finish, both
+     * when wlan0 has an address and when the device has entered setup mode.
+     * /run/net-up is still created on the address path only. */
     svc_add("echomuse", echomuse, "/data/local/bin/start_server.sh",
-            "/run/net-up");
+            "/run/daemon-go");
     /* `req` is given even though start_console() supplies its own argv: the
      * supervisor's absent-check reads req, falling back to argv[0], and this
      * service has neither. Without it an unexecutable shell is respawned every
