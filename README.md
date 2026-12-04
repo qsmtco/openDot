@@ -2,7 +2,7 @@
 
 openDot is a voice speaker built on an Echo Dot 2nd Gen (RS03QR, codename `biscuit`). This README is the path that took one sealed unit from Amazon software to the setup access point: emOS, the 32-bit daemon, the wake-word files, `wpa_supplicant` in AP mode on `p2p0`, and the association-response change in the kernel. A second RS03QR can be brought to that same point from this repository.
 
-The device type id is `A3S5BH2HU6VAYF`. The kernel on this unit is `Linux version 3.18.19-gecb8cb46060-dirty`, 32-bit ARM. The setup page answers `HTTP/1.0 200 OK` at `http://192.168.4.1/` when the steps in [Setup access point](#setup-access-point) have been done after boot.
+The device type id is `A3S5BH2HU6VAYF`. The kernel on this unit is `Linux version 3.18.19-gecb8cb46060-dirty`, 32-bit ARM. The setup page answers `HTTP/1.1 200 OK` at `http://192.168.4.1/` when the steps in [Setup access point](#setup-access-point) have been done after boot.
 
 The factory boot image stays on the computer that read it. It is the recovery image. Do not commit it. Do not commit `adb` keys or Wi-Fi passwords.
 
@@ -36,6 +36,8 @@ The daemon serves that page on port 80 and answers DHCP on UDP 67 for `192.168.4
 | busybox | Debian `busybox-static` 1.35.0-4+deb12u1+b1, armhf | https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_armhf.deb |
 | Wake models | openWakeWord v0.5.1, fetched the way openwakeword 0.6.0 does | listed under [Wake models](#wake-models) |
 | ONNX Runtime | 1.19.2, `armeabi-v7a` | https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.19.2/onnxruntime-android-1.19.2.aar |
+| tinyalsa | v2.0.0 (`1c5fb68ced57d838f2b7ecd0c00bc1fefc9ab60d`) | https://github.com/tinyalsa/tinyalsa.git |
+| GoTinyAlsa | `87dafa7032286031c63aa7ec95779b032d31f2b8` | https://github.com/wilbowes/GoTinyAlsa |
 
 Pins the scripts already check:
 
@@ -100,15 +102,21 @@ This unit's backup is 16777317 bytes. Keep the file. `emos/build.sh` uses it as 
 
 ## Write emOS
 
-From `emos/`, with the NDK compiler above on the machine:
+From `emos/`, with the NDK compiler above on the machine, `build.sh` reads the kernel architecture out of the backup. This unit is 32-bit ARM, so the init it builds is 32-bit and static. The image reuses that kernel and its DTBs. It does not compile a kernel, and it does not apply the TX-done change. The script prints the flash and recover lines when it finishes.
+
+The image on this unit is built in three steps, from `emos/`. The first is the unpatched emOS image. The second patches the kernel words in [Association TX-done](#association-tx-done). The third packs a new ramdisk, including the `p2p0` firewall rule, onto that patched kernel:
 
 ```
 ./build.sh /path/to/boot_a_x.img /path/to/emos-boot.img
+python3 tools/patch-aaa-txdone.py /path/to/emos-boot.img /path/to/emos-boot-txdone.img
+./build.sh /path/to/emos-boot-txdone.img /path/to/emos-boot-setup.img
 ```
 
-`build.sh` reads the kernel architecture out of the backup. This unit is 32-bit ARM, so the init it builds is 32-bit and static. The image reuses that kernel and its DTBs. The script prints the flash and recover lines when it finishes.
+Using `boot_a_x.img` as the reference of the third build throws the kernel change away. Leave `EMOS_SYSTEM_PART` unset. Init's default system partition is `mmcblk0p13`, which is this unit's `/system`.
 
-The first write is from the rooted Fire OS shell. There is no `su`:
+`emos-boot-setup.img` is the file written to this unit: 6993920 bytes, sha256 `b66b83c8261c309b4cc9bd8cf4002e2c2e281334255a4519ae2ffa2fce0bd26c`. `emos-boot-txdone.img` is the same kernel with the earlier ramdisk, sha256 `49c83c2ceca3f8fc720c28ecb605702c47b5adaae9c3c09c89a94090a8433cbc`. A later init rebuild uses the patched image as its reference. Leave all three files off git.
+
+The first write is from the rooted Fire OS shell, and it can be the unpatched image. There is no `su`. It is enough to reach the serial console:
 
 ```
 adb push emos-boot.img /tmp/emos-boot.img
@@ -116,34 +124,51 @@ adb shell dd if=/tmp/emos-boot.img of=/dev/block/mmcblk0p10
 adb reboot
 ```
 
-Write only `mmcblk0p10`. Reboot. emOS comes back as USB serial, product `emOS`, `1949:2007`, on `/dev/ttyACM0` at 115200. [emos/tools/emconsole.py](emos/tools/emconsole.py) is the serial shell. `adb` does not enumerate. `/init recovery` reboots into TWRP (`omni_biscuit`), and `adb` returns there. Later boot writes are a `dd` from that recovery shell onto the same partition.
+Write only `mmcblk0p10`. Reboot. emOS comes back as USB serial, product `emOS`, `1949:2007`, on `/dev/ttyACM0` at 115200. [emos/tools/emconsole.py](emos/tools/emconsole.py) is the serial shell. `adb` does not enumerate. `/init recovery` reboots into TWRP (`omni_biscuit`), and `adb` returns there. The image that stays is `emos-boot-setup.img`, written from that recovery shell after the payload is on `/data`.
 
-The image now on this unit is `emos-boot.img` with the kernel change in [Association TX-done](#association-tx-done). Its file is `emos-boot-txdone.img`. Restoring emOS without that change is a `dd` of `emos-boot.img`. Restoring Amazon's boot is a `dd` of `boot_a_x.img`. Leave both files off git.
+On the device, `reboot` with no path is missing, and `/system/bin/reboot` talks to Android's property service, which is not running. Reboot with `/data/local/bin/busybox reboot` once busybox is installed. Write the image with `busybox dd if=emos-boot-setup.img of=/dev/block/mmcblk0p10 conv=fsync`. The partition is larger than the file. Hash the first `stat -c%s` bytes of `mmcblk0p10` and compare them to the file. The bytes past the file are leftover and are not the image.
+
+`/data` is written from recovery, not from the emOS serial shell. `/init recovery` reboots to TWRP (`omni_biscuit`) and `adb` returns. The serial tool often times out on that command because the device has already left. Push the daemon, `wpa_supplicant`, busybox, and the wake files, and `dd` the setup image, in that recovery session, then reboot. If the serial console does not come back, unplug power, hold mute or volume-up, apply power still holding it, and `dd` `emos-boot-txdone.img` (or `emos-boot.img`) back onto `mmcblk0p10`. That button path is also in [emos/README.md](emos/README.md). Do not write `boot_a_x.img` to recover an emOS boot. A console stuck at `>` wants Ctrl-C.
 
 ## Build the daemon
 
 The binary on the device is 32-bit ARM, dynamically linked, interpreter `/system/bin/linker`. emOS mounts the Fire OS `/system`, and that linker is there. Go is 1.26.0.
 
-`device/compile.sh` is the Docker path. The flags that produced the running binary, without Docker, from `device/`:
+`device/compile.sh` is the Docker path. The binary on this unit was built without Docker.
 
-```
-export CC=/opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi22-clang
-export CGO_ENABLED=1
-GOOS=android GOARCH=arm GOARM=7 go build -o server ./cmd/
-```
-
-Two fixes are required before that command succeeds. Both are on `cursor/armv7-daemon-build-3a16`:
+Two source fixes are already in this tree (commit `31eb6c2`, also on `cursor/armv7-daemon-build-3a16`):
 
 - `device/cmd/server.go` no longer declares `boardReport`. The variable was unused, and the package does not compile with it.
-- The GoTinyAlsa checkout (`github.com/Binozo/GoTinyAlsa`, replaced in `device/go.mod` with `../GoTinyAlsa`) needs [device/patches/gotinyalsa-arm-uint.patch](device/patches/gotinyalsa-arm-uint.patch). On this NDK the `pcm_config` threshold fields are `unsigned int`. The upstream file assigns `C.ulong`, and cgo rejects that for `GOARCH=arm`. Apply the patch in the checkout:
+- GoTinyAlsa is the submodule at `87dafa7032286031c63aa7ec95779b032d31f2b8`. `device/go.mod` replaces `github.com/Binozo/GoTinyAlsa` with `../GoTinyAlsa`. On this NDK the `pcm_config` threshold fields are `unsigned int`. The upstream file assigns `C.ulong`, and cgo rejects that for `GOARCH=arm`. From the repo root:
 
 ```
-git -C GoTinyAlsa apply ../device/patches/gotinyalsa-arm-uint.patch
+git submodule update --init GoTinyAlsa
+git -C GoTinyAlsa apply device/patches/gotinyalsa-arm-uint.patch
 ```
 
-The submodule commit was not recorded. Do not commit a GoTinyAlsa SHA, and do not push `wilbowes/GoTinyAlsa`.
+Do not commit a new GoTinyAlsa SHA for that patch, and do not push `wilbowes/GoTinyAlsa`.
 
-`file server` should report `ELF 32-bit LSB executable, ARM, EABI5` and a dynamic interpreter of `/system/bin/linker`.
+tinyalsa is not in the NDK sysroot. Clone v2.0.0 and build only the static archive. `make` with no target also tries to link `libtinyalsa.so` with the host linker, and that link fails; the archive is already there, but the command exits non-zero. The daemon links the archive in. It does not need `libtinyalsa.so` at runtime.
+
+```
+git clone --branch v2.0.0 https://github.com/tinyalsa/tinyalsa.git
+NDK=/opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin
+make -C tinyalsa/src CC=$NDK/armv7a-linux-androideabi22-clang AR=$NDK/llvm-ar libtinyalsa.a
+```
+
+From `device/`, with that tree next to the repo or with the `-I` and `-L` paths pointed at it:
+
+```
+export CC=$NDK/armv7a-linux-androideabi22-clang
+export CGO_ENABLED=1
+export CGO_CFLAGS="-I../tinyalsa/include -Wno-deprecated-declarations -Wno-null-dereference"
+export CGO_LDFLAGS="-Wl,--hash-style=both -L../tinyalsa/src -ltinyalsa"
+GOOS=android GOARCH=arm GOARM=7 go build -tags server -o server ./cmd/
+```
+
+`-tags server` is required. Without it the mic sources are excluded and the build stops. Without the include path, `tinyalsa/asoundlib.h` is missing. `--hash-style=both` is what `/system/bin/linker` on this device accepts. The `-I` and `-L` paths above assume the clone is `tinyalsa/` at the repo root. Point them at the clone if it lives somewhere else.
+
+`file server` reports `ELF 32-bit LSB shared object, ARM, EABI5` and interpreter `/system/bin/linker`. Go 1.26 emits a PIE, which `file` calls a shared object.
 
 ## Wake models
 
@@ -171,7 +196,7 @@ The SSID suffix the daemon would log comes from `/sys/class/net/wlan0/address`, 
 
 Build it with [emos/tools/build-wpa-supplicant.sh](emos/tools/build-wpa-supplicant.sh). Run that script from `emos/tools`. It downloads hostap 2.10, checks the pin above, clones libnl-tiny at `40493a655d8caa2ccf5206dde1e733abe2920432`, and builds a static ARM32 `wpa_supplicant` and `wpa_cli` with the API 21 clang. The `.config` it writes includes `CONFIG_AP=y`, nl80211, libnl-tiny, and internal TLS. The script also patches `priv_netlink.h` to include `<linux/netlink.h>` before hostap's own struct copies, which is what makes the NDK headers compile.
 
-The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. A copy under `/sbin` disappears on reboot. The setup access point is this binary on `p2p0`, in AP mode. Keep it on `/data` because the image's ramdisk copy does not survive. The script's `.config` includes `CONFIG_AP=y`, which is what `mode=2` needs.
+The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. The daemon looks there before `/sbin/wpa_supplicant`. A copy under `/sbin` disappears on reboot. `/system/bin/wpa_supplicant` is Amazon's and is not built with `CONFIG_AP`. The setup access point is the `/data` binary on `p2p0`, in AP mode. Keep it on `/data` because the image's ramdisk copy does not survive. The script's `.config` includes `CONFIG_AP=y`, which is what `mode=2` needs.
 
 ## busybox
 
@@ -181,7 +206,7 @@ emOS on Fire OS 6 has toybox and no `ip`. `start_server.sh` and the setup steps 
 dpkg-deb -x busybox-static_1.35.0-4+deb12u1+b1_armhf.deb busybox-deb
 ```
 
-The binary is `busybox-deb/bin/busybox`. Install it at `/data/local/bin/busybox`. For the current boot:
+The binary is `busybox-deb/bin/busybox`. Install it at `/data/local/bin/busybox`. The daemon uses `/sbin/ip` when that file exists, and otherwise `/data/local/bin/busybox ip`. For a hand-typed `ip` on the current boot:
 
 ```
 ln -sf /data/local/bin/busybox /sbin/ip
@@ -235,7 +260,7 @@ Then `wpa_supplicant -i p2p0 -D nl80211 -c /run/setup-ap.conf -B`. The conf is `
 
 The daemon also listens on UDP 67 and answers DHCP for `192.168.4.10` through `192.168.4.50`. Offers and acknowledgements for a client still at `0.0.0.0` go to `192.168.4.255:68`. `255.255.255.255` has no route after `192.168.4.1/24` is added, and those replies never leave the Dot. A phone can take an address from that pool. The page is `http://192.168.4.1/`.
 
-A saved station that never gets an address still falls into setup after the no-IP wait. The hotspot comes back with no manual commands; that boot waits out the station attempt first.
+A saved station that never gets an address still falls into setup after 36 turns of the 5-second loop, 180 seconds. The hotspot comes back with no manual commands. During that wait `wlan0` has no carrier and no address, which is the station attempt failing, not the Dot joining a network.
 
 `net.ipv6.bindv6only` must be `0`. The daemon listens on `:80`. On this boot the socket shows in `/proc/net/tcp6` as the IPv6 wildcard, and IPv4 connections still complete once `p2p0` is accepted by the filter.
 
@@ -269,7 +294,7 @@ if (STATUS_CODE_SUCCESSFUL == prStaRec->u2StatusCode) {
 }
 ```
 
-The public bboe biscuit tree does not contain commit `ecb8cb46060`. `emos-boot-txdone.img` is this unit's own kernel with that condition patched in, packed with the emOS ramdisk the same way `emos/build.sh` packs a boot image: the gzip payload has to fit the original kernel slot, and the packer's extra command line is empty so an emOS image is not given a second copy of its command line. It was written to `mmcblk0p10`. A later rebuild from matching source should apply the patch file. Do not replace this kernel with an unrelated tree and call it the same boot.
+The public bboe biscuit tree does not contain commit `ecb8cb46060`, so the patch file cannot be applied to published source. [emos/tools/patch-aaa-txdone.py](emos/tools/patch-aaa-txdone.py) writes the nine measured instruction words into the uncompressed kernel of an emOS image and pads the gzip stream back to its original length. Run on `emos-boot.img` from the first `build.sh` step, it reproduces `emos-boot-txdone.img` byte for byte. The uncompressed kernel sha256 before the words is `356aa0b09434a236387defa983193478e207670f0e8fb5b1c72599319bb024a6` and after them `209425b5ff47485e9be8fd53b9046d9ea7258bb3117d75d97a70119bf0f6cdc5`. The tool stops if those words are neither the before nor the after values: a different Fire OS build is not this kernel. A later rebuild from matching source should apply the patch file. Do not replace this kernel with an unrelated tree and call it the same boot.
 
 A client that never received the association response can still hold a `STA_STATE_3` slot until it times out. Life timeout, RTS error, aging, flush, and dropped-in-driver stay on the failure path.
 
