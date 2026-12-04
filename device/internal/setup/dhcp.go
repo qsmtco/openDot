@@ -1,9 +1,12 @@
 package setup
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"sync"
+	"syscall"
+	"time"
 )
 
 const (
@@ -22,6 +25,68 @@ type DHCP struct {
 
 func NewDHCP() *DHCP {
 	return &DHCP{leases: map[string]net.IP{}}
+}
+
+// ListenDHCP answers Discover and Request on UDP port 67 until ctx is done.
+func ListenDHCP(ctx context.Context) error {
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	pc, err := lc.ListenPacket(ctx, "udp4", ":67")
+	if err != nil {
+		return err
+	}
+	defer pc.Close()
+	go func() {
+		<-ctx.Done()
+		_ = pc.Close()
+	}()
+	return ServeDHCP(ctx, pc, NewDHCP())
+}
+
+// ServeDHCP reads one socket and writes the reply from Handle.
+func ServeDHCP(ctx context.Context, pc net.PacketConn, d *DHCP) error {
+	buf := make([]byte, 1500)
+	for {
+		_ = pc.SetReadDeadline(time.Now().Add(time.Second))
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return err
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		reply := d.Handle(pkt)
+		if reply == nil {
+			continue
+		}
+		_, _ = pc.WriteTo(reply, dhcpDest(addr, pkt))
+	}
+}
+
+func dhcpDest(addr net.Addr, pkt []byte) net.Addr {
+	ua, ok := addr.(*net.UDPAddr)
+	broadcast := !ok || ua.IP == nil || ua.IP.IsUnspecified()
+	if len(pkt) >= 12 && pkt[10]&0x80 != 0 {
+		broadcast = true
+	}
+	if broadcast {
+		// 255.255.255.255 has no route on this kernel once the address is
+		// on p2p0. The subnet broadcast does, and that is where the offer
+		// has to go for a client still at 0.0.0.0.
+		return &net.UDPAddr{IP: net.IPv4(192, 168, 4, 255), Port: 68}
+	}
+	return addr
 }
 
 // Handle returns a reply packet, or nil when the message is ignored.

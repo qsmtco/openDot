@@ -2075,6 +2075,11 @@ static void update_resolv(void)
  * diagnostic value outweighs the theoretical purity of dropping it. Remove
  * this line if that trade ever stops being worth it.
  *
+ * p2p0 is the setup access point. The whole interface is accepted, not only
+ * TCP 80: a phone's DHCP (UDP 67) and the setup page both arrive there, and
+ * that is the rule that let a client open the page. It is inserted after the
+ * numbered rules so those positions stay put.
+ *
  * IPv6 gets the same treatment; ICMPv6 must be allowed or IPv6 cannot
  * function at all (neighbour discovery rides it).
  *
@@ -2099,6 +2104,7 @@ static void firewall(void)
         "done; "
         "iptables -I INPUT 4 -p udp --sport 67 --dport 68 -j ACCEPT; "
         "iptables -I INPUT 5 -p icmp -j ACCEPT; "
+        "iptables -I INPUT 1 -i p2p0 -j ACCEPT; "
         "ip6tables -I INPUT 4 -p icmpv6 -j ACCEPT; "
         "if ! ip6tables -S INPUT 2>/dev/null | grep -q '^-P INPUT DROP'; then "
         "  for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do echo 1 > $f; done; "
