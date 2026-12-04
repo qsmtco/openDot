@@ -20,7 +20,7 @@ is already on `main` ([pull request 8](https://github.com/qsmtco/openDot/pull/8)
 | Go | 1.26.0 | https://go.dev/dl/go1.26.0.linux-amd64.tar.gz |
 | firebreak | current `uvx firebreak@latest` | https://github.com/bboe/firebreak |
 | uv | Astral installer | https://docs.astral.sh/uv/ |
-| hostapd | 2.10 | https://w1.fi/releases/hostapd-2.10.tar.gz |
+| wpa_supplicant | 2.10 | https://w1.fi/releases/wpa_supplicant-2.10.tar.gz |
 | busybox | Debian `busybox-static` 1.35.0-4+deb12u1+b1, armhf | https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_armhf.deb |
 | Wake models | openWakeWord release v0.5.1, via openwakeword 0.6.0 | listed below |
 | ONNX Runtime | 1.19.2, `armeabi-v7a` | https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.19.2/onnxruntime-android-1.19.2.aar |
@@ -32,14 +32,9 @@ Install the NDK so this compiler exists:
 ```
 
 The daemon build uses the same NDK's `armv7a-linux-androideabi22-clang`.
-hostapd and `wpa_supplicant` use the API 21 compiler, which is what
+`wpa_supplicant` and the emOS init use the API 21 compiler, which is what
 [build-wpa-supplicant.sh](../emos/tools/build-wpa-supplicant.sh) uses.
-
-hostapd 2.10 sha256:
-
-```
-206e7c799b678572c2e3d12030238784bc4a9f82323b0156b4c9466f1498915d
-```
+That script pins the 2.10 tarball.
 
 The eight wake files, from
 https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/ :
@@ -168,78 +163,39 @@ emOS toybox has no `ip`. The setup scripts call `ip`. Take the static
 `/sbin` is ramdisk, so the link has to be made again after each reboot
 until the image carries it.
 
-## 7. hostapd
+## 7. Setup AP
 
 `wlan0` cannot be an access point. The station wiphy does not advertise
-AP. Writing `P` to `/dev/wmtWifi` creates `p2p0`, which does.
+AP. Writing `0`, then `1`, then `S` to `/dev/wmtWifi` resets the combo and
+creates `p2p0`. `S` and `P` both create that interface. The access point
+that answers is `wpa_supplicant` with `CONFIG_AP=y`, after `S`.
 
-hostapd is not on the device image. Build 2.10 static for ARM with the
-API 21 clang, the libnl-tiny already built for `wpa_supplicant`, and:
+init's `firewall()` sets `INPUT` to `DROP` and then inserts
+`iptables -I INPUT 1 -i p2p0 -j ACCEPT`. The whole interface is accepted.
+TCP 80 is the page and UDP 67 is DHCP; accepting only TCP 80 would drop
+the lease. ICMP was already allowed, which is why ping worked before the
+page did.
 
-```
-CONFIG_DRIVER_NL80211=y
-CONFIG_LIBNL_TINY=y
-CONFIG_TLS=internal
-CONFIG_INTERNAL_LIBTOMMATH=y
-CONFIG_CTRL_IFACE=y
-CONFIG_NO_RANDOM_POOL=y
-```
+When `/run/setup-mode` exists, the daemon runs that radio sequence, writes
+`/run/setup-ap.conf` (`ap_scan=2`, open `mode=2`, frequency 2437), and
+starts `wpa_supplicant -i p2p0 -D nl80211 -c /run/setup-ap.conf -B`. It
+puts `192.168.4.1/24` on `p2p0` and brings `lo` up. The SSID is `openDot-`
+plus the last four hex digits of the MAC. This unit is `openDot-cea6`.
 
-`priv_netlink.h` needs the same `<linux/netlink.h>` include the
-`wpa_supplicant` build adds, or the NDK headers do not compile. Install
-the binary at `/data/local/bin/hostapd`.
+The daemon listens on UDP 67 and offers `192.168.4.10` through
+`192.168.4.50`. The page is `http://192.168.4.1/`.
 
-## 8. Setup AP
-
-These steps are not in emOS init. After each boot that should offer the
-setup page:
-
-```
-printf P > /dev/wmtWifi
-```
-
-Then hostapd, once, on `p2p0`, open network, channel 6 (2437 MHz):
-
-```
-interface=p2p0
-driver=nl80211
-ssid=openDot-cea6
-hw_mode=g
-channel=6
-auth_algs=1
-wpa=0
-ctrl_interface=/data/emos/sockets
-```
-
-`openDot-cea6` is the SSID this unit's MAC suffix produces. Another unit
-gets its own suffix from the last four hex digits of the MAC.
-
-```
-ip link set p2p0 up
-ip addr add 192.168.4.1/24 dev p2p0
-ip link set lo up
-```
-
-`lo` already has `127.0.0.1/8`. It has to be up. Without that, a local
-connection to `192.168.4.1` stays `SYN_SENT` and never completes.
-
-`net.ipv6.bindv6only` must be `0`. The daemon listens on `:80`. Confirm
-with a request from the Dot to `http://192.168.4.1/`. The running unit
-answers `HTTP/1.0 200 OK`. The listener may show up as the IPv6 wildcard
-in `/proc/net/tcp6` while still accepting IPv4. If that request fails and
-`/proc/net/tcp` has no `0.0.0.0:80`, restart the one server that
-`start_server.sh` is supervising. Do not start a second copy.
-
-The daemon does not hand out DHCP or DNS. A client needs a manual address
-in `192.168.4.0/24`, for example `192.168.4.2/24`, and then opens
-`http://192.168.4.1/`.
+`lo` already has `127.0.0.1/8`. It has to be up, or a connection to
+`192.168.4.1` stays `SYN_SENT`. `net.ipv6.bindv6only` must be `0`. The
+listener may show up as the IPv6 wildcard in `/proc/net/tcp6` and still
+accept IPv4.
 
 ## 9. Association-response TX-done
 
 `wlan_mt` is built into this kernel (`CONFIG_MTK_COMBO_WIFI=y`). The P2P
 wiphy has no `add_station`. A client becomes a driver station in
 `p2pRunEventAAAComplete()`, which runs before the association response is
-sent and moves the record to `STA_STATE_3`. hostapd is told only afterwards,
+sent and moves the record to `STA_STATE_3`. The AP program is told only afterwards,
 and only when the association-response TX-done status is success
 (`aaaFsmRunEventTxDone` calls `p2pRunEventAAASuccess`). Any other firmware
 status calls `p2pRunEventAAATxFail` and deletes that record.
@@ -253,8 +209,11 @@ that reach `p2pHardStartXmit` are 42-byte ARP frames.
 The image on this unit treats success and `TX_RESULT_MPDU_ERROR` the same
 for a P2P station whose association status was already success: it keeps
 the station and indicates it. Life timeout, RTS error, aging timeout,
-flush, and dropped-in-driver still delete it. The source form of that
-change is [aaa-txdone-mpdu-error.patch](../emos/patches/aaa-txdone-mpdu-error.patch).
+flush, and dropped-in-driver still delete it. That image is what is
+running. ICMP and the setup page now work with `wpa_supplicant` after `S`,
+and it is not yet known whether this kernel change is still required on
+that path. The source form of that change is
+[aaa-txdone-mpdu-error.patch](../emos/patches/aaa-txdone-mpdu-error.patch).
 
 The public bboe tree does not contain commit `ecb8cb46060`. The file on
 this unit (`emos-boot-txdone.img`, written to `mmcblk0p10`) is the

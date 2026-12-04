@@ -1,6 +1,6 @@
 # openDot
 
-openDot is a voice speaker built on an Echo Dot 2nd Gen (RS03QR, codename `biscuit`). This README is the path that took one sealed unit from Amazon software to the setup access point that is running now: emOS, the 32-bit daemon, the wake-word files, hostapd on `p2p0`, and the association-response change in the kernel. A second RS03QR can be brought to that same point from this repository.
+openDot is a voice speaker built on an Echo Dot 2nd Gen (RS03QR, codename `biscuit`). This README is the path that took one sealed unit from Amazon software to the setup access point: emOS, the 32-bit daemon, the wake-word files, `wpa_supplicant` in AP mode on `p2p0`, and the association-response change in the kernel. A second RS03QR can be brought to that same point from this repository.
 
 The device type id is `A3S5BH2HU6VAYF`. The kernel on this unit is `Linux version 3.18.19-gecb8cb46060-dirty`, 32-bit ARM. The setup page answers `HTTP/1.0 200 OK` at `http://192.168.4.1/` when the steps in [Setup access point](#setup-access-point) have been done after boot.
 
@@ -20,7 +20,7 @@ After the steps below, the Dot does this:
 
 The daemon serves that page on port 80. It does not open DHCP (port 67) or DNS (port 53). A phone or computer needs an address you assign, in `192.168.4.0/24`.
 
-`/run` and `/sbin` are the ramdisk. hostapd's config, the `p2p0` address, and the `/sbin/ip` link are gone after every reboot. The [Setup access point](#setup-access-point) steps are not in emOS init. Repeat them after each boot that should offer the page.
+`/run` and `/sbin` are the ramdisk. The setup access point is started by the daemon when `/run/setup-mode` exists, and init's firewall accepts `p2p0` at the same time it sets `INPUT` to `DROP`. Both of those are in this tree. The unit that is running was brought up by hand before that code was committed; the next boot image and daemon binary are what carry it.
 
 ## Downloads
 
@@ -32,7 +32,6 @@ The daemon serves that page on port 80. It does not open DHCP (port 67) or DNS (
 | uv | Astral installer | https://docs.astral.sh/uv/ |
 | firebreak | `uvx firebreak@latest` | https://github.com/bboe/firebreak |
 | wpa_supplicant | 2.10 | https://w1.fi/releases/wpa_supplicant-2.10.tar.gz |
-| hostapd | 2.10 | https://w1.fi/releases/hostapd-2.10.tar.gz |
 | libnl-tiny | commit `40493a655d8caa2ccf5206dde1e733abe2920432` | https://github.com/openwrt/libnl-tiny.git |
 | busybox | Debian `busybox-static` 1.35.0-4+deb12u1+b1, armhf | https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_armhf.deb |
 | Wake models | openWakeWord v0.5.1, fetched the way openwakeword 0.6.0 does | listed under [Wake models](#wake-models) |
@@ -43,9 +42,6 @@ Pins the scripts already check:
 ```
 wpa_supplicant-2.10.tar.gz
 20df7ae5154b3830355f8ab4269123a87affdea59fe74fe9292a91d0d7e17b2f
-
-hostapd-2.10.tar.gz
-206e7c799b678572c2e3d12030238784bc4a9f82323b0156b4c9466f1498915d
 
 embedding_model.onnx (openWakeWord v0.5.1)
 70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f
@@ -63,7 +59,7 @@ Unzip the NDK so this compiler exists:
 /opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang
 ```
 
-The zip unpacks as `android-ndk-r21e`. Move or link that directory to `/opt/android/ndk/21.4.7075529`. The daemon build uses the same NDK's `armv7a-linux-androideabi22-clang`. hostapd, `wpa_supplicant`, and the emOS init use the API 21 compiler.
+The zip unpacks as `android-ndk-r21e`. Move or link that directory to `/opt/android/ndk/21.4.7075529`. The daemon build uses the same NDK's `armv7a-linux-androideabi22-clang`. `wpa_supplicant` and the emOS init use the API 21 compiler.
 
 `adb` can live on `PATH` or at `~/.local/platform-tools/adb`. [require-biscuit-id.sh](emos/tools/require-biscuit-id.sh) looks in both places.
 
@@ -175,7 +171,7 @@ The SSID suffix the daemon would log comes from `/sys/class/net/wlan0/address`, 
 
 Build it with [emos/tools/build-wpa-supplicant.sh](emos/tools/build-wpa-supplicant.sh). Run that script from `emos/tools`. It downloads hostap 2.10, checks the pin above, clones libnl-tiny at `40493a655d8caa2ccf5206dde1e733abe2920432`, and builds a static ARM32 `wpa_supplicant` and `wpa_cli` with the API 21 clang. The `.config` it writes includes `CONFIG_AP=y`, nl80211, libnl-tiny, and internal TLS. The script also patches `priv_netlink.h` to include `<linux/netlink.h>` before hostap's own struct copies, which is what makes the NDK headers compile.
 
-The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. A copy under `/sbin` disappears on reboot. The setup access point below is hostapd on `p2p0`. Keep this binary on `/data` because the image's ramdisk copy does not survive.
+The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. A copy under `/sbin` disappears on reboot. The setup access point is this binary on `p2p0`, in AP mode. Keep it on `/data` because the image's ramdisk copy does not survive. The script's `.config` includes `CONFIG_AP=y`, which is what `mode=2` needs.
 
 ## busybox
 
@@ -193,22 +189,11 @@ ln -sf /data/local/bin/busybox /sbin/ip
 
 `/sbin` is ramdisk, so make that link again after every reboot until an image carries it. `build.sh` will pack a busybox into the ramdisk when `emos/prebuilt/busybox` exists. The unit that is running got the Debian binary on `/data` and the link by hand.
 
-## hostapd
+## The setup radio
 
-`wlan0` is a station interface. Writing `P` to `/dev/wmtWifi` creates `p2p0`, and that is the interface that beacons. hostapd is not in the emOS image.
+`wlan0` is a station interface. The access point is `p2p0`. The sequence that brings it up is `0`, then `1`, then `S`, written to `/dev/wmtWifi`. `S` and `P` both create `p2p0`. The access point that answers ping and the setup page is `wpa_supplicant` after `S`, not a separate hostapd.
 
-Build hostapd 2.10 from the `hostapd/` directory of the tarball, static, with `armv7a-linux-androideabi21-clang`, against the `libnl-tiny.a` the wpa script already built. Apply the same `priv_netlink.h` include that script adds, or the NDK headers do not compile. The `.config` that produced the binary on the device is:
-
-```
-CONFIG_DRIVER_NL80211=y
-CONFIG_LIBNL_TINY=y
-CONFIG_TLS=internal
-CONFIG_INTERNAL_LIBTOMMATH=y
-CONFIG_CTRL_IFACE=y
-CONFIG_NO_RANDOM_POOL=y
-```
-
-Check the tarball against the hostapd hash above before building. Strip the binary. The one installed at `/data/local/bin/hostapd` is 1043752 bytes, static ARM EABI5.
+init's `firewall()` sets `INPUT` to `DROP`, then accepts the loopback, established connections, DHCP replies, mDNS, and ICMP. A new TCP connection would die there. The same function inserts `iptables -I INPUT 1 -i p2p0 -j ACCEPT`, so the whole setup interface is admitted: the page on TCP 80 and DHCP on UDP 67, which is the rule that was verified. A TCP-80-only rule would still drop DHCP.
 
 ## Copy the payload
 
@@ -221,7 +206,6 @@ adb shell ln -sfn server_a /data/local/bin/server
 adb push controller/device_payloads/start_server.sh /data/local/bin/start_server.sh
 adb shell chmod 755 /data/local/bin/start_server.sh /data/local/bin/server_a
 adb push wpa_supplicant /data/local/bin/wpa_supplicant
-adb push hostapd /data/local/bin/hostapd
 adb push busybox /data/local/bin/busybox
 adb push melspectrogram.onnx embedding_model.onnx silero_vad.onnx \
   hey_jarvis_v0.1.onnx alexa_v0.1.onnx hey_mycroft_v0.1.onnx hey_rhasspy_v0.1.onnx \
@@ -233,56 +217,29 @@ adb reboot
 
 ## Setup access point
 
-Do this on the emOS serial shell after each boot that should offer the page. `ip` is the busybox link from the previous section.
-
-Create `p2p0`:
+When `/run/setup-mode` exists, the daemon is the process that starts `wpa_supplicant`. init leaves that to it. `bringAP` in `device/internal/setup` does the sequence that is working:
 
 ```
-printf P > /dev/wmtWifi
-```
-
-Write `/run/hostapd.conf`. The network is open. There is no passphrase.
-
-```
-interface=p2p0
-driver=nl80211
-ssid=openDot-cea6
-hw_mode=g
-channel=6
-auth_algs=1
-wpa=0
-ctrl_interface=/data/emos/sockets
-```
-
-Use this unit's SSID, or `openDot-` plus the last four hex digits of the MAC on another unit. Start hostapd once:
-
-```
-/data/local/bin/hostapd -B /run/hostapd.conf
-```
-
-It prints `p2p0: AP-ENABLED`. `rfkill: Cannot open RFKILL control device` is the usual warning and the process still stays up.
-
-```
+printf '0\n' > /dev/wmtWifi
+printf '1\n' > /dev/wmtWifi
+printf 'S\n' > /dev/wmtWifi
+ip link set wlan0 down
+ip link set lo up
 ip link set p2p0 up
 ip addr add 192.168.4.1/24 dev p2p0
-ip link set lo up
 ```
 
-`lo` already has `127.0.0.1/8`. The interface has to be up. With it down, a connection to `192.168.4.1` stays `SYN_SENT` and never completes. `ip route get 192.168.4.1` then prints `local 192.168.4.1 dev lo`. The subnet route is `192.168.4.0/24 dev p2p0`.
+Then `wpa_supplicant -i p2p0 -D nl80211 -c /run/setup-ap.conf -B`. The conf is `ap_scan=2`, an open `mode=2` network, frequency 2437. The SSID is `openDot-` plus the last four hex digits of the MAC. On this unit that is `openDot-cea6`.
 
-`net.ipv6.bindv6only` must be `0`. The daemon listens on `:80`. On this boot the socket shows in `/proc/net/tcp6` as the IPv6 wildcard, and IPv4 connections still complete. Confirm from the Dot:
+`lo` already has `127.0.0.1/8`. The interface has to be up. With it down, a connection to `192.168.4.1` stays `SYN_SENT` and never completes.
 
-```
-nc 192.168.4.1 80
-```
+The daemon also listens on UDP 67 and answers DHCP for `192.168.4.10` through `192.168.4.50`. A phone can take an address from that pool. The page is `http://192.168.4.1/`.
 
-Send `GET / HTTP/1.0` and a blank line. The running unit answers `HTTP/1.0 200 OK`. If that request fails and `/proc/net/tcp` has no `0.0.0.0:80`, stop the one `server` child. `start_server.sh` starts it again. Do not start a second copy.
-
-The daemon writes `/run/setup-ap.conf` as a `wpa_supplicant` network block (`mode=2`, open, 2437 MHz) and serves the page. The access point that is up is the hostapd process above. The daemon does not start hostapd, and it does not bind DHCP or DNS. Give the client a manual address such as `192.168.4.2/24` and open `http://192.168.4.1/`.
+`net.ipv6.bindv6only` must be `0`. The daemon listens on `:80`. On this boot the socket shows in `/proc/net/tcp6` as the IPv6 wildcard, and IPv4 connections still complete once `p2p0` is accepted by the filter.
 
 ## Association TX-done
 
-`wlan_mt` is built into this kernel (`CONFIG_MTK_COMBO_WIFI=y`). The P2P wiphy has no `add_station`. A client becomes a driver station in `p2pRunEventAAAComplete()`, which runs before the association response is sent and moves the record to `STA_STATE_3`. hostapd is told only afterwards, and only when `aaaFsmRunEventTxDone` sees TX-done success and calls `p2pRunEventAAASuccess`. Any other firmware status calls `p2pRunEventAAATxFail` and deletes the record.
+`wlan_mt` is built into this kernel (`CONFIG_MTK_COMBO_WIFI=y`). The P2P wiphy has no `add_station`. A client becomes a driver station in `p2pRunEventAAAComplete()`, which runs before the association response is sent and moves the record to `STA_STATE_3`. The AP program is told only afterwards, and only when `aaaFsmRunEventTxDone` sees TX-done success and calls `p2pRunEventAAASuccess`. Any other firmware status calls `p2pRunEventAAATxFail` and deletes the record.
 
 The association response is queued with a TX-done handler, so the driver sets `HIF_TX_HDR_NEED_ACK`. The firmware status is the ACK result:
 
@@ -292,7 +249,7 @@ The association response is queued with a TX-done handler, so the driver sets `H
 | 3 `TX_RESULT_MPDU_ERROR` | Frame not acknowledged | Same, for a P2P station whose association status was already success |
 | 1 life timeout, 2 RTS, 4 aging, 5 flushed, 32 dropped in the driver | Not delivered | Delete the station |
 
-Status 3 is the case this image changes. The peer can accept the association response and still fail to acknowledge it. The unmodified driver then deletes the station, ARP never resolves, and the only frames submitted to `p2pHardStartXmit` are 42-byte ARP frames. The image on this unit keeps that P2P station and indicates it to hostapd.
+Status 3 is the case this image changes. The peer can accept the association response and still fail to acknowledge it. The unmodified driver then deletes the station, ARP never resolves, and the only frames submitted to `p2pHardStartXmit` are 42-byte ARP frames. The image on this unit, `emos-boot-txdone.img`, keeps that P2P station and indicates it. ICMP and the setup page now work with `wpa_supplicant` on `p2p0` after `S`. It is not yet known whether this kernel change is still required on that path. Leave it in the image until a boot without it has been tried. The source form is [aaa-txdone-mpdu-error.patch](emos/patches/aaa-txdone-mpdu-error.patch).
 
 The C change is [emos/patches/aaa-txdone-mpdu-error.patch](emos/patches/aaa-txdone-mpdu-error.patch), in `aaaFsmRunEventTxDone`, case `AAA_STATE_SEND_ASSOC2`:
 

@@ -30,9 +30,18 @@ func (a *App) ssid() string {
 	return "openDot-" + SuffixFromMAC(string(b))
 }
 
-// APConf is the open setup network. mode=2 is hostap AP mode.
+// APConf is the open setup network on p2p0. ap_scan=2 with mode=2 is the
+// wpa_supplicant AP that beacons on this radio. frequency 2437 is channel 6.
 func APConf(ssid string) string {
-	return "ctrl_interface=/data/emos/sockets\nupdate_config=0\nnetwork={\n\tssid=\"" + ssid + "\"\n\tmode=2\n\tkey_mgmt=NONE\n\tfrequency=2437\n}\n"
+	return "ctrl_interface=/data/misc/wifi/ap/ctrl\n" +
+		"ap_scan=2\n" +
+		"ap_isolate=1\n" +
+		"network={\n" +
+		"\tssid=\"" + ssid + "\"\n" +
+		"\tmode=2\n" +
+		"\tfrequency=2437\n" +
+		"\tkey_mgmt=NONE\n" +
+		"}\n"
 }
 
 // Handoff stops treating the device as the setup AP and asks init to join.
@@ -89,6 +98,11 @@ func Run(ctx context.Context) error {
 		_ = hs.Shutdown(shut)
 	}()
 	go watchSetup(ctx, app)
+	go func() {
+		if err := ListenDHCP(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[setup] dhcp: %v", err)
+		}
+	}()
 	err := hs.ListenAndServe()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -100,6 +114,7 @@ func watchSetup(ctx context.Context, app *App) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var started time.Time
+	radio := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -107,12 +122,18 @@ func watchSetup(ctx context.Context, app *App) {
 		case <-t.C:
 			if !app.setup() {
 				started = time.Time{}
+				radio = false
 				continue
 			}
 			if started.IsZero() {
 				started = time.Now()
 				log.Printf("[setup] AP SSID %s", app.ssid())
-				_ = os.WriteFile("/run/setup-ap.conf", []byte(APConf(app.ssid())), 0o600)
+			}
+			if !radio {
+				radio = true
+				if err := bringAP(app.ssid()); err != nil {
+					log.Printf("[setup] AP: %v", err)
+				}
 			}
 			if time.Since(started) > 10*time.Minute {
 				log.Printf("[setup] AP expired")
