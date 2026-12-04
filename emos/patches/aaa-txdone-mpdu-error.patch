@@ -1,0 +1,15 @@
+diff --git a/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/aaa_fsm.c b/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/aaa_fsm.c
+--- a/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/aaa_fsm.c
++++ b/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/aaa_fsm.c
+@@ -716,7 +716,10 @@ aaaFsmRunEventTxDone(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo, IN E
+ 				break;
+ 
+ 			if (STATUS_CODE_SUCCESSFUL == prStaRec->u2StatusCode) {
+-				if (TX_RESULT_SUCCESS == rTxDoneStatus) {
++				if (TX_RESULT_SUCCESS == rTxDoneStatus ||
++				    (rTxDoneStatus == TX_RESULT_MPDU_ERROR &&
++				     prAdapter->fgIsP2PRegistered &&
++				     IS_STA_IN_P2P(prStaRec))) {
+ 
+ 					prStaRec->eAuthAssocState = AA_STATE_IDLE;
+ 
