@@ -18,9 +18,9 @@ After the steps below, the Dot does this:
 - `p2p0` has `192.168.4.1/24`. `lo` is up. A request from the Dot to `http://192.168.4.1/` returns `HTTP/1.0 200 OK`.
 - The kernel keeps a P2P station when the association response was accepted and the firmware TX-done status is success or `TX_RESULT_MPDU_ERROR`.
 
-The daemon serves that page on port 80. It does not open DHCP (port 67) or DNS (port 53). A phone or computer needs an address you assign, in `192.168.4.0/24`.
+The daemon serves that page on port 80 and answers DHCP on UDP 67 for `192.168.4.10` through `192.168.4.50`. It does not serve DNS. A phone that joins the setup network can take an address from that pool and open `http://192.168.4.1/`.
 
-`/run` and `/sbin` are the ramdisk. The setup access point is started by the daemon when `/run/setup-mode` exists, and init's firewall accepts `p2p0` at the same time it sets `INPUT` to `DROP`. Both of those are in this tree. The unit that is running was brought up by hand before that code was committed; the next boot image and daemon binary are what carry it.
+`/run` and `/sbin` are the ramdisk. After a power loss, init enters setup mode when there is no saved station, starts the daemon, and the daemon brings `p2p0` back. init's firewall accepts `p2p0` at the same time it sets `INPUT` to `DROP`. No manual `wmtWifi` or `wpa_supplicant` step is required on that boot.
 
 ## Downloads
 

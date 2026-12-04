@@ -176,7 +176,9 @@ TCP 80 is the page and UDP 67 is DHCP; accepting only TCP 80 would drop
 the lease. ICMP was already allowed, which is why ping worked before the
 page did.
 
-When `/run/setup-mode` exists, the daemon runs that radio sequence, writes
+After a power loss, init enters setup mode when no station is saved and
+creates `/run/setup-mode`. The daemon then runs the radio sequence with no
+manual commands. When `/run/setup-mode` exists, the daemon writes
 `/run/setup-ap.conf` (`ap_scan=2`, open `mode=2`, frequency 2437), and
 starts `wpa_supplicant -i p2p0 -D nl80211 -c /run/setup-ap.conf -B`. It
 puts `192.168.4.1/24` on `p2p0` and brings `lo` up. The SSID is `openDot-`
