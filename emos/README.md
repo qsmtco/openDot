@@ -77,6 +77,10 @@ adb shell su -c 'dd if=/dev/block/mmcblk0p10' > boot_a_x.img
 dd if=emos-boot.img of=/dev/block/mmcblk0p10
 ```
 
+A sealed Echo Dot 2nd Gen, from the model check through the setup AP and
+the association-response kernel change, is
+[docs/rs03qr-bringup.md](../docs/rs03qr-bringup.md).
+
 **Recovery is a `dd` of the file from step 1 and takes about ten seconds.**
 Prove recovery works before the first flash, not after. Doing that first is
 what made a day of failed boots cheap rather than frightening.
