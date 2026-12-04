@@ -1,0 +1,16 @@
+diff --git a/internal/tinyapi/pcm.go b/internal/tinyapi/pcm.go
+--- a/internal/tinyapi/pcm.go
++++ b/internal/tinyapi/pcm.go
+@@ -96,9 +96,9 @@ func PcmOpen(cardNr int, deviceNr int, openFlags int, config pcm.Config) (PcmDev
+ 	var format C.enum_pcm_format = C.enum_pcm_format(config.Format)
+ 	internalConfig.format = format
+ 
+-	internalConfig.start_threshold = C.ulong(config.StartThreshold)
+-	internalConfig.stop_threshold = C.ulong(config.StopThreshold)
+-	internalConfig.silence_threshold = C.ulong(config.SilenceThreshold)
++	internalConfig.start_threshold = C.uint(config.StartThreshold)
++	internalConfig.stop_threshold = C.uint(config.StopThreshold)
++	internalConfig.silence_threshold = C.uint(config.SilenceThreshold)
+ 
+ 	// Open device
+ 	var pcmDevice *C.struct_pcm = C.pcm_open(C.uint(cardNr), C.uint(deviceNr), C.uint(openFlags), internalConfig)
