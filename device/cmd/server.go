@@ -127,7 +127,6 @@ func main() {
 
 	// Which board this is, and where each part the bindings open was found
 	// (#541). A part found by its old number instead of by name says so here.
-	var boardReport sync.Once
 	layout := board.CurrentLayout()
 	b := board.Current()
 	if b == nil || b.ID != "biscuit" {
