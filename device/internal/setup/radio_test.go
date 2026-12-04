@@ -135,7 +135,7 @@ func TestServeDHCPOffersOnBroadcast(t *testing.T) {
 		t.Fatalf("replies %d", len(mc.out))
 	}
 	dest, ok := mc.out[0].addr.(*net.UDPAddr)
-	if !ok || !dest.IP.Equal(net.IPv4bcast) || dest.Port != 68 {
+	if !ok || !dest.IP.Equal(net.IPv4(192, 168, 4, 255)) || dest.Port != 68 {
 		t.Fatalf("dest %v", mc.out[0].addr)
 	}
 }

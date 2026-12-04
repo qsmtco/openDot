@@ -81,7 +81,10 @@ func dhcpDest(addr net.Addr, pkt []byte) net.Addr {
 		broadcast = true
 	}
 	if broadcast {
-		return &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
+		// 255.255.255.255 has no route on this kernel once the address is
+		// on p2p0. The subnet broadcast does, and that is where the offer
+		// has to go for a client still at 0.0.0.0.
+		return &net.UDPAddr{IP: net.IPv4(192, 168, 4, 255), Port: 68}
 	}
 	return addr
 }
