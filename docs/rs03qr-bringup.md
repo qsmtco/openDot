@@ -185,7 +185,14 @@ puts `192.168.4.1/24` on `p2p0` and brings `lo` up. The SSID is `openDot-`
 plus the last four hex digits of the MAC. This unit is `openDot-cea6`.
 
 The daemon listens on UDP 67 and offers `192.168.4.10` through
-`192.168.4.50`. The page is `http://192.168.4.1/`.
+`192.168.4.50`. Offers and acknowledgements for a client still at
+`0.0.0.0` go to `192.168.4.255:68`. The limited broadcast
+`255.255.255.255` has no route after `192.168.4.1/24` is added, so those
+replies never leave the Dot. The page is `http://192.168.4.1/`.
+
+A saved station that never gets an address still falls into setup after
+the no-IP wait. That boot brings the hotspot up with no manual commands;
+it just waits out the station attempt first.
 
 `lo` already has `127.0.0.1/8`. It has to be up, or a connection to
 `192.168.4.1` stays `SYN_SENT`. `net.ipv6.bindv6only` must be `0`. The

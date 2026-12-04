@@ -233,7 +233,9 @@ Then `wpa_supplicant -i p2p0 -D nl80211 -c /run/setup-ap.conf -B`. The conf is `
 
 `lo` already has `127.0.0.1/8`. The interface has to be up. With it down, a connection to `192.168.4.1` stays `SYN_SENT` and never completes.
 
-The daemon also listens on UDP 67 and answers DHCP for `192.168.4.10` through `192.168.4.50`. A phone can take an address from that pool. The page is `http://192.168.4.1/`.
+The daemon also listens on UDP 67 and answers DHCP for `192.168.4.10` through `192.168.4.50`. Offers and acknowledgements for a client still at `0.0.0.0` go to `192.168.4.255:68`. `255.255.255.255` has no route after `192.168.4.1/24` is added, and those replies never leave the Dot. A phone can take an address from that pool. The page is `http://192.168.4.1/`.
+
+A saved station that never gets an address still falls into setup after the no-IP wait. The hotspot comes back with no manual commands; that boot waits out the station attempt first.
 
 `net.ipv6.bindv6only` must be `0`. The daemon listens on `:80`. On this boot the socket shows in `/proc/net/tcp6` as the IPv6 wildcard, and IPv4 connections still complete once `p2p0` is accepted by the filter.
 
