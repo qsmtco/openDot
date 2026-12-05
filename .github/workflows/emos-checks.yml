@@ -121,15 +121,25 @@ jobs:
           go-version: '1.26.0'
       - run: cd device && go test ./internal/wifi/... ./internal/setup/...
 
-      # One Python file, not the suite: test_emos_build.py pins the em-wifi /
+      # Three files, not the suite. test_emos_build.py pins the em-wifi /
       # init.c supplicant order, the firewall rule text and the syslogd argv
       # across languages, which is exactly the drift a C-only workflow misses.
+      # test_deploy.py pins deployment shape -- the Dockerfile COPY glob, the
+      # payload update paths -- which no compiler sees. test_workflow_pins.py
+      # is the guard on THIS file: the runner label and every action pinned, so
+      # adding it closes the loop and the workflow now enforces its own
+      # hygiene rules rather than only describing them.
+      #
+      # All three are source guards. test_deploy.py also imports a few
+      # controller modules (em_db, em_turnclock, em_scenes) to compare their
+      # constants, so this step installs the full requirements.txt rather than
+      # a subset; nothing here needs a package the controller does not ship.
       # The rest of controller/tests needs numpy/scipy and is upstream's
       # ci.yml's job; this fork does not carry that yet.
-      - name: Python (emOS build pins)
+      - name: Python (emOS build, deploy and workflow pins)
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.0.0
         with:
           python-version: '3.12'
       - run: |
           pip install -r controller/requirements.txt pytest pyyaml
-          cd controller && python -m pytest tests/test_emos_build.py -q
+          cd controller && python -m pytest tests/test_emos_build.py tests/test_deploy.py tests/test_workflow_pins.py -q

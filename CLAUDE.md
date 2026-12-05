@@ -277,6 +277,13 @@ cd emos/init && cc -O2 -o /tmp/syslogcheck syslogcheck.c && /tmp/syslogcheck
 sh emos/device/em-wifi-check.sh
 ```
 
+`.github/workflows/emos-checks.yml` runs the emOS half of that list on every
+push to `main` and every pull request: every `emos/init/*check.c` (compiled and
+run, discovered by glob so a new one is gated when it lands), `ringsim --check`,
+and `em-wifi-check.sh`. It was added 2026-12-04 because the fork had no
+workflows at all, so "CI runs `--check` on every PR" was a claim about the
+commands rather than about anything that ran.
+
 CI runs both suites, `go vet`, a headless-Chromium walk of every dashboard tab
 (`uat/`), and `test_design_tokens.py` for CSS the browser drops silently.
 
