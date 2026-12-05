@@ -473,8 +473,10 @@ a problem is the only thing that makes a later difference answerable.
 
 **Nothing routine writes to the eMMC.** `/run/net.log` (128KB, one rotation)
 takes netlog's own lines AND every spawned child's stdout and stderr —
-wmt_loader, wpa_supplicant, dhcpcd, ntpd and the wpa_cli nudge — and syslogd
-writes `/run/messages` at 256KB x 2. Both are tmpfs.
+wmt_loader, wpa_supplicant, dhcpcd, ntpd and the wpa_cli nudge — and busybox
+syslogd writes `/run/messages` there too, with `-n -O` and no size flags: that
+build's syslogd has no `-s`/`-b`, and passing them (as init used to) put it in a
+usage loop that filled the log with help text instead. Both are tmpfs.
 
 That log lived on `/data` and was appended with no bound until 2026-09-06, so a
 device that could not join its network wrote to flash every five seconds for

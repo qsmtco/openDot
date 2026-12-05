@@ -111,10 +111,12 @@ fi
 
 # em-wifi rides in EVERY image, unlike the binaries above. It is repo source
 # rather than a prebuilt, so it is always available; it resolves wpa_cli and
-# wpa_supplicant the way init does -- /sbin first, then /system/bin -- so on a
-# FireOS 5 image with no /sbin userspace it drives Amazon's supplicant instead
-# of refusing. Coupling it to the wpa_cli prebuilt made it a FireOS 6 tool by
-# accident and left the FireOS 5 fleet with no console way to set WiFi.
+# wpa_supplicant the way init does -- /sbin, then /data/local/bin, then
+# /system/bin -- so on a FireOS 5 image with no /sbin userspace it drives
+# Amazon's supplicant instead of refusing, and on a hand-provisioned image it
+# finds ours where the payload actually put it. Coupling it to the wpa_cli
+# prebuilt made it a FireOS 6 tool by accident and left the FireOS 5 fleet with
+# no console way to set WiFi.
 install -m 0755 "$HERE/device/em-wifi" "$WORK/root/sbin/em-wifi"
 echo "including em-wifi"
 

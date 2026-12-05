@@ -2080,6 +2080,14 @@ static void update_resolv(void)
  * that is the rule that let a client open the page. It is inserted after the
  * numbered rules so those positions stay put.
  *
+ * wlan0 gets TCP 80 and NOT the interface. On the LAN this device is a station
+ * among other people's machines rather than the only AP, and the settings
+ * server listens on :::80 there. Without this rule a LAN client's SYN is a new
+ * connection to a port nothing admits, so it is DROPped: measured on the
+ * RS03QR 2026-12-04, ping answered in 3-6ms both ways while curl sat at HTTP
+ * 000 against a socket netstat showed as LISTEN. Port 80 only — the rest of
+ * the station's inbound traffic stays dropped as before.
+ *
  * IPv6 gets the same treatment; ICMPv6 must be allowed or IPv6 cannot
  * function at all (neighbour discovery rides it).
  *
@@ -2091,9 +2099,17 @@ static void update_resolv(void)
  * unfilterable stack is removed rather than left open. `default` covers
  * wlan0, which the WiFi driver may not have created yet.
  */
-static void firewall(void)
+/* The filter's rule list, as one shell program.
+ *
+ * Split out of firewall() so it can be asserted on off-target: fwcheck.c
+ * drives this function and reads the text back, which is the only way this
+ * tree has to know that a rule it believes it installs is still in the string.
+ * What it must return is order and content, both load-bearing — see the block
+ * comment above for why each line is there.
+ */
+static const char *firewall_script(void)
 {
-    char *fw[] = { "/system/bin/sh", "-c",
+    return
         "for T in iptables ip6tables; do "
         "  $T -F INPUT; "
         "  $T -A INPUT -i lo -j ACCEPT; "
@@ -2105,11 +2121,20 @@ static void firewall(void)
         "iptables -I INPUT 4 -p udp --sport 67 --dport 68 -j ACCEPT; "
         "iptables -I INPUT 5 -p icmp -j ACCEPT; "
         "iptables -I INPUT 1 -i p2p0 -j ACCEPT; "
+        /* The station's settings page. Inserted at 1 like the p2p0 rule, so it
+         * lands in front of the policy drop; p2p0's accept is pushed to 2 by
+         * the same insert and covers the interface anyway. */
+        "iptables -I INPUT 1 -i wlan0 -p tcp --dport 80 -j ACCEPT; "
         "ip6tables -I INPUT 4 -p icmpv6 -j ACCEPT; "
         "if ! ip6tables -S INPUT 2>/dev/null | grep -q '^-P INPUT DROP'; then "
         "  for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do echo 1 > $f; done; "
         "  echo 'ipv6 disabled: no ip6tables policy'; "
-        "fi", NULL };
+        "fi";
+}
+
+static void firewall(void)
+{
+    char *fw[] = { "/system/bin/sh", "-c", (char *)firewall_script(), NULL };
     int st = run_wait(fw);
     netlog("firewall applied status=%d\n", st);
 }
@@ -2672,6 +2697,94 @@ static void read_wpa_state(const char *cli, const char *ctrl, char *out, size_t 
     }
 }
 
+/* The station supplicant's candidates, IN THE ORDER THEY ARE TRIED.
+ *
+ * Overridable so suppcheck.c can relocate them: a CI runner has no /sbin, no
+ * /data and no /system, and the order is the whole content of this decision,
+ * so the check must not restate the list to be able to test it. */
+#ifndef SUPP_SBIN
+#define SUPP_SBIN       "/sbin/wpa_supplicant"
+#endif
+#ifndef SUPP_DATA_LOCAL
+#define SUPP_DATA_LOCAL "/data/local/bin/wpa_supplicant"
+#endif
+#ifndef SUPP_SYSTEM
+#define SUPP_SYSTEM     "/system/bin/wpa_supplicant"
+#endif
+
+static const char *const station_supps[] = { SUPP_SBIN, SUPP_DATA_LOCAL,
+                                             SUPP_SYSTEM, NULL };
+
+/* Which supplicant the STATION path starts. Never NULL: it falls back to
+ * Amazon's path whether or not anything is there, so the caller has one value
+ * to log and to exec, and a missing binary still fails in wpa_supplicant's own
+ * voice rather than as a null argv entry.
+ *
+ * Prefer emOS's own supplicant when the image carries one.
+ *
+ * FireOS 6's /system/bin/wpa_supplicant cannot be used here at all: it is
+ * linked against Android IPC and aborts before main() when /dev/binder is
+ * absent, which it is under emOS. Ours is hostap 2.10 built static for
+ * ARM32 with nl80211 and internal crypto (emos/tools/build-wpa-
+ * supplicant.sh), so it needs nothing from Android.
+ *
+ * /data/local/bin is in the list because on the RS03QR image that is where the
+ * working binary actually IS (2026-12-04, G090LF11815513UH): /sbin is ramdisk
+ * and carries no supplicant, so the station path used to fall through to
+ * Amazon's and never join anything, while the daemon's AP path already
+ * preferred /data/local/bin (device/internal/setup/radio.go, wpaBin). Measured
+ * on that unit: the 2.10 binary associates, negotiates PTK and gets a lease;
+ * Amazon's 1.06MB build emits zero bytes and never touches the driver. Second
+ * in the list rather than first so an image that ships ours in the ramdisk
+ * still wins — /sbin is where a payload installs it, and it survives a /data
+ * wipe.
+ *
+ * The fallback is deliberate rather than tidy: a FireOS 5 image built without
+ * the binary keeps using Amazon's, which works on the fleet today and should
+ * not be swapped for something untested by a build-time default. Drop the
+ * binary in and it is preferred; leave it out and nothing changes. */
+static const char *station_supplicant(void)
+{
+    const char *p = first_exec(station_supps);
+    return p ? p : SUPP_SYSTEM;
+}
+
+/* The station wpa_cli's candidates, IN THE ORDER THEY ARE TRIED — the same
+ * three places, in the same order, as the supplicant's above.
+ *
+ * wpa_cli must be able to reach the ctrl socket of the supplicant that is
+ * RUNNING, and a cli from a different build need not: /system/bin/wpa_cli is
+ * Amazon's, linked against Android IPC, and against our hostap 2.10 it fails
+ * "Failed to connect to non-global ctrl_ifname" — measured on the RS03QR
+ * (2026-12-04), where it is the only cli present. The nudge below is not
+ * optional: this supplicant sits at wpa_state=DISCONNECTED until one
+ * reassociate reaches it, so a cli that cannot attach is a device that never
+ * joins, with the failure showing up only as a missing carrier.
+ *
+ * Overridable for the same reason as the supplicant's list: suppcheck.c poses
+ * each layout on a host with no /sbin, /data or /system. */
+#ifndef CLI_SBIN
+#define CLI_SBIN        "/sbin/wpa_cli"
+#endif
+#ifndef CLI_DATA_LOCAL
+#define CLI_DATA_LOCAL  "/data/local/bin/wpa_cli"
+#endif
+#ifndef CLI_SYSTEM
+#define CLI_SYSTEM      "/system/bin/wpa_cli"
+#endif
+
+static const char *const station_clis[] = { CLI_SBIN, CLI_DATA_LOCAL,
+                                            CLI_SYSTEM, NULL };
+
+/* Which wpa_cli the STATION path nudges with. Never NULL, for the reason
+ * station_supplicant() gives: a missing binary should fail in wpa_cli's own
+ * voice, and the caller always has one value to log and to exec. */
+static const char *station_cli(void)
+{
+    const char *p = first_exec(station_clis);
+    return p ? p : CLI_SYSTEM;
+}
+
 static void net_main(void)
 {
     /* FireOS 6 moved the combo-chip tools under /system/vendor and renamed
@@ -2691,32 +2804,19 @@ static void net_main(void)
                               : "/system/bin/6620_launcher", "-p",
                        vendor ? "/system/vendor/firmware/"
                               : "/system/etc/firmware/", NULL };
-    /* Prefer emOS's own supplicant when the image carries one.
-     *
-     * FireOS 6's /system/bin/wpa_supplicant cannot be used here at all: it is
-     * linked against Android IPC and aborts before main() when /dev/binder is
-     * absent, which it is under emOS. Ours is hostap 2.10 built static for
-     * ARM32 with nl80211 and internal crypto (emos/tools/build-wpa-
-     * supplicant.sh), so it needs nothing from Android.
-     *
-     * The fallback is deliberate rather than tidy: a FireOS 5 image built
-     * without the binary keeps using Amazon's, which works on the fleet today
-     * and should not be swapped for something untested by a build-time
-     * default. Drop the binary in and it is preferred; leave it out and
-     * nothing changes. */
+    /* Prefer emOS's own supplicant when the image carries one — see
+     * station_supplicant() for the order and why /data/local/bin is in it. */
     const char *bbp = busybox_path();
     if (!bbp)
         bbp = "/system/bin/busybox";
-    static const char *const supps[] = { "/sbin/wpa_supplicant",
-                                         "/system/bin/wpa_supplicant", NULL };
-    const char *sup = first_exec(supps);
+    const char *sup = station_supplicant();
     netlog("wifi tools: %s layout, loader %s, supplicant %s\n",
            sdio ? "SDIO modules" : vendor ? "vendor (FireOS 6)"
                                          : "system (FireOS 5)",
            sdio ? "none" : loader[0],
-           sup ? sup : supps[1]);
+           sup);
     char cflag[160] = "-c" EMOS_WPA_CONF;
-    char *supp[]   = { (char *)(sup ? sup : supps[1]), "-iwlan0", "-Dnl80211",
+    char *supp[]   = { (char *)sup, "-iwlan0", "-Dnl80211",
                        cflag, "-e/data/misc/wifi/entropy.bin", NULL };
     /* DHCP: Amazon's dhcpcd on FireOS 5, busybox udhcpc on FireOS 6.
      *
@@ -2824,13 +2924,11 @@ static void net_main(void)
      * without getting an address.
      */
     /* Ours when the image carries it, Amazon's otherwise, as for the
-     * supplicant. -p is filled in from the conf at each (re)start. */
-    static const char *const clis[] = { "/sbin/wpa_cli",
-                                        "/system/bin/wpa_cli", NULL };
-    const char *cli = first_exec(clis);
+     * supplicant — see station_cli() for the order and why /data/local/bin is
+     * in it. -p is filled in from the conf at each (re)start. */
+    const char *cli = station_cli();
     char pflag[160] = "-p" WPA_CTRL_DEFAULT;
-    char *reassoc[] = { (char *)(cli ? cli : clis[1]), pflag,
-                        "-iwlan0", "reassociate", NULL };
+    char *reassoc[] = { (char *)cli, pflag, "-iwlan0", "reassociate", NULL };
     /* ntpd is pointed at the GATEWAY by IP, never at a hostname.
      *
      * bionic resolves DNS through Android's property service, not
@@ -2955,7 +3053,7 @@ static void net_main(void)
                 char wst[64];
                 char ctrl[128];
                 wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
-                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                read_wpa_state(cli, ctrl, wst, sizeof wst);
                 if (wpa_state_is_auth_fail(wst))
                     auth_fail_turns++;
                 no_ip_turns++;
@@ -3014,7 +3112,7 @@ static void net_main(void)
                 char wst[64];
                 char ctrl[128];
                 wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
-                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                read_wpa_state(cli, ctrl, wst, sizeof wst);
                 if (wpa_state_is_auth_fail(wst))
                     auth_fail_turns++;
                 no_ip_turns++;
@@ -3067,6 +3165,44 @@ static int tool_main(int argc, char **argv)
     dprintf(2, "the kernel refused the boot mode \"%s\": %s\n",
             mode, strerror(errno));
     return 1;
+}
+
+/* busybox syslogd's argv, as a function so syslogcheck.c can assert it.
+ *
+ * -n and -O only, and both are in THIS busybox's usage (`-n -R -L -C -O -l
+ * -S -t`). The argv used to carry "-s 256 -b 2" as a size cap; this build has
+ * no such options, so it printed usage and exited, init respawned it, and
+ * /run/net.log and /run/net.log.1 filled with nothing but that help text —
+ * 88KB and 131KB of it — while the boot's WiFi story was lost (measured on
+ * the RS03QR, 2026-12-04, G090LF11815513UH).
+ *
+ * -l N (rotate at N KB) is the nearest thing this build has to a cap, and it
+ * is deliberately NOT used: /run is a 4MB tmpfs wiped every boot, so rotating
+ * costs a rename and saves no flash. -O names the file so logread and every
+ * existing reader keep working.
+ *
+ * -C is still not an option: SysV shared memory is absent on this kernel,
+ * which is why the tmpfs is there in the first place.
+ */
+#define SYSLOGD_ARGC 5
+static void syslogd_argv(char **argv, char *bbl)
+{
+    argv[0] = bbl;
+    argv[1] = "syslogd";
+    argv[2] = "-n";
+    argv[3] = "-O";
+    argv[4] = "/run/messages";
+    argv[5] = NULL;
+}
+
+/* Same treatment for klogd, which takes -n and nothing else here. */
+#define KLOGD_ARGC 3
+static void klogd_argv(char **argv, char *bbl)
+{
+    argv[0] = bbl;
+    argv[1] = "klogd";
+    argv[2] = "-n";
+    argv[3] = NULL;
 }
 
 int main(int argc, char **argv)
@@ -3386,16 +3522,24 @@ int main(int argc, char **argv)
      */
     mkdir("/sbin", 0755);
     /* By absolute path, since on FireOS 6 busybox is not in /system/bin and
-     * so not on PATH yet — which is the whole reason these links exist. */
+     * so not on PATH yet — which is the whole reason these links exist.
+     *
+     * "busybox" is itself in `--list`, so a busybox that lives at /sbin would
+     * be linked onto its own name: `ln -sf /sbin/busybox /sbin/busybox` is a
+     * symlink to itself, and the real binary is gone — no udhcpc, no ntpd,
+     * no syslogd, and a console that says "busybox: not found" while wlan0 is
+     * associated and sitting with no address (RS03QR, 2026-12-04, first image
+     * that carried /sbin/busybox). Skip the applet whose link IS the source. */
     const char *bb_app = busybox_path();
     if (!bb_app)
         bb_app = "/system/bin/busybox";
     char applets[512];
     snprintf(applets, sizeof applets,
         "for a in $(%s --list); do "
+        "  [ \"/sbin/$a\" = %s ] && continue; "
         "  [ -e /system/bin/$a ] || [ -e /system/xbin/$a ] || "
         "    %s ln -sf %s /sbin/$a; "
-        "done", bb_app, bb_app, bb_app);
+        "done", bb_app, bb_app, bb_app, bb_app);
     char *link[] = { "/system/bin/sh", "-c", applets, NULL };
     int lst = 0;
     waitpid(spawn(link), &lst, 0);
@@ -3476,9 +3620,10 @@ int main(int argc, char **argv)
      */
     const char *bb_log = busybox_path();
     char *bbl = (char *)(bb_log ? bb_log : "/system/bin/busybox");
-    char *syslogd[] = { bbl, "syslogd", "-n",
-                        "-O", "/run/messages", "-s", "256", "-b", "2", NULL };
-    char *klogd[]   = { bbl, "klogd", "-n", NULL };
+    char *syslogd[SYSLOGD_ARGC + 1];
+    char *klogd[KLOGD_ARGC + 1];
+    syslogd_argv(syslogd, bbl);
+    klogd_argv(klogd, bbl);
 
     /* EchoMuse itself, via its OWN supervisor rather than directly.
      *

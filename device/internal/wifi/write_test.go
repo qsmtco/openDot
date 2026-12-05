@@ -78,7 +78,15 @@ func ownSupplicantForTest(t *testing.T) {
 	if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	old := emosSuppP
+	// ownSupplicant reads the exec bit, so the stub must have one whatever
+	// the host's umask is.
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, oldLocal := emosSuppP, dataLocalSuppP
 	emosSuppP = path
-	t.Cleanup(func() { emosSuppP = old })
+	// Absent, so the other path init looks at cannot make this pass by
+	// accident on a machine that happens to have one.
+	dataLocalSuppP = filepath.Join(dir, "not-there", "wpa_supplicant")
+	t.Cleanup(func() { emosSuppP, dataLocalSuppP = old, oldLocal })
 }

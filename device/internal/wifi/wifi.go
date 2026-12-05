@@ -98,10 +98,20 @@ const (
 	aidWifi = 1010
 
 	// emOS's own supplicant, present only in images that carry the payload's
-	// WiFi tools. Its presence is what init selects on (first_exec in
+	// WiFi tools. Its presence is what init selects on (station_supplicant in
 	// emos/init/init.c), so it is also what decides who must be able to read
 	// the conf we write.
-	emosSupp = "/sbin/wpa_supplicant"
+	//
+	// TWO PATHS, because init tries two. /sbin is the ramdisk, where an image
+	// installs it; /data/local/bin is where a hand-provisioned device has it.
+	// On the RS03QR (2026-12-04) only the second exists, so testing /sbin
+	// alone answered "Amazon's supplicant" while init was starting OURS — and
+	// the conf's mode, its owner and the wowlan line all followed that answer.
+	//
+	// PRESENT AND EXECUTABLE at either path, because that — not existence — is
+	// what init's first_exec() tests with access(X_OK). See isExec.
+	emosSupp      = "/sbin/wpa_supplicant"
+	dataLocalSupp = "/data/local/bin/wpa_supplicant"
 
 	// 20s (the provisioning wizard's window) proved too tight on hardware
 	// for a network the framework hasn't joined before — autojoin's scan
@@ -161,6 +171,12 @@ var (
 	// is the whole assertion.
 	chownFile = os.Chown
 )
+
+// dataLocalSuppP is the other place init looks for our supplicant, and the one
+// that exists on a hand-provisioned image: /sbin is the ramdisk and may carry
+// none. A seam of its own so a test can pose either layout — see
+// ownSupplicant.
+var dataLocalSuppP = dataLocalSupp
 
 func onEmOS() bool { return baseOS() == platform.EmOS }
 
@@ -415,12 +431,13 @@ func composeConf(ssid []byte, psk string) string {
 // way in but a cable. Measured on EFF 2026-09-20, after a WiFi change wrote the
 // file and the next boot tried to read it.
 //
-// Selected on the same test init uses (first_exec in emos/init/init.c), rather
-// than on the base OS: a FireOS 5 image carries no /sbin/wpa_supplicant, since
+// Selected on the same test init uses (station_supplicant in emos/init/init.c),
+// rather than on the base OS: a FireOS 5 image carries neither of ours, since
 // the payload's WiFi tools ship only in the ARM32 image, and that is exactly
-// the fleet this stranded. Drop the binary in and both halves switch together.
+// the fleet this stranded. Drop the binary in and both halves switch together —
+// which is why BOTH of init's paths are checked here, see emosSupp.
 func confMode() (mode os.FileMode, wifiOwned bool) {
-	if _, err := os.Stat(emosSuppP); err == nil {
+	if ownSupplicant() {
 		return 0o600, false
 	}
 	return 0o660, true
@@ -524,10 +541,46 @@ func enableWifi() error {
 }
 
 // ownSupplicant reports whether emOS's own hostap 2.10 supplicant is the one
-// init starts, rather than Amazon's (FireOS 5 images carry none of ours).
+// init starts, rather than Amazon's (FireOS 5 images carry neither of ours).
+//
+// EITHER path counts, because init tries both: /sbin/wpa_supplicant from the
+// ramdisk, then /data/local/bin/wpa_supplicant from a hand-provisioned /data.
+// Testing only /sbin was the Go half of the RS03QR bug (2026-12-04): the image
+// carries ours in /data/local/bin, so init starts OUR supplicant while this
+// said Amazon's — and the conf mode, the chown and the
+// wowlan_disconnect_on_deinit line all followed the wrong answer.
+//
+// PRESENT AND EXECUTABLE, which is what init tests. first_exec() in
+// emos/init/init.c:1677-1683 walks its candidates with access(X_OK), so a file
+// that exists but is not executable is not one init will ever start. Answering
+// yes anyway writes a 0600 root-only conf for Amazon's supplicant to read as
+// uid 1010 — the EFF 2026-09-20 strand, reintroduced by the 2026-12-04 fix in
+// a new form. It is reachable: `adb push` does not set the exec bit, so a
+// hand-provisioned image carries 0644 until a chmod runs.
 func ownSupplicant() bool {
-	_, err := os.Stat(emosSuppP)
-	return err == nil
+	for _, p := range []string{emosSuppP, dataLocalSuppP} {
+		if isExec(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isExec mirrors the test init makes — access(path, X_OK) — rather than merely
+// asking whether the path exists.
+//
+// A directory is not a candidate: os.Stat succeeds on one, exec does not, and
+// an interrupted copy can leave a directory where a file belongs.
+//
+// Any one of the three exec bits is enough, which is what X_OK asks of the
+// caller's class. Only the exec bits matter here, so a file mid-copy at 0644 is
+// not mistaken for a supplicant that will run.
+func isExec(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return !st.IsDir() && st.Mode().Perm()&0o111 != 0
 }
 
 // leaveOnDeinit makes the running supplicant deauthenticate and clear its keys
