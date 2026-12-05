@@ -196,7 +196,7 @@ The SSID suffix the daemon would log comes from `/sys/class/net/wlan0/address`, 
 
 Build it with [emos/tools/build-wpa-supplicant.sh](emos/tools/build-wpa-supplicant.sh). Run that script from `emos/tools`. It downloads hostap 2.10, checks the pin above, clones libnl-tiny at `40493a655d8caa2ccf5206dde1e733abe2920432`, and builds a static ARM32 `wpa_supplicant` and `wpa_cli` with the API 21 clang. The `.config` it writes includes `CONFIG_AP=y`, nl80211, libnl-tiny, and internal TLS. The script also patches `priv_netlink.h` to include `<linux/netlink.h>` before hostap's own struct copies, which is what makes the NDK headers compile.
 
-The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. The daemon looks there before `/sbin/wpa_supplicant`. A copy under `/sbin` disappears on reboot. `/system/bin/wpa_supplicant` is Amazon's and is not built with `CONFIG_AP`. The setup access point is the `/data` binary on `p2p0`, in AP mode. Keep it on `/data` because the image's ramdisk copy does not survive. The script's `.config` includes `CONFIG_AP=y`, which is what `mode=2` needs.
+The binary that was installed is the stripped `wpa_supplicant` from that script, at `/data/local/bin/wpa_supplicant`. The daemon looks there before `/sbin/wpa_supplicant`, and so does init: its station path tries `/sbin/wpa_supplicant`, then `/data/local/bin/wpa_supplicant`, then Amazon's `/system/bin/wpa_supplicant` (`station_supplicant()` in `emos/init/init.c`, pinned by `emos/init/suppcheck.c`). `wpa_cli` is resolved over the same three places in the same order (`station_cli()`), because the cli has to reach the ctrl socket of the supplicant that is running and Amazon's cannot attach to ours. A copy under `/sbin` disappears on reboot. `adb push` sets no exec bit, so `chmod 755` both binaries or init skips them. `/system/bin/wpa_supplicant` is Amazon's, needs Android IPC, and is not built with `CONFIG_AP`. The setup access point is the `/data` binary on `p2p0`, in AP mode. Keep it on `/data` because the image's ramdisk copy does not survive. The script's `.config` includes `CONFIG_AP=y`, which is what `mode=2` needs.
 
 ## busybox
 
@@ -220,6 +220,8 @@ ln -sf /data/local/bin/busybox /sbin/ip
 
 init's `firewall()` sets `INPUT` to `DROP`, then accepts the loopback, established connections, DHCP replies, mDNS, and ICMP. A new TCP connection would die there. The same function inserts `iptables -I INPUT 1 -i p2p0 -j ACCEPT`, so the whole setup interface is admitted: the page on TCP 80 and DHCP on UDP 67, which is the rule that was verified. A TCP-80-only rule would still drop DHCP.
 
+It also inserts `iptables -I INPUT 1 -i wlan0 -p tcp --dport 80 -j ACCEPT`, which is the station side: once the Dot joins the LAN, its settings page is reached over `wlan0`, and without that rule the SYN is dropped while ping still answers (`emos/init/fwcheck.c` pins both rules).
+
 ## Copy the payload
 
 emOS has no `adbd`. From the serial shell, `/init recovery` reboots to TWRP, and `adb` comes back. `/data` is the userdata partition and survives that reboot. Push from the host:
@@ -229,9 +231,15 @@ adb shell mkdir -p /data/local/bin /data/local/share/echomuse/oww
 adb push server /data/local/bin/server_a
 adb shell ln -sfn server_a /data/local/bin/server
 adb push controller/device_payloads/start_server.sh /data/local/bin/start_server.sh
-adb shell chmod 755 /data/local/bin/start_server.sh /data/local/bin/server_a
-adb push wpa_supplicant /data/local/bin/wpa_supplicant
+adb push wpa_supplicant wpa_cli /data/local/bin/
+# chmod 755, NOT optional: `adb push` does not set the exec bit, and init
+# selects a supplicant with access(X_OK) — a 0644 one is skipped, so it starts
+# Amazon's, which runs as uid 1010 and then cannot read the conf emOS wrote at
+# 0600 for the binary it thought would run. That boots with no network at all.
+adb shell chmod 755 /data/local/bin/start_server.sh /data/local/bin/server_a \
+  /data/local/bin/wpa_supplicant /data/local/bin/wpa_cli
 adb push busybox /data/local/bin/busybox
+adb shell chmod 755 /data/local/bin/busybox
 adb push melspectrogram.onnx embedding_model.onnx silero_vad.onnx \
   hey_jarvis_v0.1.onnx alexa_v0.1.onnx hey_mycroft_v0.1.onnx hey_rhasspy_v0.1.onnx \
   libonnxruntime.so /data/local/share/echomuse/oww/

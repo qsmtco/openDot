@@ -886,28 +886,82 @@ def test_em_wifi_rides_in_both_architectures():
     assert not optional & every, "an optional binary must not be required"
 
 
+def flat(text):
+    """
+    A shell script with its line continuations joined and runs of whitespace
+    collapsed, so an assertion can name a command's ARGUMENTS rather than the
+    column they happen to be wrapped at.
+    """
+    return re.sub(r"\s+", " ", text.replace("\\\n", ""))
+
+
 def test_em_wifi_resolves_its_tools_the_way_init_does():
     """
     The script and init must agree about which wpa_cli and wpa_supplicant are
     in play, and the only way to guarantee that is the same list in the same
     order. A hardcoded /sbin is what made em-wifi refuse on FireOS 5.
+
+    BOTH lists have three entries, because /sbin is absent on an image
+    provisioned by hand and the working 2.10 build then lives in
+    /data/local/bin (RS03QR, 2026-12-04). Still ours-first: Amazon's stays
+    last, so a FireOS 5 image with neither of ours is unchanged.
+
+    wpa_cli was left at two entries when the supplicant went to three, and that
+    is a second way to strand the same device: Amazon's cli cannot attach to
+    our supplicant's ctrl socket ("Failed to connect to non-global
+    ctrl_ifname"), and the reassociate nudge it carries out is what connects
+    the station at all. Both halves are pinned, so neither can be fixed alone
+    again.
     """
     root = Path(__file__).resolve().parents[2]
     script = (root / "emos" / "device" / "em-wifi").read_text()
 
-    for tool in ("wpa_cli", "wpa_supplicant"):
-        assert f"/sbin/{tool} /system/bin/{tool}" in script, (
-            f"em-wifi must try /sbin/{tool} then /system/bin/{tool}, as "
-            f"init.c's supps[]/clis[] do"
-        )
+    assert ("/sbin/wpa_cli /data/local/bin/wpa_cli /system/bin/wpa_cli"
+            ) in flat(script), (
+        "em-wifi must try /sbin, then /data/local/bin, then /system/bin for "
+        "wpa_cli — the same order as station_cli() in init.c"
+    )
+    assert ("/sbin/wpa_supplicant /data/local/bin/wpa_supplicant "
+            "/system/bin/wpa_supplicant") in flat(script), (
+        "em-wifi must try /sbin, then /data/local/bin, then /system/bin — "
+        "the same order as station_supplicant() in init.c"
+    )
     assert "CLI=/sbin/wpa_cli" not in script, "em-wifi hardcodes /sbin again"
-    assert "SUP=/sbin/wpa_supplicant" not in script, "em-wifi hardcodes /sbin again"
+    # Both lists must have THREE entries, in this branch's order. The
+    # two-entry forms are the half-fixes these assertions exist to catch.
+    assert "/sbin/wpa_cli /system/bin/wpa_cli" not in flat(script), (
+        "em-wifi dropped /data/local/bin/wpa_cli again"
+    )
+    assert "/sbin/wpa_supplicant /system/bin/wpa_supplicant" not in flat(script), (
+        "em-wifi dropped /data/local/bin/wpa_supplicant again"
+    )
 
     init_c = (root / "emos" / "init" / "init.c").read_text()
-    for tool in ("wpa_cli", "wpa_supplicant"):
-        assert f'"/sbin/{tool}"' in init_c and f'"/system/bin/{tool}"' in init_c, (
-            f"init.c no longer resolves {tool} this way — em-wifi mirrors it"
+    # Both resolvers, both with all three places, both falling back to
+    # Amazon's path rather than to NULL. One table, so the supplicant and the
+    # cli cannot diverge again — that divergence WAS the half-fix.
+    for fn, define, cands in (
+        ("station_supplicant", "SUPP", "station_supps"),
+        ("station_cli", "CLI", "station_clis"),
+    ):
+        for suffix in ("_SBIN", "_DATA_LOCAL", "_SYSTEM"):
+            assert f"#define {define}{suffix} " in init_c, (
+                f"init.c's {fn} candidate list lost {define}{suffix}"
+            )
+        assert f"return p ? p : {define}_SYSTEM;" in init_c, (
+            f"{fn}() must fall back to Amazon's path rather than to NULL"
         )
+        assert f"first_exec({cands})" in init_c, (
+            f"{fn}() must resolve through first_exec, the only one that "
+            f"requires X_OK"
+        )
+    for tool in ("wpa_cli", "wpa_supplicant"):
+        for place in ("/sbin", "/data/local/bin", "/system/bin"):
+            assert f'"{place}/{tool}"' in init_c, (
+                f"init.c no longer resolves {tool} in {place} — em-wifi mirrors "
+                f"it, and dropping /data/local/bin is the half-fix that made a "
+                f"hand-provisioned image drive Amazon's binary"
+            )
 
 
 def test_build_sh_installs_em_wifi_unconditionally():
@@ -960,6 +1014,35 @@ def test_em_wifi_writes_a_conf_the_wifi_user_can_read():
             "em-wifi sets the conf 0600 unconditionally again; that mode is "
             "only acceptable after chown has failed"
         )
+
+
+def test_em_wifi_treats_both_of_our_supplicants_as_ours():
+    """
+    wowlan_disconnect_on_deinit is for OUR hostap, and init now starts it from
+    either /sbin (the ramdisk) or /data/local/bin (a hand-provisioned image).
+    em-wifi keyed the field off /sbin alone, so on the RS03QR — where only the
+    /data copy exists — it wrote a conf without the field its own root-run
+    supplicant needs, and that supplicant then left the old link and PTK in the
+    firmware. Amazon's on FireOS 5 may predate the field and refuses the whole
+    conf, so the condition must still exclude it.
+    """
+    root = Path(__file__).resolve().parents[2]
+    script = flat((root / "emos" / "device" / "em-wifi").read_text())
+
+    assert ('[ "$SUP" = /sbin/wpa_supplicant ] || '
+            '[ "$SUP" = /data/local/bin/wpa_supplicant ]') in script, (
+        "em-wifi must write the wowlan field for both of our supplicant paths "
+        "and never for Amazon's"
+    )
+    # The condition lives in a function so the shell check can drive the
+    # SHIPPED test rather than restate it — see emos/device/em-wifi-check.sh's
+    # expect_wowlan, which is the coverage this condition used to lack.
+    assert "wowlan_on_deinit()" in script, (
+        "the wowlan condition must stay a function; em-wifi-check.sh drives it"
+    )
+    assert "if wowlan_on_deinit; then" in script, (
+        "the conf writer must call wowlan_on_deinit rather than inline the test"
+    )
 
 
 # ── Donut: LK keeps 199 bytes of cmdline, and the ramdisk rides on initrd= ───

@@ -346,7 +346,7 @@ answer is SILENT on hardware** — that is the criterion for adding another: a
 parser over a file written by the other half of the project, where being wrong
 looks like something else entirely (a wrong password, a dropped console, a
 device that never associates, a system partition that is not the one this
-image was built beside, two devices sharing a serial). `emos/device/em-wifi-check.sh` is the ninth, and the one in shell: it sources `em-wifi` and drives `security_of()` with every flag form hostap 2.10's `wpa_supplicant_ie_txt()` prints, because testing SAE before PSK refused every WPA2/WPA3 transition-mode network as WPA3 (2026-09-23). CI runs all nine, builds the init for aarch64
+image was built beside, two devices sharing a serial). `emos/device/em-wifi-check.sh` is the ninth, and the one in shell: it sources `em-wifi` and drives `security_of()` with every flag form hostap 2.10's `wpa_supplicant_ie_txt()` prints, because testing SAE before PSK refused every WPA2/WPA3 transition-mode network as WPA3 (2026-09-23). The RS03QR bring-up (2026-12-04) added three more, each for a failure that presents as something else entirely: `suppcheck` for which supplicant the station path starts — Amazon's aborts before `main()` under emOS, so the device simply never joins — `fwcheck` for the INPUT exceptions, where a missing rule is a service listening on a port that nothing answers, and `syslogcheck` for busybox syslogd's argv, where a flag this build does not have writes usage text into `/run/net.log` in place of the boot. CI runs every one of them, builds the init for aarch64
 in the pinned compiler image, and
 asserts the result is static — a dynamically linked PID 1 produces no output
 at all, which is indistinguishable from a kernel that never started.

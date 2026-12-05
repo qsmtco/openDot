@@ -271,6 +271,9 @@ cd emos/init && cc -O2 -o /tmp/serialcheck serialcheck.c && /tmp/serialcheck
 cd emos/init && cc -O2 -o /tmp/trialcheck trialcheck.c && /tmp/trialcheck
 cd emos/init && cc -O2 -o /tmp/devcheck devcheck.c && /tmp/devcheck
 cd emos/init && cc -O2 -o /tmp/sshcheck sshcheck.c && /tmp/sshcheck
+cd emos/init && cc -O2 -o /tmp/suppcheck suppcheck.c && /tmp/suppcheck
+cd emos/init && cc -O2 -o /tmp/fwcheck fwcheck.c && /tmp/fwcheck
+cd emos/init && cc -O2 -o /tmp/syslogcheck syslogcheck.c && /tmp/syslogcheck
 sh emos/device/em-wifi-check.sh
 ```
 

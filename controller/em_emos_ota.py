@@ -269,11 +269,11 @@ SBIN_ASSETS = ("wpa_supplicant", "wpa_cli", "em-wifi", "busybox")
 
 
 # What rides in BOTH images. em-wifi is a shell script init never execs, and
-# it resolves wpa_cli and wpa_supplicant the same /sbin-then-/system/bin way
-# init does — so adding it to a FireOS 5 image changes nothing about which
-# supplicant runs, which is the constraint the rest of this payload is held to.
-# e2fsck is the deliberate exception: init does exec it, so a FireOS 5 image
-# checks /data with ours instead of Amazon's (see NEEDS_OWN_E2FSCK).
+# it resolves wpa_cli and wpa_supplicant the same /sbin, /data/local/bin,
+# /system/bin way init does — so adding it to a FireOS 5 image changes nothing
+# about which supplicant runs, which is the constraint the rest of this payload
+# is held to. e2fsck is the deliberate exception: init does exec it, so a FireOS
+# 5 image checks /data with ours instead of Amazon's (see NEEDS_OWN_E2FSCK).
 #
 # Without it a FireOS 5 device has no console way to set WiFi at all, and that
 # is most of the fleet. Found on Office, 2026-09-21: emos-v0.8, /sbin/em-wifi

@@ -256,10 +256,15 @@ func TestEmosConfLeavesOnDeinitOnlyForOurSupplicant(t *testing.T) {
 				if err := os.WriteFile(supp, []byte("#!/bin/sh\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
+				// ownSupplicant reads the exec bit; WriteFile's is umasked.
+				if err := os.Chmod(supp, 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
-			old := emosSuppP
-			t.Cleanup(func() { emosSuppP = old })
+			old, oldLocal := emosSuppP, dataLocalSuppP
+			t.Cleanup(func() { emosSuppP, dataLocalSuppP = old, oldLocal })
 			emosSuppP = supp
+			dataLocalSuppP = supp + ".other"
 
 			conf := composeConf([]byte("net"), "12345678")
 			if got := strings.Contains(conf, line); got != tc.want {
@@ -272,32 +277,204 @@ func TestEmosConfLeavesOnDeinitOnlyForOurSupplicant(t *testing.T) {
 	}
 }
 
+// Which supplicant init will start decides the conf's mode, and init now tries
+// TWO of our paths before Amazon's: /sbin/wpa_supplicant from the ramdisk and
+// /data/local/bin/wpa_supplicant from a hand-provisioned image. The RS03QR
+// carries only the second (2026-12-04), so a check of /sbin alone answered
+// "Amazon's" while init was starting ours — the two halves have to agree or the
+// conf is written for a binary that does not run.
+//
+// The mode column is the exec bit, not decoration: init selects with
+// access(X_OK), so a 0644 supplicant is one it will never start and this must
+// answer "Amazon's" for it. See TestOwnSupplicantRequiresExecBit for the same
+// fact asserted on the predicate alone, and the "present but not executable"
+// cases in emos/init/suppcheck.c (:144-179, which were :120-135 before the
+// wpa_cli cases landed) for the C half of the pair.
+func TestConfModeFollowsEitherSupplicantPath(t *testing.T) {
+	const (
+		absent     = os.FileMode(0)
+		executable = os.FileMode(0o755)
+		noExec     = os.FileMode(0o644)
+	)
+	for _, tc := range []struct {
+		name      string
+		sbin      os.FileMode // /sbin/wpa_supplicant, the ramdisk
+		dataLocal os.FileMode // /data/local/bin/wpa_supplicant, the payload
+		wantMode  os.FileMode
+		wantOwned bool
+	}{
+		{"emOS, only data-local: ours runs", absent, executable, 0o600, false},
+		{"emOS, sbin: ours runs, unchanged", executable, absent, 0o600, false},
+		{"emOS, both: ours runs", executable, executable, 0o600, false},
+		// An image where the payload arrived without its chmod. init starts
+		// Amazon's, so the conf has to be readable by AID_WIFI.
+		{"emOS, data-local present but not executable: Amazon's runs", absent, noExec, 0o660, true},
+		{"emOS, sbin present but not executable: Amazon's runs", noExec, absent, 0o660, true},
+		{"emOS, neither: Amazon's, unchanged", absent, absent, 0o660, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sbin := filepath.Join(dir, "sbin", "wpa_supplicant")
+			dataLocal := filepath.Join(dir, "data", "local", "bin", "wpa_supplicant")
+			for path, perm := range map[string]os.FileMode{sbin: tc.sbin, dataLocal: tc.dataLocal} {
+				if perm == absent {
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("#!/bin/sh\n"), perm); err != nil {
+					t.Fatal(err)
+				}
+				// WriteFile's perm is filtered by the umask, and this case is
+				// ABOUT the mode: set it outright so a host with an unusual
+				// umask cannot turn 0755 into 0755-and-no-exec.
+				if err := os.Chmod(path, perm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldSbin, oldLocal := emosSuppP, dataLocalSuppP
+			t.Cleanup(func() { emosSuppP, dataLocalSuppP = oldSbin, oldLocal })
+			emosSuppP, dataLocalSuppP = sbin, dataLocal
+
+			mode, owned := confMode()
+			if mode != tc.wantMode || owned != tc.wantOwned {
+				t.Errorf("confMode() = (%#o, %v), want (%#o, %v)",
+					mode, owned, tc.wantMode, tc.wantOwned)
+			}
+			// "wifiOwned" means Amazon's supplicant is the one that runs,
+			// so ownSupplicant must answer the opposite of it.
+			if got := ownSupplicant(); got != !tc.wantOwned {
+				t.Errorf("ownSupplicant() = %v, want %v", got, !tc.wantOwned)
+			}
+		})
+	}
+}
+
+// The predicate itself, without confMode in the way: present AND executable at
+// either of init's two paths, exactly as first_exec() decides with
+// access(X_OK) (emos/init/init.c:1677-1683).
+//
+// The 0644 rows are the defect this test exists for. `adb push` sets no exec
+// bit (README.md's payload copy), and a /data/local/bin/wpa_supplicant left at
+// 0644 made this answer "ours" — so the conf went down 0600 root-owned while
+// init started Amazon's, which drops to uid 1010 and cannot read it. The device
+// then boots with no network and no way in but a cable (EFF, 2026-09-20).
+// init's side of the same rule is pinned by the two "not executable" cases at
+// emos/init/suppcheck.c:144-179 (sbin and data-local, both 0644 → Amazon's), so
+// the two halves cannot drift apart in silence again — that asymmetry is why
+// the Go half survived a green run.
+func TestOwnSupplicantRequiresExecBit(t *testing.T) {
+	type file struct {
+		mode os.FileMode // 0 = absent
+		dir  bool        // a directory where the binary belongs
+	}
+	for _, tc := range []struct {
+		name      string
+		sbin      file
+		dataLocal file
+		want      bool
+	}{
+		{"sbin executable", file{mode: 0o755}, file{}, true},
+		{"sbin 0644", file{mode: 0o644}, file{}, false},
+		{"data-local executable", file{}, file{mode: 0o755}, true},
+		{"data-local 0644", file{}, file{mode: 0o644}, false},
+		{"both 0644", file{mode: 0o644}, file{mode: 0o644}, false},
+		{"neither present", file{}, file{}, false},
+		// os.Stat succeeds on a directory; exec on one does not.
+		{"data-local is a directory", file{}, file{mode: 0o755, dir: true}, false},
+		{"sbin is a directory", file{mode: 0o755, dir: true}, file{}, false},
+		// One byte of the triple is enough: init asks for any exec bit, and
+		// a group-only 0750 is a real layout on a shared /data.
+		{"sbin 0711", file{mode: 0o711}, file{}, true},
+		{"data-local 0750", file{}, file{mode: 0o750}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sbin := filepath.Join(dir, "sbin", "wpa_supplicant")
+			dataLocal := filepath.Join(dir, "data", "local", "bin", "wpa_supplicant")
+			for path, f := range map[string]file{sbin: tc.sbin, dataLocal: tc.dataLocal} {
+				if f.mode == 0 {
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if f.dir {
+					if err := os.Mkdir(path, f.mode); err != nil {
+						t.Fatal(err)
+					}
+					// Mkdir's perm is filtered by the umask too; the case is
+					// about a 0755 DIRECTORY being skipped.
+					if err := os.Chmod(path, f.mode); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := os.WriteFile(path, []byte("#!/bin/sh\n"), f.mode); err != nil {
+					t.Fatal(err)
+				}
+				// WriteFile's perm is filtered by the umask and this case is
+				// ABOUT the mode, so set it outright.
+				if err := os.Chmod(path, f.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldSbin, oldLocal := emosSuppP, dataLocalSuppP
+			t.Cleanup(func() { emosSuppP, dataLocalSuppP = oldSbin, oldLocal })
+			emosSuppP, dataLocalSuppP = sbin, dataLocal
+
+			if got := ownSupplicant(); got != tc.want {
+				t.Errorf("ownSupplicant() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // The conf we write on emOS has to be readable by whichever supplicant init
 // will start, and the two run as different users. Writing it root-only on a
 // FireOS 5 image left Amazon's supplicant unable to open it: it exited at
 // startup and the device booted with no network at all (EFF, 2026-09-20).
 func TestEmosConfIsReadableByTheSupplicantThatReadsIt(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		ownSupp   bool // the image carries /sbin/wpa_supplicant
+		name string
+		// where our supplicant is: "sbin", "data-local" or "" for neither.
+		// data-local is the layout on the RS03QR, and the one a /sbin-only
+		// check used to read as "Amazon's".
+		where     string
 		wantMode  os.FileMode
 		wantOwned bool // handed to AID_WIFI
 	}{
-		{"FireOS 5 image: Amazon's supplicant, running as wifi", false, 0o660, true},
-		{"FireOS 6 image: emOS's own supplicant, running as root", true, 0o600, false},
+		{"FireOS 5 image: Amazon's supplicant, running as wifi", "", 0o660, true},
+		{"FireOS 6 image: emOS's own supplicant in /sbin, running as root", "sbin", 0o600, false},
+		{"RS03QR image: emOS's own supplicant in /data/local/bin, running as root", "data-local", 0o600, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			onBase(t, platform.EmOS, "", "ctrl_interface="+emosDir+"\n")
 
-			supp := filepath.Join(t.TempDir(), "wpa_supplicant")
-			if tc.ownSupp {
-				if err := os.WriteFile(supp, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			dir := t.TempDir()
+			supp := filepath.Join(dir, "sbin", "wpa_supplicant")
+			dataLocal := filepath.Join(dir, "data", "local", "bin", "wpa_supplicant")
+			present := supp
+			if tc.where == "data-local" {
+				present = dataLocal
+			}
+			if tc.where != "" {
+				if err := os.MkdirAll(filepath.Dir(present), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(present, []byte("#!/bin/sh\n"), 0o755); err != nil {
 					t.Fatalf("writing the stub supplicant: %v", err)
 				}
+				// WriteFile's perm is masked by the umask, and ownSupplicant
+				// now reads the exec bit — so set it rather than assume it.
+				if err := os.Chmod(present, 0o755); err != nil {
+					t.Fatalf("chmod the stub supplicant: %v", err)
+				}
 			}
-			oldSupp, oldChown := emosSuppP, chownFile
-			t.Cleanup(func() { emosSuppP, chownFile = oldSupp, oldChown })
-			emosSuppP = supp
+			oldSupp, oldLocal, oldChown := emosSuppP, dataLocalSuppP, chownFile
+			t.Cleanup(func() { emosSuppP, dataLocalSuppP, chownFile = oldSupp, oldLocal, oldChown })
+			emosSuppP, dataLocalSuppP = supp, dataLocal
 
 			chowned := map[string][2]int{}
 			chownFile = func(path string, uid, gid int) error {
@@ -325,13 +502,13 @@ func TestEmosConfIsReadableByTheSupplicantThatReadsIt(t *testing.T) {
 				}
 				// The directory has to allow both traversal and, for
 				// save_config from the wizard's WiFi step, writing.
-				dir, err := os.Stat(filepath.Dir(path))
+				confDir, err := os.Stat(filepath.Dir(path))
 				if err != nil {
 					t.Fatalf("stat dir: %v", err)
 				}
-				if dir.Mode().Perm()&0o070 != 0o070 {
+				if confDir.Mode().Perm()&0o070 != 0o070 {
 					t.Errorf("directory mode %#o does not give the wifi group rwx, "+
-						"so save_config cannot rewrite the conf", dir.Mode().Perm())
+						"so save_config cannot rewrite the conf", confDir.Mode().Perm())
 				}
 			} else if ok {
 				t.Errorf("root's own supplicant needs no chown, got %v", owner)

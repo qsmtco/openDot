@@ -242,6 +242,13 @@ TCP 80 is the page and UDP 67 is DHCP; accepting only TCP 80 would drop
 the lease. ICMP was already allowed, which is why ping worked before the
 page did.
 
+It also inserts `iptables -I INPUT 1 -i wlan0 -p tcp --dport 80 -j ACCEPT`,
+for the same page on the station side. Without it, a Dot that HAS joined the
+LAN still refuses the page: on 2026-12-04 the laptop's `curl` sat at HTTP 000
+against a socket `netstat` showed as `:::80 LISTEN`, while ping answered in
+3-6ms both ways. Port 80 only — the rest of wlan0's inbound traffic stays
+dropped. `emos/init/fwcheck.c` pins both rules.
+
 After a power loss, init enters setup mode when no station is saved and
 creates `/run/setup-mode`. The daemon then runs the radio sequence with no
 manual commands. When `/run/setup-mode` exists, the daemon writes

@@ -50,3 +50,5 @@ device/tools/speaker_profile/*.wav
 coverage.out
 coverage.json
 *.cover
+.crabcakes/feed.json
+.crabcakes/feed-updates.jsonl

@@ -69,6 +69,29 @@ network_block() {
     printf '}\n'
 }
 
+# Does the conf need wowlan_disconnect_on_deinit, for the supplicant this run
+# resolved into $SUP?
+#
+# That field is for OUR hostap 2.10, and only for it: chown/conffile are
+# written for the binary init will start. Amazon's FireOS 5 supplicant may
+# predate the field and refuse the whole conf, so it must never see one.
+#
+# Both of OUR paths count -- /sbin is the image's, /data/local/bin the hand-
+# provisioned one, and they are the same root-run build. Keying off /sbin alone
+# wrote a conf without the field on the RS03QR (2026-12-04), whose only copy of
+# ours is in /data/local/bin; that supplicant then left the old link and its PTK
+# in the firmware, and the next join had its PTK refused for minutes.
+#
+# A function rather than an inline test so em-wifi-check.sh can drive it with
+# each resolved SUP, which is what makes "the wowlan condition is covered" true
+# of the shipped code rather than of a copy of it (expect_wowlan). The Python
+# side pins the same condition in
+# test_em_wifi_treats_both_of_our_supplicants_as_ours.
+wowlan_on_deinit() {
+    [ "$SUP" = /sbin/wpa_supplicant ] ||
+    [ "$SUP" = /data/local/bin/wpa_supplicant ]
+}
+
 # Sourced by em-wifi-check.sh for the functions above.
 [ "${EM_WIFI_LIB:-}" = 1 ] && return 0
 
@@ -76,9 +99,10 @@ CONF=/data/emos/wpa.conf
 ANDROID_CONF=/data/misc/wifi/wpa_supplicant.conf
 
 # OURS WHEN THE IMAGE CARRIES IT, AMAZON'S OTHERWISE -- the same list, in the
-# same order, as supps[] and clis[] in init.c. This script and init must agree
-# about which binaries are in play, and the only way to guarantee that is to
-# resolve them by the same rule rather than to name one.
+# same order, as station_supplicant()'s and station_cli()'s candidates in
+# init.c. This script and init must agree about which binaries are in play, and
+# the only way to guarantee that is to resolve them by the same rule rather
+# than to name one.
 #
 # It used to hardcode /sbin, which made em-wifi a FireOS 6 tool by accident: a
 # FireOS 5 image deliberately ships no /sbin userspace -- its Amazon supplicant
@@ -87,18 +111,30 @@ ANDROID_CONF=/data/misc/wifi/wpa_supplicant.conf
 # recovery tool is most needed. Nothing here starts a supplicant init would not
 # have started; it writes the same conf and lets init's own supervision
 # restart it.
+#
+# /data/local/bin is in the supplicant list because init looks there too: it is
+# where a hand-provisioned image (the RS03QR, 2026-12-04) has the working 2.10
+# build, and picking Amazon's here instead would drop the wowlan field below on
+# a device whose root-run supplicant is the one that needs it. wpa_cli gets the
+# same three places in the same order, because a cli has to reach the ctrl
+# socket of the supplicant that is RUNNING: Amazon's cannot attach to ours
+# ("Failed to connect to non-global ctrl_ifname"), so on that image the cli
+# list, not just the supplicant list, decided whether WiFi could be set at all.
 first_exec() {
     for c in "$@"; do
         [ -x "$c" ] && { echo "$c"; return 0; }
     done
     return 1
 }
-CLI=$(first_exec /sbin/wpa_cli /system/bin/wpa_cli) || CLI=
-SUP=$(first_exec /sbin/wpa_supplicant /system/bin/wpa_supplicant) || SUP=
+CLI=$(first_exec /sbin/wpa_cli /data/local/bin/wpa_cli \
+                 /system/bin/wpa_cli) || CLI=
+SUP=$(first_exec /sbin/wpa_supplicant /data/local/bin/wpa_supplicant \
+                 /system/bin/wpa_supplicant) || SUP=
 
 [ -n "$CLI" ] || {
-    echo "em-wifi: no wpa_cli in /sbin or /system/bin, so WiFi cannot be set"
-    echo "from here. See /run/net.log for what the boot is doing."
+    echo "em-wifi: no wpa_cli in /sbin, /data/local/bin or /system/bin, so"
+    echo "WiFi cannot be set from here. See /run/net.log for what the boot"
+    echo "is doing."
     exit 1
 }
 
@@ -146,7 +182,8 @@ fi
 # one on a throwaway config; we want its radio, not its networks.
 if ! pgrep wpa_supplicant >/dev/null 2>&1; then
     [ -n "$SUP" ] || {
-        echo "em-wifi: no supplicant running and none in /sbin or /system/bin."
+        echo "em-wifi: no supplicant running and none in /sbin,"
+        echo "/data/local/bin or /system/bin. Start one, or give init a conf."
         exit 1
     }
     mkdir -p "$CTRL"
@@ -358,9 +395,9 @@ mkdir -p /data/emos
 {
     printf 'ctrl_interface=%s\n' "$CTRL"
     printf 'update_config=1\n'
-    # Amazon's supplicant on FireOS 5 may predate this field and would refuse
-    # the whole conf; the retire step below covers it at runtime instead.
-    if [ "$SUP" = /sbin/wpa_supplicant ]; then
+    # Amazon's supplicant, and any other cli-supplied path, gets no wowlan
+    # field; see wowlan_on_deinit above.
+    if wowlan_on_deinit; then
         printf 'wowlan_disconnect_on_deinit=1\n'
     fi
     network_block "$ssid_hex" "$psk_line" "$keymgmt"

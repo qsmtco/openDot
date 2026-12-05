@@ -1,11 +1,16 @@
 #!/bin/sh
 # em-wifi-check.sh — em-wifi's security_of() against every flag form
-# wpa_supplicant prints.
+# wpa_supplicant prints, plus the wowlan field's condition.
 #
 # Sources the real script, so this cannot drift from what ships. The vectors
 # follow wpa_supplicant_ie_txt() and the scan-result flag writers in
 # wpa_supplicant/ctrl_iface.c, hostap 2.10 (the version emOS builds): each
 # bracket is [<proto>-<AKMs joined by +>-<ciphers joined by +>(-preauth)].
+#
+# The wowlan cases exist because that condition had NO coverage here: it was
+# pinned only from Python, so a change to the shell half would have been caught
+# by a test that reads the file as TEXT and not by one that runs it. It is
+# driven through wowlan_on_deinit, the function the conf writer calls.
 #
 # Run: sh emos/device/em-wifi-check.sh    (exit 1 on any mismatch)
 set -u
@@ -88,6 +93,41 @@ for psk_line in 'psk="12345678"' ''; do
 done
 if [ "$(network_block 6e6574 '' NONE | grep -c psk)" != 0 ]; then
     echo 'FAIL  an open block carries a psk line'
+    fail=1
+fi
+
+# wowlan_disconnect_on_deinit belongs to OUR supplicant and to no other. Both of
+# our paths are the same root-run hostap 2.10 build, so both must get the field
+# — and Amazon's, which on FireOS 5 may predate it and refuse the whole conf,
+# must not. This is the condition the Python side pins in
+# test_em_wifi_treats_both_of_our_supplicants_as_ours; it is driven here through
+# the shipped function so the shell half cannot drift from it.
+expect_wowlan() {
+    SUP=$1
+    if wowlan_on_deinit; then got=1; else got=0; fi
+    if [ "$got" = "$2" ]; then
+        printf 'ok    wowlan  %s -> %s\n' "$1" "$got"
+    else
+        printf 'FAIL  wowlan  %s -> %s (want %s)\n' "$1" "$got" "$2"
+        fail=1
+    fi
+}
+# The RS03QR's layout: ours in /data/local/bin, which keying off /sbin alone
+# read as Amazon's and left the field out of the conf.
+expect_wowlan /data/local/bin/wpa_supplicant 1
+expect_wowlan /sbin/wpa_supplicant           1
+expect_wowlan /system/bin/wpa_supplicant     0
+# Nothing resolved at all is Amazon's fallback, not a reason to add the field.
+expect_wowlan ''                             0
+
+# And the conf writer must EMIT the field inside that branch, not merely compute
+# the answer: a condition nobody consults writes nothing. sed rather than awk so
+# this adds no dependency the script does not already have.
+if sed -n '/^[[:space:]]*if wowlan_on_deinit; then/{n;p;q;}' "$here/em-wifi" |
+        grep -q 'wowlan_disconnect_on_deinit=1'; then
+    printf 'ok    wowlan  emitted inside the branch\n'
+else
+    printf 'FAIL  wowlan  the conf writer does not emit the field inside it\n'
     fail=1
 fi
 

@@ -2749,6 +2749,42 @@ static const char *station_supplicant(void)
     return p ? p : SUPP_SYSTEM;
 }
 
+/* The station wpa_cli's candidates, IN THE ORDER THEY ARE TRIED — the same
+ * three places, in the same order, as the supplicant's above.
+ *
+ * wpa_cli must be able to reach the ctrl socket of the supplicant that is
+ * RUNNING, and a cli from a different build need not: /system/bin/wpa_cli is
+ * Amazon's, linked against Android IPC, and against our hostap 2.10 it fails
+ * "Failed to connect to non-global ctrl_ifname" — measured on the RS03QR
+ * (2026-12-04), where it is the only cli present. The nudge below is not
+ * optional: this supplicant sits at wpa_state=DISCONNECTED until one
+ * reassociate reaches it, so a cli that cannot attach is a device that never
+ * joins, with the failure showing up only as a missing carrier.
+ *
+ * Overridable for the same reason as the supplicant's list: suppcheck.c poses
+ * each layout on a host with no /sbin, /data or /system. */
+#ifndef CLI_SBIN
+#define CLI_SBIN        "/sbin/wpa_cli"
+#endif
+#ifndef CLI_DATA_LOCAL
+#define CLI_DATA_LOCAL  "/data/local/bin/wpa_cli"
+#endif
+#ifndef CLI_SYSTEM
+#define CLI_SYSTEM      "/system/bin/wpa_cli"
+#endif
+
+static const char *const station_clis[] = { CLI_SBIN, CLI_DATA_LOCAL,
+                                            CLI_SYSTEM, NULL };
+
+/* Which wpa_cli the STATION path nudges with. Never NULL, for the reason
+ * station_supplicant() gives: a missing binary should fail in wpa_cli's own
+ * voice, and the caller always has one value to log and to exec. */
+static const char *station_cli(void)
+{
+    const char *p = first_exec(station_clis);
+    return p ? p : CLI_SYSTEM;
+}
+
 static void net_main(void)
 {
     /* FireOS 6 moved the combo-chip tools under /system/vendor and renamed
@@ -2888,13 +2924,11 @@ static void net_main(void)
      * without getting an address.
      */
     /* Ours when the image carries it, Amazon's otherwise, as for the
-     * supplicant. -p is filled in from the conf at each (re)start. */
-    static const char *const clis[] = { "/sbin/wpa_cli",
-                                        "/system/bin/wpa_cli", NULL };
-    const char *cli = first_exec(clis);
+     * supplicant — see station_cli() for the order and why /data/local/bin is
+     * in it. -p is filled in from the conf at each (re)start. */
+    const char *cli = station_cli();
     char pflag[160] = "-p" WPA_CTRL_DEFAULT;
-    char *reassoc[] = { (char *)(cli ? cli : clis[1]), pflag,
-                        "-iwlan0", "reassociate", NULL };
+    char *reassoc[] = { (char *)cli, pflag, "-iwlan0", "reassociate", NULL };
     /* ntpd is pointed at the GATEWAY by IP, never at a hostname.
      *
      * bionic resolves DNS through Android's property service, not
@@ -3019,7 +3053,7 @@ static void net_main(void)
                 char wst[64];
                 char ctrl[128];
                 wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
-                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                read_wpa_state(cli, ctrl, wst, sizeof wst);
                 if (wpa_state_is_auth_fail(wst))
                     auth_fail_turns++;
                 no_ip_turns++;
@@ -3078,7 +3112,7 @@ static void net_main(void)
                 char wst[64];
                 char ctrl[128];
                 wpa_ctrl_dir(conf, ctrl, sizeof ctrl);
-                read_wpa_state(cli ? cli : clis[1], ctrl, wst, sizeof wst);
+                read_wpa_state(cli, ctrl, wst, sizeof wst);
                 if (wpa_state_is_auth_fail(wst))
                     auth_fail_turns++;
                 no_ip_turns++;
