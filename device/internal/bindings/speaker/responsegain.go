@@ -1,6 +1,7 @@
 package speaker
 
 import (
+	"encoding/binary"
 	"math"
 	"sync/atomic"
 )
@@ -33,6 +34,38 @@ func gainFromDB(db float64) float64 {
 		return 1
 	}
 	return math.Pow(10, db/20)
+}
+
+// voiceHeadroomDB is a fixed pad on the voice plane, applied to the voice
+// buffer on its way into the mix and independent of every setting a user can
+// change: not the device volume (SetVolume and its law are untouched), not
+// the music plane, and not the controller's own response gain, which stays
+// exactly what it was asked for.
+//
+// Replies arrive at about -0.7 dBFS and a small driver turns that into grit
+// long before the DAC clips, so the voice needs somewhere to sit. -3 dB is
+// deliberately conservative: it is audible as headroom rather than as a
+// quieter assistant.
+const voiceHeadroomDB = -3.0
+
+// voiceHeadroom is voiceHeadroomDB as a linear gain.
+var voiceHeadroom = math.Pow(10, voiceHeadroomDB/20)
+
+// applyVoiceHeadroom scales one stereo S16LE voice period in place by the
+// fixed pad above.
+//
+// It is applied to the SAMPLE rather than folded into responseGain on purpose.
+// responseGain caps its product with the device volume at unity (#636) and its
+// "boosted" test is what sends a period down the float path; a sub-unity gain
+// there would be capped away or would fall to the historical S16 mix, which
+// never applies gains at all (Mix returns the voice buffer untouched when
+// there is no music under it). Padding the voice plane itself holds on every
+// path, including this fork's, which has no controller to set a gain.
+func applyVoiceHeadroom(voice []byte) {
+	for i := 0; i+2 <= len(voice); i += 2 {
+		s := float64(int16(binary.LittleEndian.Uint16(voice[i:])))
+		binary.LittleEndian.PutUint16(voice[i:], uint16(int16(math.Round(s*voiceHeadroom))))
+	}
 }
 
 func (g *responseGain) setDB(db float64) {

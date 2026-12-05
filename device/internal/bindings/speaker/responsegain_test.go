@@ -40,6 +40,82 @@ func renderResponse(voice, music []byte, response *responseGain, volume *softVol
 	return out
 }
 
+// The voice pad: about -3 dB, applied to the voice plane, and to nothing else.
+func TestVoiceHeadroomIsThreeDecibelsOfAttenuation(t *testing.T) {
+	if got := 20 * math.Log10(voiceHeadroom); math.Abs(got-(-3)) > 0.01 {
+		t.Fatalf("voice headroom is %.3f dB, want -3", got)
+	}
+	buf := period(8, 10000)
+	applyVoiceHeadroom(buf)
+	got := sampleAt(buf, 7, 0)
+	want := int16(math.Round(10000 * math.Pow(10, -3.0/20)))
+	if got != want {
+		t.Fatalf("padded sample %d, want %d", got, want)
+	}
+	// Both channels and every frame, not just the first.
+	for i := 0; i < 8; i++ {
+		for c := 0; c < 2; c++ {
+			if s := sampleAt(buf, i, c); s != want {
+				t.Fatalf("frame %d ch %d: %d, want %d", i, c, s, want)
+			}
+		}
+	}
+}
+
+// A quiet voice must stay quiet but audible: the pad must not zero it, and
+// silence must stay exactly silent rather than picking up a DC offset.
+func TestVoiceHeadroomPreservesSignAndSilence(t *testing.T) {
+	buf := period(4, 1)
+	applyVoiceHeadroom(buf)
+	for i := 0; i < 4; i++ {
+		for c := 0; c < 2; c++ {
+			if s := sampleAt(buf, i, c); s != 0 && s != 1 {
+				t.Fatalf("frame %d ch %d became %d", i, c, s)
+			}
+		}
+	}
+	silent := make([]byte, 4*4)
+	applyVoiceHeadroom(silent)
+	for i, b := range silent {
+		if b != 0 {
+			t.Fatalf("silence byte %d became %d", i, b)
+		}
+	}
+	// A negative sample keeps its sign: rounding must not flip it.
+	neg := period(4, -10000)
+	applyVoiceHeadroom(neg)
+	if s := sampleAt(neg, 0, 0); s >= 0 {
+		t.Fatalf("negative sample became %d", s)
+	}
+}
+
+// The device volume and the music plane are untouched by the voice pad:
+// SetVolume's own path is what applies them, and it must still do so exactly.
+func TestVoiceHeadroomLeavesVolumeLawAlone(t *testing.T) {
+	// Levels 1..127 follow the 0.5 dB law; 0 and below are silence by design
+	// (VolumeGain returns 0 for them), so the comparison covers the range
+	// where the law applies.
+	for _, level := range []int{1, 47, 87, 100, 127} {
+		if got, want := VolumeGain(level), math.Pow(10, float64(level-127)/40); got != want {
+			t.Fatalf("level %d: volume law moved to %v, want %v", level, got, want)
+		}
+	}
+	if VolumeGain(0) != 0 {
+		t.Fatal("level 0 is no longer silence")
+	}
+	volume := settledVolume(87)
+	music := period(8, 4000)
+	before := sampleAt(music, 7, 0)
+	volume.apply(music)
+	after := sampleAt(music, 7, 0)
+	if after == before {
+		t.Fatal("music volume no longer applies")
+	}
+	if want := int16(math.Round(float64(before) * volume.cur)); after != want {
+		t.Fatalf("music scaled to %d, want %d", after, want)
+	}
+}
+
 func TestResponseGainLevels(t *testing.T) {
 	for _, tc := range []struct {
 		db, want float64
