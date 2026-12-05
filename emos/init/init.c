@@ -3522,16 +3522,24 @@ int main(int argc, char **argv)
      */
     mkdir("/sbin", 0755);
     /* By absolute path, since on FireOS 6 busybox is not in /system/bin and
-     * so not on PATH yet — which is the whole reason these links exist. */
+     * so not on PATH yet — which is the whole reason these links exist.
+     *
+     * "busybox" is itself in `--list`, so a busybox that lives at /sbin would
+     * be linked onto its own name: `ln -sf /sbin/busybox /sbin/busybox` is a
+     * symlink to itself, and the real binary is gone — no udhcpc, no ntpd,
+     * no syslogd, and a console that says "busybox: not found" while wlan0 is
+     * associated and sitting with no address (RS03QR, 2026-12-04, first image
+     * that carried /sbin/busybox). Skip the applet whose link IS the source. */
     const char *bb_app = busybox_path();
     if (!bb_app)
         bb_app = "/system/bin/busybox";
     char applets[512];
     snprintf(applets, sizeof applets,
         "for a in $(%s --list); do "
+        "  [ \"/sbin/$a\" = %s ] && continue; "
         "  [ -e /system/bin/$a ] || [ -e /system/xbin/$a ] || "
         "    %s ln -sf %s /sbin/$a; "
-        "done", bb_app, bb_app, bb_app);
+        "done", bb_app, bb_app, bb_app, bb_app);
     char *link[] = { "/system/bin/sh", "-c", applets, NULL };
     int lst = 0;
     waitpid(spawn(link), &lst, 0);
