@@ -3028,6 +3028,99 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
         "the compat init must still be published loose"
 
 
+import re
+
+
+def _pytest_file_args(joined: str) -> list[str]:
+    """File arguments that reach pytest's argv in a workflow's run text.
+
+    `joined` is every step's `run:` concatenated. A filename appearing in it
+    can mean "pytest ran this" but can equally mean an echo, a `#` comment,
+    the dead branch of a `||`, or a line under `if false; then`. This walks
+    the text line by line as a shell roughly would and keeps only tokens
+    that are positional arguments of a pytest command:
+
+    * comments are dropped (shlex `comments=True`), so a commented-out file
+      is never a token;
+    * `cmd || fallback` -- the fallback runs only when cmd FAILS, so nothing
+      right of `||` counts; `a && b`, `a; b` and `a | b` all run b on the
+      normal path, so each side is read as its own command;
+    * a body under `if false` (or a negated `if [ ! ... ]`) cannot run, so it
+      is skipped until the matching `fi`;
+    * only a command whose word is `pytest`, or `python/python3/py -m pytest`,
+      is read; `echo pytest ...` yields nothing;
+    * option tokens and the value after a value-taking option (`--ignore`,
+      `-k`, `-m`, ...) are not positionals, so `--ignore tests/x.py` does not
+      count as running x.py.
+
+    It is NOT a shell. `continue-on-error`, a step `if:` key, or a condition
+    that is false for some other reason are beyond a text scan -- those are
+    asserted separately by the caller. Other launchers (`uv run pytest`,
+    `tox`) are not recognised: they yield nothing, so the guard fails loudly
+    rather than passing on a guess. Order is preserved; callers assert
+    membership, not order.
+    """
+    import shlex
+
+    # Options whose NEXT token is a value, not a file to run.
+    VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-n", "--rootdir",
+                   "--confcutdir", "--ignore", "--ignore-glob", "--deselect",
+                   "--basetemp", "--cache-dir", "--junitxml", "--log-file",
+                   "--markers", "--maxfail", "--timeout", "-x"}
+    PY = ("python", "python3", "py")
+
+    def argv(segment: str) -> list[str]:
+        try:
+            return shlex.split(segment, comments=True)
+        except ValueError:  # unbalanced quote: not ours to repair
+            return []
+
+    def pytest_cmd_len(words: list[str]) -> int:
+        if words[:1] == ["pytest"]:
+            return 1
+        if len(words) >= 3 and words[0] in PY and words[1] == "-m" and words[2] == "pytest":
+            return 3
+        return 0
+
+    def positionals(words: list[str]) -> list[str]:
+        out, skip_next = [], False
+        for w in words:
+            if skip_next:
+                skip_next = False
+                continue
+            if w.startswith("-"):
+                flag = w.split("=", 1)[0]
+                skip_next = flag in VALUE_FLAGS and "=" not in w
+                continue
+            out.append(w)
+        return out
+
+    # A head that can never run its body. `if true` / `if [ -x ... ]` can.
+    dead_head = re.compile(r"^\s*if\s+(?:false\b|!\s*[\[(]|[\[(]\s*!)")
+
+    out: list[str] = []
+    skipping = False
+    for raw in joined.splitlines():
+        line = raw.strip()
+        if skipping:
+            if any(seg.strip() == "fi" for seg in line.split(";")):
+                skipping = False
+            continue
+        if dead_head.match(line):
+            # `if false; then pytest x; fi` -- the whole line is dead; a body
+            # on later lines stays dead until its own `fi`.
+            skipping = not any(seg.strip() == "fi" for seg in line.split(";"))
+            continue
+        if "||" in line:
+            line = line.split("||", 1)[0]
+        for segment in re.split(r"&&|[;|]", line):
+            words = argv(segment)
+            n = pytest_cmd_len(words)
+            if n:
+                out.extend(positionals(words[n:]))
+    return out
+
+
 def test_the_checks_workflow_runs_every_host_check():
     """
     `emos-checks.yml` is the only workflow this fork has, and it is what makes
@@ -3093,9 +3186,52 @@ def test_the_checks_workflow_runs_every_host_check():
         ("/tmp/ringsim --check", "ringsim only asserts invariants under --check"),
         ("sh emos/device/em-wifi-check.sh", "the shell half must source the shipped em-wifi"),
         ("go test ./internal/wifi/... ./internal/setup/...", "the Go half of the RS03QR fix"),
-        ("pytest tests/test_emos_build.py", "the cross-language pins: supplicant order, firewall, syslogd argv"),
     ):
         assert needle in joined, f"emos-checks.yml must run: {needle} — {why}"
+
+    # 5. The Python files, by ARGUMENT rather than by substring. The needles
+    #    above are fine for the shell steps because the command IS the text;
+    #    a pytest file list is different, because a filename matches whether
+    #    it is run, echoed, commented out with '#', or neutered with '|| true'.
+    #    Those are not hypothetical: a guard that a comment satisfies is the
+    #    vacuous-pass shape this whole file exists to stop. So pull the pytest
+    #    invocation's argv out of the run text and assert on the arguments.
+    #    Order is not part of the claim and must not be part of the check.
+    pytest_argv = _pytest_file_args(joined)
+    for path, why in (
+        ("tests/test_emos_build.py", "the cross-language pins: supplicant order, firewall, syslogd argv"),
+        ("tests/test_deploy.py", "these deployment guards -- a guard nothing runs is prose"),
+        ("tests/test_workflow_pins.py", "the runner-label and action-SHA pins, including on this workflow"),
+    ):
+        assert path in pytest_argv, \
+            f"emos-checks.yml must pass {path} to pytest as an argument " \
+            f"({why}); pytest argv was {pytest_argv}"
+
+    # 6. And that invocation must actually run the files and be able to fail
+    #    the step. A text scan cannot see `continue-on-error`, so those are
+    #    asserted on the step objects; a `|| true` tail or a dry-run flag is
+    #    on the command line, so those are asserted on the text.
+    import shlex
+
+    pytest_steps = [
+        s for s in steps
+        if _pytest_file_args(s.get("run", ""))          # this step passes files to pytest
+    ]
+    assert pytest_steps, "no step passes a test file to pytest"
+    for s in pytest_steps:
+        assert not s.get("continue-on-error"), \
+            "a step that runs pytest must not set continue-on-error -- it would be green on red"
+        assert not s.get("if"), \
+            "a step that runs pytest must not have an `if:` -- it would be skipped, not green"
+        for line in s["run"].splitlines():
+            code = line.split("#", 1)[0]
+            if "pytest" not in code:
+                continue
+            assert "||" not in code, \
+                f"pytest must not be neutered with `||`: {line.strip()!r}"
+            for flag in ("--collect-only", "--co", "--setup-plan", "--dry-run"):
+                assert flag not in code, \
+                    f"pytest must not be a dry run ({flag}): {line.strip()!r}"
 
 
 def test_the_init_architecture_is_decided_where_the_reference_is():
