@@ -9,10 +9,46 @@ glob has copied them all since #1252).
 import _sources
 import ast
 import fnmatch
+import pytest
 import re
 from pathlib import Path
 
 CONTROLLER = Path(__file__).resolve().parents[1]
+
+WORKFLOWS = CONTROLLER.parent / ".github" / "workflows"
+
+
+def needs_upstream_workflow(name, guard):
+    """The text of `.github/workflows/<name>`, or a SKIP that says why not.
+
+    Six guards below describe UPSTREAM's release pipeline: the dashboard test
+    list in `ci.yml`, the platforms the add-on image is published for in
+    `controller-release.yml`, the annotated-tag release notes and the firmware
+    tag trigger in `release.yml`, and the emOS tag trigger, GPL gate and
+    published asset set in `emos-release.yml`. This fork has never carried any
+    of those files — it had no `.github/workflows/` at all until
+    `emos-checks.yml` (2026-12-04, the emOS host checks) — so each guard
+    raised `FileNotFoundError`. That is the wrong red: it reads as a
+    damaged checkout, and it reads the same way whether or not the code the
+    guard describes is correct, which makes it impossible to tell a broken
+    guard from a real regression.
+
+    A skip is not a deletion. Each caller keeps its whole test, so the day one
+    of these workflows lands here the guard starts running by itself. That is
+    why the absence is reported through pytest rather than by dropping the
+    test: deleting it would lose the assertions for the PR that needs them, and
+    asserting the file is GONE would be worse than either — it would fail on
+    the change that brought the workflow in, and its message would have to be
+    rewritten as a second test.
+
+    `guard` names what the caller is about, so a skipped run reads as
+    "the dashboard test list is upstream's" rather than as an anonymous skip.
+    """
+    path = WORKFLOWS / name
+    if not path.exists():
+        pytest.skip(f"{name} is upstream's and this fork does not carry it; "
+                    f"skipped the guard on {guard}")
+    return path.read_text()
 
 
 def test_dockerfile_copies_every_controller_module():
@@ -40,7 +76,7 @@ def test_ci_runs_every_dashboard_test():
     Same shape as the Dockerfile guard above, for the same reason: an
     enumerated list is only honest while something checks it.
     """
-    ci = (CONTROLLER.parent / ".github" / "workflows" / "ci.yml").read_text()
+    ci = needs_upstream_workflow("ci.yml", "the dashboard test list")
     listed = set(re.findall(r"node\s+controller/tests/(\S+\.test\.mjs)", ci))
     on_disk = {p.name for p in (CONTROLLER / "tests").glob("*.test.mjs")}
     assert on_disk <= listed, (
@@ -209,7 +245,8 @@ def test_addon_image_is_published_not_built_on_the_user_machine():
     assert re.search(r"^image:\s*\S+", config, re.M), \
         "config.yaml must pull the published image, not build on the user's machine"
 
-    workflow = (CONTROLLER.parent / ".github/workflows/controller-release.yml").read_text()
+    workflow = needs_upstream_workflow("controller-release.yml",
+                                       "the platforms the add-on image is published for")
     platforms = re.search(r"platforms:\s*(\S+)", workflow)
     assert platforms, "controller-release.yml no longer declares platforms"
     published = platforms.group(1)
@@ -258,9 +295,8 @@ def test_release_workflow_publishes_the_tag_annotation():
     list. If this drifts, every future release silently shows a commit dump to
     whoever is deciding whether to update.
     """
-    from pathlib import Path
-    wf = (Path(__file__).resolve().parent.parent.parent
-          / ".github" / "workflows" / "release.yml").read_text()
+    wf = needs_upstream_workflow("release.yml",
+                                 "the release notes published from the tag annotation")
     assert "body_path:" in wf, "the release must publish notes from a file"
     assert "%(contents)" in wf, "notes must come from the tag annotation"
 
@@ -2835,9 +2871,11 @@ def test_the_emos_and_firmware_release_namespaces_cannot_select_each_other():
     assert 'startswith("emos-v")' in chooser and '"init"' in chooser, \
         "the emOS poll must select on an emos-v* tag AND an init asset"
 
-    workflow = (CONTROLLER.parent / ".github" / "workflows" / "emos-release.yml").read_text()
+    workflow = needs_upstream_workflow("emos-release.yml",
+                                       "the tags the emOS release fires on")
     assert "'emos-v*'" in workflow, "the emOS release workflow must fire on emos-v* tags"
-    fw_workflow = (CONTROLLER.parent / ".github" / "workflows" / "release.yml").read_text()
+    fw_workflow = needs_upstream_workflow("release.yml",
+                                          "the tags the firmware release fires on")
     assert "'v*'" in fw_workflow
 
 
@@ -2903,8 +2941,8 @@ def test_the_busybox_build_can_satisfy_the_gpl_obligation():
         "the build must prove the tree it compiled matches the published tarball"
 
     # The release gate, which fails the publish rather than the build.
-    wf = (CONTROLLER.parent / ".github" / "workflows"
-          / "emos-release.yml").read_text()
+    wf = needs_upstream_workflow("emos-release.yml",
+                                 "the GPL assets verified before publishing")
     assert "busybox-LICENSE" in wf and "busybox-$BB_VER.tar.bz2" in wf, \
         "the release must verify both GPL assets exist before publishing"
 
@@ -2918,8 +2956,8 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
     one-item list, so adding an asset broke a test with no opinion about it.
     """
     import yaml
-    path = CONTROLLER.parent / ".github" / "workflows" / "emos-release.yml"
-    wf = path.read_text()
+    wf = needs_upstream_workflow("emos-release.yml",
+                                 "the asset set the emOS release publishes")
     assert "ARM aarch64" in wf, "the release must assert the init is aarch64"
     assert "32-bit LSB executable, ARM" in wf, \
         "the release must assert init32 is a 32-bit ARM binary"
@@ -2988,6 +3026,76 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
     # which the step check above pins.
     assert "emos/build/init" in published, \
         "the compat init must still be published loose"
+
+
+def test_the_checks_workflow_runs_every_host_check():
+    """
+    `emos-checks.yml` is the only workflow this fork has, and it is what makes
+    the emOS host checks mean anything: before it, `CLAUDE.md` listed each
+    check one per line and `emos/README.md` said "CI runs `--check` on every
+    PR", and nothing ran them. A green PR meant someone had typed the
+    commands by hand.
+
+    The workflow discovers `emos/init/*check.c` by glob rather than by list,
+    so this test cannot simply look for each filename — nine of the fourteen
+    are never named in the file. It asserts the SHAPE instead: that the glob
+    pattern the workflow runs would match every check in the tree (so a new
+    `foocheck.c` is gated the day it lands, with no edit to the workflow),
+    that the four RS03QR checks are named in the guard list (so deleting one
+    cannot make the glob pass vacuously), and that each of the other gates is
+    still there by its own text.
+
+    Read as YAML, like its neighbours, so a reformat that keeps the commands
+    passes and a command that changes fails on the command.
+    """
+    import fnmatch
+    import yaml
+
+    wf = (WORKFLOWS / "emos-checks.yml").read_text()
+    steps = yaml.safe_load(wf)["jobs"]["host-checks"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    joined = "\n".join(runs)
+
+    # 1. The glob. Pull the pattern out of the `for f in <glob>` line and
+    #    match it against the real directory, so a new check file is proven
+    #    to be inside the net rather than assumed to be.
+    m = re.search(r"for f in (\S+); do", joined)
+    assert m, "emos-checks.yml must compile every *check.c via a for-loop glob"
+    pattern = m.group(1)
+    checks = sorted(p.name for p in (CONTROLLER.parent / "emos" / "init").glob("*check.c"))
+    assert checks, "emos/init has no *check.c files — the glob is moot"
+    missed = [c for c in checks if not fnmatch.fnmatch(c, pattern)]
+    assert not missed, \
+        f"emos-checks.yml globs {pattern!r}, which misses {missed}; a check " \
+        "outside the glob is not gated and will pass CI while failing on hardware"
+
+    # 2. The guard list. The glob alone is satisfied by an empty directory,
+    #    which is exactly how an enumerated list goes quietly wrong; the four
+    #    RS03QR checks are named so their deletion is a red build, not a
+    #    silent one.
+    guard = re.search(r"for want in ([^;]+); do", joined)
+    assert guard, "emos-checks.yml must carry a guard list of named checks"
+    for want in ("suppcheck", "fwcheck", "syslogcheck", "appletcheck"):
+        assert want in guard.group(1).split(), \
+            f"{want} must be in the guard list — deleting it must fail CI, " \
+            "not shrink the glob"
+
+    # 3. Each check is compiled with cc and RUN, not just compiled: a check
+    #    that links but never executes gates nothing.
+    assert re.search(r'cc -O2 -o "/tmp/\$n" "\$f"', joined), \
+        "each *check.c must be compiled to a per-check binary"
+    assert re.search(r'"/tmp/\$n"', joined), \
+        "each compiled check must be executed"
+
+    # 4. The non-glob gates, each by its own text.
+    for needle, why in (
+        ("ringsim.c -lm", "ringsim is the one check that links libm"),
+        ("/tmp/ringsim --check", "ringsim only asserts invariants under --check"),
+        ("sh emos/device/em-wifi-check.sh", "the shell half must source the shipped em-wifi"),
+        ("go test ./internal/wifi/... ./internal/setup/...", "the Go half of the RS03QR fix"),
+        ("pytest tests/test_emos_build.py", "the cross-language pins: supplicant order, firewall, syslogd argv"),
+    ):
+        assert needle in joined, f"emos-checks.yml must run: {needle} — {why}"
 
 
 def test_the_init_architecture_is_decided_where_the_reference_is():
