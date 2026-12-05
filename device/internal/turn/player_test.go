@@ -34,33 +34,178 @@ func (m *memSpeaker) EndStream() {}
 
 func (m *memSpeaker) Flush() { m.flushed++ }
 
-func TestResampleDoublesRate(t *testing.T) {
-	const n = 24000
+// tonePCM renders n mono samples of a sine at freq Hz, in pcm16.
+func tonePCM(n int, freq, amp float64) []byte {
 	pcm := make([]byte, n*2)
 	for i := 0; i < n; i++ {
-		s := int16(math.Round(8000 * math.Sin(2*math.Pi*float64(i)/100)))
+		s := int16(math.Round(amp * math.Sin(2*math.Pi*freq*float64(i)/pcm16RateHz)))
 		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
 	}
+	return pcm
+}
+
+func pcmSamples(pcm []byte) []int16 {
+	out := make([]int16, len(pcm)/2)
+	for i := range out {
+		out[i] = int16(binary.LittleEndian.Uint16(pcm[i*2:]))
+	}
+	return out
+}
+
+// linearUpsample is the interpolator these tests exist to keep out: every
+// sample followed by the plain mean of it and the next one. Its imaging is the
+// defect (#RS03QR hiss), so the tests below compare the real resampler against
+// this reference rather than only asserting properties in isolation.
+func linearUpsample(pcm []byte) []byte {
+	in := pcmSamples(pcm)
+	out := make([]byte, 0, len(in)*4)
+	for i, s := range in {
+		partner := s
+		if i+1 < len(in) {
+			partner = int16(math.Round((float64(s) + float64(in[i+1])) / 2))
+		}
+		var buf [2]byte
+		binary.LittleEndian.PutUint16(buf[:], uint16(s))
+		out = append(out, buf[:]...)
+		binary.LittleEndian.PutUint16(buf[:], uint16(partner))
+		out = append(out, buf[:]...)
+	}
+	return out
+}
+
+// tonePower is the power of x at exactly freq Hz, by a single DFT bin divided
+// by n. Used for ratios between two renderings of the same input, so the
+// constant factor cancels. Single-bin rather than a sweep: a band summed over
+// sampled bins can miss the very peak it is looking for.
+func tonePower(x []int16, freq float64) float64 {
+	if len(x) == 0 {
+		return 0
+	}
+	var re, im float64
+	w := 2 * math.Pi * freq / (2 * float64(pcm16RateHz))
+	for i, s := range x {
+		v := float64(s)
+		re += v * math.Cos(w*float64(i))
+		im -= v * math.Sin(w*float64(i))
+	}
+	return (re*re + im*im) / float64(len(x))
+}
+
+// rms is the amplitude of x, comparable between two different sample rates.
+func rms(x []int16) float64 {
+	if len(x) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, s := range x {
+		sum += float64(s) * float64(s)
+	}
+	return math.Sqrt(sum / float64(len(x)))
+}
+
+// Length is the contract Play depends on: it cuts the result into fixed
+// 4096-byte periods, so a stream of N samples must yield exactly 2N.
+func TestResampleDoublesRate(t *testing.T) {
+	const n = 24000
+	pcm := tonePCM(n, 1000, 8000)
 	out := ResamplePCM(pcm)
 	if len(out) != n*2*2 {
 		t.Fatalf("output samples %d, want %d", len(out)/2, n*2)
 	}
-	in0 := int16(binary.LittleEndian.Uint16(pcm[0:]))
-	in1 := int16(binary.LittleEndian.Uint16(pcm[2:]))
-	if got := int16(binary.LittleEndian.Uint16(out[0:])); got != in0 {
-		t.Fatalf("first sample %d", got)
+
+	// The tail is a flat pair, not a half-interpolated one: the last two
+	// samples must both be the filtered last input sample.
+	tail := pcmSamples(out)[n*2-2:]
+	if tail[0] != tail[1] {
+		t.Fatalf("tail %d,%d is not a flat pair", tail[0], tail[1])
 	}
-	if got := int16(binary.LittleEndian.Uint16(out[2:])); got != mean16(in0, in1) {
-		t.Fatalf("interpolated %d", got)
+
+	// The same input pushed in arbitrary chunks must give the same bytes:
+	// the filter history has to survive a push boundary.
+	var r resampler
+	var chunked []byte
+	for off, chunk := 0, 1; off < len(pcm); chunk++ {
+		end := off + chunk*997
+		if end > len(pcm) {
+			end = len(pcm)
+		}
+		chunked = append(chunked, r.push(pcm[off:end], false)...)
+		off = end
 	}
-	last := int16(binary.LittleEndian.Uint16(pcm[len(pcm)-2:]))
-	if got := int16(binary.LittleEndian.Uint16(out[len(out)-2:])); got != last {
-		t.Fatalf("tail %d", got)
-	}
-	if got := int16(binary.LittleEndian.Uint16(out[len(out)-4:])); got != last {
-		t.Fatalf("tail copy %d", got)
+	chunked = append(chunked, r.push(nil, true)...)
+	if string(chunked) != string(out) {
+		t.Fatal("output depends on chunk boundaries")
 	}
 }
+
+// A steady input must stay steady. Both polyphase branches being normalised to
+// unity is what this pins: if they were not, a DC signal would come out
+// rippling at 48 kHz, which is audible as a tone rather than as a level.
+func TestResampleKeepsDCSteady(t *testing.T) {
+	const dc, n = 5000, 4096
+	pcm := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(dc))
+	}
+	out := pcmSamples(ResamplePCM(pcm))
+	// The filter has to fill its history from a zeroed start, so the first
+	// ~48 input samples ramp up. Skip past that before asserting.
+	for i, s := range out[256:] {
+		if s < dc-1 || s > dc+1 {
+			t.Fatalf("sample %d came out %d, want %d", i+256, s, dc)
+		}
+	}
+}
+
+// The filter must be transparent in its passband: a 1 kHz tone keeps its
+// frequency and its level (within 6 dB) instead of being shaped or lost.
+func TestResampleKeepsToneFrequencyAndLevel(t *testing.T) {
+	const n = 24000
+	pcm := tonePCM(n, 1000, 8000)
+	out := pcmSamples(ResamplePCM(pcm))
+
+	// Skip the filter's start-up transient before measuring.
+	const skip = 256
+	got, want := out[skip:], pcmSamples(pcm)[skip:]
+
+	// The 1 kHz component must dominate: at 1 kHz the output must hold far
+	// more energy than at 2 kHz, which is what "kept its frequency" means.
+	at1k, at2k := tonePower(got, 1000), tonePower(got, 2000)
+	if at1k < 100*at2k {
+		t.Fatalf("1 kHz power %.1f vs 2 kHz %.1f: the tone did not survive", at1k, at2k)
+	}
+	// And its amplitude is unchanged, measured as RMS so the rate cancels.
+	ratio := rms(got) / rms(want)
+	if ratio < 0.5 || ratio > 2 {
+		t.Fatalf("1 kHz level changed by %.2fx, want unity within 6 dB", ratio)
+	}
+}
+
+// The defect itself: a 9 kHz tone leaves the linear interpolator with an image
+// at 15 kHz (24k - f), and that image is the static hiss. This fails against
+// the old interpolator, where the image is as strong as the tone.
+func TestResampleSuppressesImaging(t *testing.T) {
+	const n = 24000
+	pcm := tonePCM(n, 9000, 8000)
+	const skip = 256
+
+	// The image of a 9 kHz tone sits at 24k-9k = 15 kHz, inside the output's
+	// range and outside what a 24 kHz input can legitimately contain, so the
+	// interpolator passes it and the filter must not.
+	gotOut := pcmSamples(ResamplePCM(pcm))[skip:]
+	oldOut := pcmSamples(linearUpsample(pcm))[skip:]
+	gotTone, gotImage := tonePower(gotOut, 9000), tonePower(gotOut, 15000)
+	oldTone, oldImage := tonePower(oldOut, 9000), tonePower(oldOut, 15000)
+	if oldImage <= 0 || oldTone <= 0 {
+		t.Fatal("reference interpolator has no image to compare against")
+	}
+	oldRatio, gotRatio := oldImage/oldTone, gotImage/gotTone
+	if gotRatio > oldRatio/10 {
+		t.Fatalf("image at 15 kHz is %.4f of the tone (linear interpolation: "+
+			"%.4f): not suppressed", gotRatio, oldRatio)
+	}
+}
+
 
 func TestPlayPeriodsAre4096(t *testing.T) {
 	const n = 24000

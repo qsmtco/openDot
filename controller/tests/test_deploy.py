@@ -9,10 +9,46 @@ glob has copied them all since #1252).
 import _sources
 import ast
 import fnmatch
+import pytest
 import re
 from pathlib import Path
 
 CONTROLLER = Path(__file__).resolve().parents[1]
+
+WORKFLOWS = CONTROLLER.parent / ".github" / "workflows"
+
+
+def needs_upstream_workflow(name, guard):
+    """The text of `.github/workflows/<name>`, or a SKIP that says why not.
+
+    Six guards below describe UPSTREAM's release pipeline: the dashboard test
+    list in `ci.yml`, the platforms the add-on image is published for in
+    `controller-release.yml`, the annotated-tag release notes and the firmware
+    tag trigger in `release.yml`, and the emOS tag trigger, GPL gate and
+    published asset set in `emos-release.yml`. This fork has never carried any
+    of those files — it had no `.github/workflows/` at all until
+    `emos-checks.yml` (2026-12-04, the emOS host checks) — so each guard
+    raised `FileNotFoundError`. That is the wrong red: it reads as a
+    damaged checkout, and it reads the same way whether or not the code the
+    guard describes is correct, which makes it impossible to tell a broken
+    guard from a real regression.
+
+    A skip is not a deletion. Each caller keeps its whole test, so the day one
+    of these workflows lands here the guard starts running by itself. That is
+    why the absence is reported through pytest rather than by dropping the
+    test: deleting it would lose the assertions for the PR that needs them, and
+    asserting the file is GONE would be worse than either — it would fail on
+    the change that brought the workflow in, and its message would have to be
+    rewritten as a second test.
+
+    `guard` names what the caller is about, so a skipped run reads as
+    "the dashboard test list is upstream's" rather than as an anonymous skip.
+    """
+    path = WORKFLOWS / name
+    if not path.exists():
+        pytest.skip(f"{name} is upstream's and this fork does not carry it; "
+                    f"skipped the guard on {guard}")
+    return path.read_text()
 
 
 def test_dockerfile_copies_every_controller_module():
@@ -40,7 +76,7 @@ def test_ci_runs_every_dashboard_test():
     Same shape as the Dockerfile guard above, for the same reason: an
     enumerated list is only honest while something checks it.
     """
-    ci = (CONTROLLER.parent / ".github" / "workflows" / "ci.yml").read_text()
+    ci = needs_upstream_workflow("ci.yml", "the dashboard test list")
     listed = set(re.findall(r"node\s+controller/tests/(\S+\.test\.mjs)", ci))
     on_disk = {p.name for p in (CONTROLLER / "tests").glob("*.test.mjs")}
     assert on_disk <= listed, (
@@ -209,7 +245,8 @@ def test_addon_image_is_published_not_built_on_the_user_machine():
     assert re.search(r"^image:\s*\S+", config, re.M), \
         "config.yaml must pull the published image, not build on the user's machine"
 
-    workflow = (CONTROLLER.parent / ".github/workflows/controller-release.yml").read_text()
+    workflow = needs_upstream_workflow("controller-release.yml",
+                                       "the platforms the add-on image is published for")
     platforms = re.search(r"platforms:\s*(\S+)", workflow)
     assert platforms, "controller-release.yml no longer declares platforms"
     published = platforms.group(1)
@@ -258,9 +295,8 @@ def test_release_workflow_publishes_the_tag_annotation():
     list. If this drifts, every future release silently shows a commit dump to
     whoever is deciding whether to update.
     """
-    from pathlib import Path
-    wf = (Path(__file__).resolve().parent.parent.parent
-          / ".github" / "workflows" / "release.yml").read_text()
+    wf = needs_upstream_workflow("release.yml",
+                                 "the release notes published from the tag annotation")
     assert "body_path:" in wf, "the release must publish notes from a file"
     assert "%(contents)" in wf, "notes must come from the tag annotation"
 
@@ -2835,9 +2871,11 @@ def test_the_emos_and_firmware_release_namespaces_cannot_select_each_other():
     assert 'startswith("emos-v")' in chooser and '"init"' in chooser, \
         "the emOS poll must select on an emos-v* tag AND an init asset"
 
-    workflow = (CONTROLLER.parent / ".github" / "workflows" / "emos-release.yml").read_text()
+    workflow = needs_upstream_workflow("emos-release.yml",
+                                       "the tags the emOS release fires on")
     assert "'emos-v*'" in workflow, "the emOS release workflow must fire on emos-v* tags"
-    fw_workflow = (CONTROLLER.parent / ".github" / "workflows" / "release.yml").read_text()
+    fw_workflow = needs_upstream_workflow("release.yml",
+                                          "the tags the firmware release fires on")
     assert "'v*'" in fw_workflow
 
 
@@ -2903,8 +2941,8 @@ def test_the_busybox_build_can_satisfy_the_gpl_obligation():
         "the build must prove the tree it compiled matches the published tarball"
 
     # The release gate, which fails the publish rather than the build.
-    wf = (CONTROLLER.parent / ".github" / "workflows"
-          / "emos-release.yml").read_text()
+    wf = needs_upstream_workflow("emos-release.yml",
+                                 "the GPL assets verified before publishing")
     assert "busybox-LICENSE" in wf and "busybox-$BB_VER.tar.bz2" in wf, \
         "the release must verify both GPL assets exist before publishing"
 
@@ -2918,8 +2956,8 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
     one-item list, so adding an asset broke a test with no opinion about it.
     """
     import yaml
-    path = CONTROLLER.parent / ".github" / "workflows" / "emos-release.yml"
-    wf = path.read_text()
+    wf = needs_upstream_workflow("emos-release.yml",
+                                 "the asset set the emOS release publishes")
     assert "ARM aarch64" in wf, "the release must assert the init is aarch64"
     assert "32-bit LSB executable, ARM" in wf, \
         "the release must assert init32 is a 32-bit ARM binary"
@@ -2988,6 +3026,212 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
     # which the step check above pins.
     assert "emos/build/init" in published, \
         "the compat init must still be published loose"
+
+
+import re
+
+
+def _pytest_file_args(joined: str) -> list[str]:
+    """File arguments that reach pytest's argv in a workflow's run text.
+
+    `joined` is every step's `run:` concatenated. A filename appearing in it
+    can mean "pytest ran this" but can equally mean an echo, a `#` comment,
+    the dead branch of a `||`, or a line under `if false; then`. This walks
+    the text line by line as a shell roughly would and keeps only tokens
+    that are positional arguments of a pytest command:
+
+    * comments are dropped (shlex `comments=True`), so a commented-out file
+      is never a token;
+    * `cmd || fallback` -- the fallback runs only when cmd FAILS, so nothing
+      right of `||` counts; `a && b`, `a; b` and `a | b` all run b on the
+      normal path, so each side is read as its own command;
+    * a body under `if false` (or a negated `if [ ! ... ]`) cannot run, so it
+      is skipped until the matching `fi`;
+    * only a command whose word is `pytest`, or `python/python3/py -m pytest`,
+      is read; `echo pytest ...` yields nothing;
+    * option tokens and the value after a value-taking option (`--ignore`,
+      `-k`, `-m`, ...) are not positionals, so `--ignore tests/x.py` does not
+      count as running x.py.
+
+    It is NOT a shell. `continue-on-error`, a step `if:` key, or a condition
+    that is false for some other reason are beyond a text scan -- those are
+    asserted separately by the caller. Other launchers (`uv run pytest`,
+    `tox`) are not recognised: they yield nothing, so the guard fails loudly
+    rather than passing on a guess. Order is preserved; callers assert
+    membership, not order.
+    """
+    import shlex
+
+    # Options whose NEXT token is a value, not a file to run.
+    VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-n", "--rootdir",
+                   "--confcutdir", "--ignore", "--ignore-glob", "--deselect",
+                   "--basetemp", "--cache-dir", "--junitxml", "--log-file",
+                   "--markers", "--maxfail", "--timeout", "-x"}
+    PY = ("python", "python3", "py")
+
+    def argv(segment: str) -> list[str]:
+        try:
+            return shlex.split(segment, comments=True)
+        except ValueError:  # unbalanced quote: not ours to repair
+            return []
+
+    def pytest_cmd_len(words: list[str]) -> int:
+        if words[:1] == ["pytest"]:
+            return 1
+        if len(words) >= 3 and words[0] in PY and words[1] == "-m" and words[2] == "pytest":
+            return 3
+        return 0
+
+    def positionals(words: list[str]) -> list[str]:
+        out, skip_next = [], False
+        for w in words:
+            if skip_next:
+                skip_next = False
+                continue
+            if w.startswith("-"):
+                flag = w.split("=", 1)[0]
+                skip_next = flag in VALUE_FLAGS and "=" not in w
+                continue
+            out.append(w)
+        return out
+
+    # A head that can never run its body. `if true` / `if [ -x ... ]` can.
+    dead_head = re.compile(r"^\s*if\s+(?:false\b|!\s*[\[(]|[\[(]\s*!)")
+
+    out: list[str] = []
+    skipping = False
+    for raw in joined.splitlines():
+        line = raw.strip()
+        if skipping:
+            if any(seg.strip() == "fi" for seg in line.split(";")):
+                skipping = False
+            continue
+        if dead_head.match(line):
+            # `if false; then pytest x; fi` -- the whole line is dead; a body
+            # on later lines stays dead until its own `fi`.
+            skipping = not any(seg.strip() == "fi" for seg in line.split(";"))
+            continue
+        if "||" in line:
+            line = line.split("||", 1)[0]
+        for segment in re.split(r"&&|[;|]", line):
+            words = argv(segment)
+            n = pytest_cmd_len(words)
+            if n:
+                out.extend(positionals(words[n:]))
+    return out
+
+
+def test_the_checks_workflow_runs_every_host_check():
+    """
+    `emos-checks.yml` is the only workflow this fork has, and it is what makes
+    the emOS host checks mean anything: before it, `CLAUDE.md` listed each
+    check one per line and `emos/README.md` said "CI runs `--check` on every
+    PR", and nothing ran them. A green PR meant someone had typed the
+    commands by hand.
+
+    The workflow discovers `emos/init/*check.c` by glob rather than by list,
+    so this test cannot simply look for each filename — nine of the fourteen
+    are never named in the file. It asserts the SHAPE instead: that the glob
+    pattern the workflow runs would match every check in the tree (so a new
+    `foocheck.c` is gated the day it lands, with no edit to the workflow),
+    that the four RS03QR checks are named in the guard list (so deleting one
+    cannot make the glob pass vacuously), and that each of the other gates is
+    still there by its own text.
+
+    Read as YAML, like its neighbours, so a reformat that keeps the commands
+    passes and a command that changes fails on the command.
+    """
+    import fnmatch
+    import yaml
+
+    wf = (WORKFLOWS / "emos-checks.yml").read_text()
+    steps = yaml.safe_load(wf)["jobs"]["host-checks"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    joined = "\n".join(runs)
+
+    # 1. The glob. Pull the pattern out of the `for f in <glob>` line and
+    #    match it against the real directory, so a new check file is proven
+    #    to be inside the net rather than assumed to be.
+    m = re.search(r"for f in (\S+); do", joined)
+    assert m, "emos-checks.yml must compile every *check.c via a for-loop glob"
+    pattern = m.group(1)
+    checks = sorted(p.name for p in (CONTROLLER.parent / "emos" / "init").glob("*check.c"))
+    assert checks, "emos/init has no *check.c files — the glob is moot"
+    missed = [c for c in checks if not fnmatch.fnmatch(c, pattern)]
+    assert not missed, \
+        f"emos-checks.yml globs {pattern!r}, which misses {missed}; a check " \
+        "outside the glob is not gated and will pass CI while failing on hardware"
+
+    # 2. The guard list. The glob alone is satisfied by an empty directory,
+    #    which is exactly how an enumerated list goes quietly wrong; the four
+    #    RS03QR checks are named so their deletion is a red build, not a
+    #    silent one.
+    guard = re.search(r"for want in ([^;]+); do", joined)
+    assert guard, "emos-checks.yml must carry a guard list of named checks"
+    for want in ("suppcheck", "fwcheck", "syslogcheck", "appletcheck"):
+        assert want in guard.group(1).split(), \
+            f"{want} must be in the guard list — deleting it must fail CI, " \
+            "not shrink the glob"
+
+    # 3. Each check is compiled with cc and RUN, not just compiled: a check
+    #    that links but never executes gates nothing.
+    assert re.search(r'cc -O2 -o "/tmp/\$n" "\$f"', joined), \
+        "each *check.c must be compiled to a per-check binary"
+    assert re.search(r'"/tmp/\$n"', joined), \
+        "each compiled check must be executed"
+
+    # 4. The non-glob gates, each by its own text.
+    for needle, why in (
+        ("ringsim.c -lm", "ringsim is the one check that links libm"),
+        ("/tmp/ringsim --check", "ringsim only asserts invariants under --check"),
+        ("sh emos/device/em-wifi-check.sh", "the shell half must source the shipped em-wifi"),
+        ("go test ./internal/wifi/... ./internal/setup/...", "the Go half of the RS03QR fix"),
+    ):
+        assert needle in joined, f"emos-checks.yml must run: {needle} — {why}"
+
+    # 5. The Python files, by ARGUMENT rather than by substring. The needles
+    #    above are fine for the shell steps because the command IS the text;
+    #    a pytest file list is different, because a filename matches whether
+    #    it is run, echoed, commented out with '#', or neutered with '|| true'.
+    #    Those are not hypothetical: a guard that a comment satisfies is the
+    #    vacuous-pass shape this whole file exists to stop. So pull the pytest
+    #    invocation's argv out of the run text and assert on the arguments.
+    #    Order is not part of the claim and must not be part of the check.
+    pytest_argv = _pytest_file_args(joined)
+    for path, why in (
+        ("tests/test_emos_build.py", "the cross-language pins: supplicant order, firewall, syslogd argv"),
+        ("tests/test_deploy.py", "these deployment guards -- a guard nothing runs is prose"),
+        ("tests/test_workflow_pins.py", "the runner-label and action-SHA pins, including on this workflow"),
+    ):
+        assert path in pytest_argv, \
+            f"emos-checks.yml must pass {path} to pytest as an argument " \
+            f"({why}); pytest argv was {pytest_argv}"
+
+    # 6. And that invocation must actually run the files and be able to fail
+    #    the step. A text scan cannot see `continue-on-error`, so those are
+    #    asserted on the step objects; a `|| true` tail or a dry-run flag is
+    #    on the command line, so those are asserted on the text.
+    import shlex
+
+    pytest_steps = [
+        s for s in steps
+        if _pytest_file_args(s.get("run", ""))          # this step passes files to pytest
+    ]
+    assert pytest_steps, "no step passes a test file to pytest"
+    for s in pytest_steps:
+        assert not s.get("continue-on-error"), \
+            "a step that runs pytest must not set continue-on-error -- it would be green on red"
+        assert not s.get("if"), \
+            "a step that runs pytest must not have an `if:` -- it would be skipped, not green"
+        for line in s["run"].splitlines():
+            code = line.split("#", 1)[0]
+            if "pytest" not in code:
+                continue
+            assert "||" not in code, \
+                f"pytest must not be neutered with `||`: {line.strip()!r}"
+            for flag in ("--collect-only", "--co", "--setup-plan", "--dry-run"):
+                assert flag not in code, \
+                    f"pytest must not be a dry run ({flag}): {line.strip()!r}"
 
 
 def test_the_init_architecture_is_decided_where_the_reference_is():
