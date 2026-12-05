@@ -310,3 +310,63 @@ the words and
 The tool stops when the words are neither value: a different Fire OS build
 is not this kernel. A later rebuild from matching source should apply the
 patch file. Do not replace this kernel with an unrelated tree.
+
+## 10. Two faults found on a working unit (2026-12-05)
+
+Both of these show up only after the setup page, the join, and the wake
+word all work. Each looks like a different bug than it is.
+
+### The clock is wrong, and nothing on the device fixes it
+
+A Dot on emOS boots reading 2010. `/dev/rtc0` exists but has no valid
+time, and `hwclock` reads 2010 too. The upstream daemon expects a
+controller to correct the clock over its link (`internal/clock`), and
+openDot runs with no controller, so on this fork nothing ever sets it.
+The symptom is not a clock problem on its face: every TLS dial fails
+with `x509: certificate has expired or is not yet valid`, which looks
+like a broken trust store or a bad endpoint. Check `date` first.
+
+init.c tries to start `busybox ntpd -n -p <gateway>`. That does nothing
+here: the static busybox in `/data/local/bin` (v1.35.0, 269 applets) has
+no `ntpd` applet. It exits 127 with `ntpd: applet not found`. The same
+busybox also has `rdate`, but public rdate (TCP 37) is dead —
+`time-a-g.nist.gov` short-reads, `pool.ntp.org` times out.
+
+What works: any plain HTTP response carries a `Date:` header, and the
+device's clock can be set from it without TLS:
+
+```
+/sbin/busybox wget -q -O /dev/null --server-response http://example.com 2>&1 \
+  | /sbin/busybox grep -i '^ *Date:'
+/sbin/busybox date -u -s 'YYYY-MM-DD hh:mm:ss'
+```
+
+`wget -S --spider` SEGFAULTS this busybox build — use `--server-response`
+with `-O /dev/null`. The gateway NTP fallback in init.c is still the right
+idea where the router serves NTP; HTTP is the fallback for when it does
+not. Neither runs automatically on this unit yet: **the clock resets on
+every reboot until init.c grows an HTTP fallback**, so re-set it after
+each boot or TLS fails again with the same misleading certificate error.
+
+### The stock silero file crashes the daemon on the first wake word
+
+The speech gate loads `silero_vad.onnx` through ONNX Runtime 1.19. As
+openWakeWord publishes it, that load takes SIGBUS on this 32-bit ARM and
+kills the daemon outright — no log line, just exit 135, and the
+supervisor restarts it. The pop you hear from the speaker at that moment
+is the playback stream being cut, not a response.
+
+The rewritten file (see `## 6. Wake models` and the README hashes) does
+not crash. The failure mode is easy to misread: the daemon dies *after*
+the wake word is recognised, because that is the moment a turn first
+opens the speech gate. Verify the file by hash, not by name:
+
+```
+sha256sum /data/local/share/echomuse/oww/silero_vad.onnx
+# want: da5e8a9c9c07981b907e8affe5497fe604958c51b67bff07231778d701d164d0
+```
+
+If it reads `a35ebf52...` it is the stock published file and the next
+wake word will kill the daemon. A crash-loop (`code=135` every few
+seconds in `/data/local/etc/echomuse/supervisor.log`) on a unit whose
+wake word "works" is this bug until the hash says otherwise.

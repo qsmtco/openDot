@@ -52,3 +52,5 @@ coverage.json
 *.cover
 .crabcakes/feed.json
 .crabcakes/feed-updates.jsonl
+.crabcakes/
+.worktrees/
