@@ -1,0 +1,135 @@
+# Run emOS's off-target checks on every push to main and every pull request.
+#
+# This is the first workflow in this fork, and it exists because the checks it
+# runs were claimed and not gated. `emos/README.md` says "CI runs `--check` on
+# every PR", `CLAUDE.md` lists each check one per line, and `docs/history/`
+# describes the suite as emOS's test suite -- but nothing in `.github/workflows/`
+# ever ran them, so a green pull request here meant only that someone had typed
+# the commands by hand. The RS03QR bring-up on 2026-12-04 added `suppcheck`,
+# `fwcheck`, `syslogcheck` and `appletcheck` for faults that present as
+# something else entirely (a device that simply never joins, a page that
+# answers ping and never loads, a boot with no address). That is the shape of
+# failure a check exists for, and the shape a missing gate hides.
+#
+# Why the file is NOT called ci.yml: upstream that name is the
+# controller/device/dashboard suite, and `controller/tests/test_deploy.py` reads
+# `.github/workflows/ci.yml` for the dashboard test list. Reusing the name for a
+# job that runs none of that would make the name mean two things and leave the
+# guard reading a file with no dashboard tests in it. This workflow runs the
+# emOS checks and is named for exactly that.
+#
+# Pipeline hygiene (CLAUDE.md): the runner names a release rather than
+# `-latest` (GitHub moved `ubuntu-latest` to 26.04 in October 2026 and broke a
+# check that had nothing to do with the change), the single action is pinned by
+# commit SHA, and permissions are read-only. `controller/tests/
+# test_workflow_pins.py` holds all three, and Dependabot's github-actions
+# ecosystem is what moves the pin.
+
+name: emos-checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emos-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-checks:
+    name: emOS off-target checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the source being tested
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      # Every `*check.c` in emos/init carries its own `main()`, includes
+      # `init.c` whole, and exits non-zero on a failed expectation, so the
+      # harness here is the compiler. Discovered by glob rather than listed:
+      # a new check is gated the moment it lands, and the guard below is what
+      # stops a deletion from making this step pass vacuously -- which is how
+      # an enumerated list goes quietly wrong.
+      - name: Compile and run every emOS host check
+        working-directory: emos/init
+        run: |
+          set -eu
+
+          for want in suppcheck fwcheck syslogcheck appletcheck; do
+            if [ ! -f "$want.c" ]; then
+              echo "::error::$want.c is missing; the RS03QR checks must stay gated"
+              exit 1
+            fi
+          done
+
+          failures=0
+          for f in *check.c; do
+            n="${f%.c}"
+            printf '\n===== %s =====\n' "$n"
+            if ! cc -O2 -o "/tmp/$n" "$f"; then
+              echo "::error file=emos/init/$f::$n does not compile"
+              failures=$((failures + 1))
+              continue
+            fi
+            # Each check prints its own ok/FAIL lines, which land in the job
+            # log verbatim -- the label is the failure message.
+            if "/tmp/$n"; then
+              :
+            else
+              echo "::error file=emos/init/$f::$n reported a failure"
+              failures=$((failures + 1))
+            fi
+          done
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::$failures emOS check(s) failed"
+            exit 1
+          fi
+
+      # ringsim is the one check with a different shape: it is not named
+      # *check.c, it links libm, and it renders the ring as text unless it is
+      # asked for the invariants. Timing is simulated there, so a 30-second
+      # boot animation checks in milliseconds.
+      - name: Boot ring invariants
+        working-directory: emos/init
+        run: |
+          set -eu
+          cc -O2 -o /tmp/ringsim ringsim.c -lm
+          /tmp/ringsim --check
+
+      # The shell half. It sources the shipped `em-wifi` and drives
+      # `security_of()` and the wowlan condition through the real functions, so
+      # a change to what ships cannot pass by agreeing with a copy.
+      - name: em-wifi's security_of() and wowlan condition
+        run: sh emos/device/em-wifi-check.sh
+
+      # The Go half of the RS03QR fix: ownSupplicant()'s exec-bit rule and
+      # confMode() live in device/internal/wifi, and the setup AP's supplicant
+      # lookup in device/internal/setup. Only those two packages -- the device
+      # module is a cross-compile away from a host build, and these are the
+      # ones with off-target tests. Pinned to the toolchain the daemon ships
+      # with (README: Go 1.26.0), because confMode's file-mode assertions are
+      # the kind of thing a minor Go version can move.
+      - name: Go (wifi + setup packages)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5.0.0
+        with:
+          go-version: '1.26.0'
+      - run: cd device && go test ./internal/wifi/... ./internal/setup/...
+
+      # One Python file, not the suite: test_emos_build.py pins the em-wifi /
+      # init.c supplicant order, the firewall rule text and the syslogd argv
+      # across languages, which is exactly the drift a C-only workflow misses.
+      # The rest of controller/tests needs numpy/scipy and is upstream's
+      # ci.yml's job; this fork does not carry that yet.
+      - name: Python (emOS build pins)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.0.0
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -r controller/requirements.txt pytest pyyaml
+          cd controller && python -m pytest tests/test_emos_build.py -q
