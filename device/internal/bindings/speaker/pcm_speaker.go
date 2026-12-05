@@ -578,6 +578,10 @@ func (p *PcmSpeaker) silenceLoop() {
 		var voice, music []byte
 		if p.voice.ready(primePeriods) {
 			voice = p.voice.take()
+			// Headroom for the voice plane alone, applied to the buffer
+			// before anything measures or mixes it, so the ring's level and
+			// the mixed output agree about how loud the reply is.
+			applyVoiceHeadroom(voice)
 		} else if p.voice.playing {
 			p.report(p.voice.drained(), "voice")
 		}
