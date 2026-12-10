@@ -12,7 +12,7 @@ and copy the fact exactly as given below, flagged as such.
 
 ROOT CAASD (proven): The daemon's voice playback streams sit in XRUN with the DAC not running,
 because every deployed server binary (server_a..server_e, and any build of this tree) statically
-links tinyalsa v2.0.0 (libtinyalsa.a built from /home/mushy/openDot-backups/tinyalsa-src), NOT
+links tinyalsa v2.0.0 (libtinyalsa.a built from $TINYALSA_DIR), NOT
 Amazon's /system/lib/libtinyalsa.so. Verified by readelf -d on the binaries: NEEDED entries are
 libm.so, libdl.so, liblog.so, libc.so only; nm shows pcm_state/pcm_write in .text.
 Mechanism: on this 32-bit ARM kernel (3.18.19, CONFIG_ARM) ALSA rejects status/control mmap with
@@ -35,7 +35,7 @@ state RUNNING. Mic capture works because HTimestamp() calls pcm_avail_update()
 Fix (minimal, in GoTinyAlsa/internal/tinyapi/device.go ONLY): rewrite em_pcm_write_whole so it
 issues SNDRV_PCM_IOCTL_WRITEI_FRAMES directly on the pcm fd (via pcm_get_poll_fd(pcm) — verify the
 actual accessor name in the vendored tinyalsa v2.0.0 headers at
-/home/mushy/openDot-backups/tinyalsa-src/include/tinyalsa/pcm.h; pcm_get_file_descriptor also
+$TINYALSA_DIR/include/tinyalsa/pcm.h; pcm_get_file_descriptor also
 exists; pick whichever is real and available), with:
 - sigfillset/pthread_sigmask signal blocking preserved (this is EchoMuse #707: a signal mid-WRITEI
   truncates the write silently — keep it);
@@ -89,10 +89,10 @@ Non-listening criteria 1-4 are machine-checkable and must pass BEFORE the human 
 === BUILD/DEPLOY FACTS (for the spec's implementation-order section) ===
 Go 1.26 at ~/.local/go/bin/go (not on PATH). NDK r21e at
 /opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin; CC=armv7a-linux-androideabi22-clang.
-tinyalsa: /home/mushy/openDot-backups/tinyalsa-src, static archive at build-armv7a/libtinyalsa.a,
+tinyalsa: $TINYALSA_DIR, static archive at build-armv7a/libtinyalsa.a,
 headers at include/. CGO_CFLAGS="-I$TA/include -Wno-deprecated-declarations -Wno-null-dereference".
 Build from device/: GOOS=android GOARCH=arm GOARM=7 go build -tags server -o <out> ./cmd/
-Deploy: laptop http.server on 192.168.1.225:8099, device busybox wget to /tmp, mv to
+Deploy: laptop http.server on <host-lan-ip>:8099, device busybox wget to /tmp, mv to
 /data/local/bin/server_f (or next slot), chmod 755, ln -sfn to /data/local/bin/server.
 Restart: kill <pid> (TERM, NEVER kill -9 mid-stream — it wedges the substream until power cycle).
 Host tests: cd device && go test ./internal/bindings/speaker/ ./internal/turn/ (Go on PATH needed).

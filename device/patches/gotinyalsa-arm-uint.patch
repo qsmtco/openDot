@@ -1,3 +1,10 @@
+Patch 1 of 2 for GoTinyAlsa (pinned at 87dafa7032286031c63aa7ec95779b032d31f2b8).
+
+On 32-bit ARM (GOARCH=arm) against Android NDK r21e, struct pcm_config's
+start_threshold, stop_threshold, and silence_threshold fields are unsigned int
+(C.uint), whereas upstream GoTinyAlsa assigns C.ulong. Apply via:
+  ./device/scripts/apply-patches.sh
+
 diff --git a/internal/tinyapi/pcm.go b/internal/tinyapi/pcm.go
 --- a/internal/tinyapi/pcm.go
 +++ b/internal/tinyapi/pcm.go

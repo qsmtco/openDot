@@ -115,11 +115,16 @@ jobs:
       # ones with off-target tests. Pinned to the toolchain the daemon ships
       # with (README: Go 1.26.0), because confMode's file-mode assertions are
       # the kind of thing a minor Go version can move.
-      - name: Go (wifi + setup packages)
+      - name: GoTinyAlsa submodule patches (idempotent apply + check)
+        run: |
+          ./device/scripts/apply-patches.sh
+          ./device/scripts/apply-patches.sh --check
+
+      - name: Go (wifi + setup + openDot packages and AST guards)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v5.0.0
         with:
           go-version: '1.26.0'
-      - run: cd device && go test ./internal/wifi/... ./internal/setup/...
+      - run: cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/...
 
       # Three files, not the suite. test_emos_build.py pins the em-wifi /
       # init.c supplicant order, the firewall rule text and the syslogd argv

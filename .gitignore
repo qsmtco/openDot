@@ -54,3 +54,14 @@ coverage.json
 .crabcakes/feed-updates.jsonl
 .crabcakes/
 .worktrees/
+
+# Local bring-up / cross-build artefacts and device secrets (never commit)
+/tinyalsa/
+/emos/prebuilt/
+*.img
+adbkey
+adbkey.pub
+wpa.conf
+wpa_supplicant.conf
+console.pw
+

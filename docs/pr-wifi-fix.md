@@ -56,7 +56,7 @@ setupcheck/wpacheck unchanged, `em-wifi-check.sh` 6/6 wowlan cases,
 
 Device, after flashing the rebuilt image and a clean reboot with no cable
 intervention: `/sbin/wpa_supplicant` running on wlan0, udhcpc took
-`192.168.1.25` from `192.168.1.1`, `/run/net-up` present, `/run/setup-mode`
+`<dot-lan-ip>` from `<router-ip>`, `/run/net-up` present, `/run/setup-mode`
 absent (never fell back), `/sbin/busybox -> /data/local/bin/busybox`,
 syslogd writing real kernel lines, `iptables` rule 1 = `tcp dpt:80`, and
 **the settings page answered HTTP 200 from a laptop over the LAN in 108 ms.**
@@ -72,8 +72,7 @@ otherwise `suppcheck`/`fwcheck`/`syslogcheck`/`appletcheck` exist but gate
 nothing. (The test reads the workflow file, so extending it on this branch
 would fail here.)
 
-Also: `.gitignore` covers 2 of 87 stageable `.crabcakes/` files
-(`feed.json.tmp` is 1 MB and continuously written).
+Also: `.gitignore` previously missed local agent scratch files (`feed.json.tmp`).
 
 ## Not in this PR
 

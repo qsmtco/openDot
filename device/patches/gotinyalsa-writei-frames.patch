@@ -1,3 +1,14 @@
+Patch 2 of 2 for GoTinyAlsa (pinned at 87dafa7032286031c63aa7ec95779b032d31f2b8).
+Apply after gotinyalsa-arm-uint.patch via ./device/scripts/apply-patches.sh.
+
+On Echo Dot 2 (RS03QR, 32-bit ARM kernel 3.18.19), ALSA status/control mmap
+fails with -ENXIO, leaving tinyalsa v2.0.0's userspace snd_pcm_sync_ptr block
+calloc-zeroed. Calling tinyalsa's pcm_write/pcm_state issues SNDRV_PCM_IOCTL_SYNC_PTR
+with flags=0 on every write, rewinding kernel appl_ptr/avail_min to 0 and
+driving playback into XRUN at ~3.26x realtime. Rewrite em_pcm_write_whole to
+issue raw SNDRV_PCM_IOCTL_WRITEI_FRAMES and raw SNDRV_PCM_IOCTL_PREPARE on
+EPIPE/ESTRPIPE/EBADFD with all signals blocked on the calling thread.
+
 diff --git a/internal/tinyapi/device.go b/internal/tinyapi/device.go
 index 2fe8f8e..ce601d6 100644
 --- a/internal/tinyapi/device.go

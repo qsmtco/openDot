@@ -57,27 +57,18 @@ URL). `libonnxruntime.so` is `jni/armeabi-v7a/libonnxruntime.so` inside the
 AAR above. They land on the device at
 `/data/local/share/echomuse/oww/`.
 
-## 1. Confirm the model
-
-The Dot is a MediaTek MT65xx Preloader (`0e8d:2000`) for about one second,
-then it drops off USB. A data cable is required. With the unit still on
-Amazon software and `adb` able to see it:
-
-```
-emos/tools/require-biscuit-id.sh
-```
-
-It accepts only `A3S5BH2HU6VAYF`.
-
-## 2. Host tools and unlock
+## 1. Host tools, unlock, and model check
 
 Install `adb` and `fastboot` (Android platform-tools), and `uv` so that
 `uvx` exists. Install the udev rules from the firebreak README (Amazon
 `1949`, fastboot `0bb4:0c01`, bootrom `0e8d:0003`, Fire OS 6 `0e8d:201c`,
 and the matching tty nodes) and stop ModemManager.
 
-The unit used here shipped on Fire OS 5.5.2.0. firebreak will not migrate
-that build, so the unlock that ran was a factory reset:
+Confirm the physical bottom label reads Model No. `RS03QR` before plugging
+in USB (a data cable is required; the Dot enumerates briefly as MediaTek
+MT65xx Preloader `0e8d:2000`). The unit used here shipped on Fire OS
+5.5.2.0. firebreak will not migrate that build, so the unlock that ran was
+a factory reset:
 
 ```
 uvx firebreak@latest --verbose unlock --factory-reset
@@ -86,6 +77,14 @@ uvx firebreak@latest --verbose unlock --factory-reset
 That left Fire OS 6.5.7.5 (`NS6575/8349`) with root `adb`. `su` is not
 installed. Use `adb root`, then `adb shell`. Back up `~/.android/adbkey`
 on the host before going further. Do not commit the key.
+
+With `adb` in state `device`, verify `/proc/idme/device_type_id`:
+
+```
+emos/tools/require-biscuit-id.sh
+```
+
+It accepts only `A3S5BH2HU6VAYF`.
 
 ## 3. Back up the boot partition and write emOS
 
@@ -155,34 +154,46 @@ back only to return to Amazon's boot.
 ## 4. Build the daemon
 
 The binary is 32-bit ARM, dynamically linked against `/system/bin/linker`.
-`device/compile.sh` is the Docker path. The binary on this unit was built
-without Docker.
+Build it from the repo root with
+[build-armv7.sh](../device/scripts/build-armv7.sh), which initialises the
+`GoTinyAlsa` submodule, idempotently applies both patches via
+[apply-patches.sh](../device/scripts/apply-patches.sh), builds static
+`tinyalsa` v2.0.0 (`libtinyalsa.a`), and compiles `device/build/server`
+with Go 1.26.0 (`-tags server` and `--hash-style=both`):
 
-Run the build from `device/`, with Go 1.26.0. The mic sources are behind
-`-tags server`. tinyalsa v2.0.0 is not in the NDK sysroot. Build only the
-static archive (`make` with no target also links a `.so` with the host
-linker and exits non-zero):
+```
+./device/scripts/build-armv7.sh
+```
+
+Or run each step by hand from the repo root:
 
 ```
 git submodule update --init GoTinyAlsa
-git -C GoTinyAlsa apply device/patches/gotinyalsa-arm-uint.patch
+git -C GoTinyAlsa apply ../device/patches/gotinyalsa-arm-uint.patch
+git -C GoTinyAlsa apply ../device/patches/gotinyalsa-writei-frames.patch
 git clone --branch v2.0.0 https://github.com/tinyalsa/tinyalsa.git
 NDK=/opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin
 make -C tinyalsa/src CC=$NDK/armv7a-linux-androideabi22-clang AR=$NDK/llvm-ar libtinyalsa.a
 ```
 
-The submodule commands run from the repo root. The patch is
-[gotinyalsa-arm-uint.patch](../device/patches/gotinyalsa-arm-uint.patch).
-On this NDK, `pcm_config` threshold fields are `unsigned int`. Upstream
-assigns `C.ulong`, and cgo rejects that for `GOARCH=arm`. Do not commit a
-new GoTinyAlsa SHA for the patch.
+Both patches are required and must stay uncommitted on the pinned
+`GoTinyAlsa` SHA (`87dafa7032286031c63aa7ec95779b032d31f2b8`):
+- [gotinyalsa-arm-uint.patch](../device/patches/gotinyalsa-arm-uint.patch):
+  on 32-bit ARM NDK headers, `pcm_config` threshold fields are `unsigned int`
+  (`C.uint`), whereas upstream assigns `C.ulong`.
+- [gotinyalsa-writei-frames.patch](../device/patches/gotinyalsa-writei-frames.patch):
+  replaces `pcm_write` in `em_pcm_write_whole` with raw
+  `SNDRV_PCM_IOCTL_WRITEI_FRAMES` + raw `SNDRV_PCM_IOCTL_PREPARE` on
+  `EPIPE`/`ESTRPIPE`/`EBADFD` under `SIG_BLOCK`, bypassing `tinyalsa`
+  v2.0.0's broken `SYNC_PTR` call (see §10 below).
 
 ```
+cd device
 export CC=$NDK/armv7a-linux-androideabi22-clang
 export CGO_ENABLED=1
 export CGO_CFLAGS="-I../tinyalsa/include -Wno-deprecated-declarations -Wno-null-dereference"
 export CGO_LDFLAGS="-Wl,--hash-style=both -L../tinyalsa/src -ltinyalsa"
-GOOS=android GOARCH=arm GOARM=7 go build -tags server -o server ./cmd/
+GOOS=android GOARCH=arm GOARM=7 go build -tags server -o build/server ./cmd/
 ```
 
 Those `-I` and `-L` paths assume `tinyalsa/` is at the repo root. The
@@ -311,44 +322,41 @@ The tool stops when the words are neither value: a different Fire OS build
 is not this kernel. A later rebuild from matching source should apply the
 patch file. Do not replace this kernel with an unrelated tree.
 
-## 10. Two faults found on a working unit (2026-12-05)
+## 10. Three faults found on a working unit (2026-12-05 .. 2026-12-09)
 
-Both of these show up only after the setup page, the join, and the wake
-word all work. Each looks like a different bug than it is.
+All three show up only after the setup page, the join, and the wake word
+work. Each looks like a different bug than it is.
 
-### The clock is wrong, and nothing on the device fixes it
+### 10.1 The boot clock starts in 2010 (fixed in `device/internal/clock/sync.go`)
 
-A Dot on emOS boots reading 2010. `/dev/rtc0` exists but has no valid
-time, and `hwclock` reads 2010 too. The upstream daemon expects a
-controller to correct the clock over its link (`internal/clock`), and
-openDot runs with no controller, so on this fork nothing ever sets it.
-The symptom is not a clock problem on its face: every TLS dial fails
-with `x509: certificate has expired or is not yet valid`, which looks
-like a broken trust store or a bad endpoint. Check `date` first.
+A Dot on emOS boots reading `2010-01-01 00:00:00 UTC`. `/dev/rtc0` exists
+but has no battery-backed time, and `hwclock` reads 2010 too. Upstream
+EchoMuse relied on a controller to step the clock over its link
+(`internal/clock`), while `init.c` tries `busybox ntpd -n -p <gateway>`,
+which exits 127 under Debian `busybox-static` (v1.35.0 has no `ntpd`
+applet) and does not help when the home router serves no NTP. Without a
+clock step, every TLS dial to OpenRouter fails with
+`x509: certificate has expired or is not yet valid`.
 
-init.c tries to start `busybox ntpd -n -p <gateway>`. That does nothing
-here: the static busybox in `/data/local/bin` (v1.35.0, 269 applets) has
-no `ntpd` applet. It exits 127 with `ntpd: applet not found`. The same
-busybox also has `rdate`, but public rdate (TCP 37) is dead —
-`time-a-g.nist.gov` short-reads, `pool.ntp.org` times out.
+**Fix in tree:** `device/internal/clock/sync.go` (`clock.RunBootSync` +
+`clock.EnsureSynced`) runs inside the Go daemon (which carries its own
+`/etc/resolv.conf` DNS resolver). As soon as `/run/setup-mode` is cleared
+and `wlan0` has an IPv4 address — both on cold boot and after Setup AP ->
+LAN handoff — it queries SNTPv4 (`pool.ntp.org:123`), falls back to the
+unencrypted HTTP `Date:` response header from `http://<endpoint-host>/`
+without following redirects into HTTPS, and steps `CLOCK_REALTIME` via
+`clock.Step` without disturbing Go's monotonic clock.
 
-What works: any plain HTTP response carries a `Date:` header, and the
-device's clock can be set from it without TLS:
+Manual serial-console fallback for offline diagnostics (`wget -S --spider`
+segfaults this busybox build; use `--server-response -O /dev/null`):
 
 ```
-/sbin/busybox wget -q -O /dev/null --server-response http://example.com 2>&1 \
+/sbin/busybox wget -q -O /dev/null --server-response http://openrouter.ai/ 2>&1 \
   | /sbin/busybox grep -i '^ *Date:'
 /sbin/busybox date -u -s 'YYYY-MM-DD hh:mm:ss'
 ```
 
-`wget -S --spider` SEGFAULTS this busybox build — use `--server-response`
-with `-O /dev/null`. The gateway NTP fallback in init.c is still the right
-idea where the router serves NTP; HTTP is the fallback for when it does
-not. Neither runs automatically on this unit yet: **the clock resets on
-every reboot until init.c grows an HTTP fallback**, so re-set it after
-each boot or TLS fails again with the same misleading certificate error.
-
-### The stock silero file crashes the daemon on the first wake word
+### 10.2 The stock silero file crashes the daemon on the first wake word
 
 The speech gate loads `silero_vad.onnx` through ONNX Runtime 1.19. As
 openWakeWord publishes it, that load takes SIGBUS on this 32-bit ARM and
@@ -356,10 +364,8 @@ kills the daemon outright — no log line, just exit 135, and the
 supervisor restarts it. The pop you hear from the speaker at that moment
 is the playback stream being cut, not a response.
 
-The rewritten file (see `## 6. Wake models` and the README hashes) does
-not crash. The failure mode is easy to misread: the daemon dies *after*
-the wake word is recognised, because that is the moment a turn first
-opens the speech gate. Verify the file by hash, not by name:
+The rewritten file (see `## 6. Wake models`, `check-oww-payload.sh`, and
+the README hashes) does not crash. Verify the file by hash, not by name:
 
 ```
 sha256sum /data/local/share/echomuse/oww/silero_vad.onnx
@@ -367,6 +373,24 @@ sha256sum /data/local/share/echomuse/oww/silero_vad.onnx
 ```
 
 If it reads `a35ebf52...` it is the stock published file and the next
-wake word will kill the daemon. A crash-loop (`code=135` every few
-seconds in `/data/local/etc/echomuse/supervisor.log`) on a unit whose
-wake word "works" is this bug until the hash says otherwise.
+wake word will kill the daemon (`code=135` in
+`/data/local/etc/echomuse/supervisor.log`).
+
+### 10.3 Garbled 3.26x playback XRUN from `tinyalsa` v2.0.0 `SYNC_PTR` (fixed in `gotinyalsa-writei-frames.patch`)
+
+On Echo Dot 2's 32-bit ARM kernel (`3.18.19`), ALSA rejects status/control
+`mmap` with `-ENXIO`, leaving `tinyalsa` v2.0.0's userspace
+`snd_pcm_sync_ptr` struct calloc-zeroed. `pcm_write` -> `pcm_state()`
+issues `SNDRV_PCM_IOCTL_SYNC_PTR` with `flags=0` on every write, pushing
+`appl_ptr=0` and `avail_min=0` back into the kernel, tripping XRUN at
+~3.26x realtime, and playing spoken replies as garbled warble.
+
+[gotinyalsa-writei-frames.patch](../device/patches/gotinyalsa-writei-frames.patch)
+rewrites `em_pcm_write_whole` to issue raw `SNDRV_PCM_IOCTL_WRITEI_FRAMES`
+and raw `SNDRV_PCM_IOCTL_PREPARE` on `EPIPE`/`ESTRPIPE`/`EBADFD` under
+`SIG_BLOCK` (note: the first write on a freshly opened stream in
+`SNDRV_PCM_STATE_SETUP` returns `-EBADFD`, which raw `PREPARE` transitions
+to `PREPARED` before the retry `WRITEI_FRAMES` auto-starts DMA at
+`start_threshold = 2048`). Verify on device via
+`/proc/asound/card0/pcm23p/sub0/{sw_params,status}`: `avail_min: 2048`,
+`state: RUNNING`, and `hw_ptr`/`appl_ptr` advancing at `48000` frames/s.
