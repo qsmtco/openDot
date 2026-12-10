@@ -1,0 +1,152 @@
+diff --git a/internal/tinyapi/device.go b/internal/tinyapi/device.go
+index 2fe8f8e..ce601d6 100644
+--- a/internal/tinyapi/device.go
++++ b/internal/tinyapi/device.go
+@@ -2,26 +2,123 @@ package tinyapi
+ 
+ // #include <stdio.h>
+ // #include <stdlib.h>
++// #include <stdint.h>
+ // #include <signal.h>
+ // #include <pthread.h>
++// #include <errno.h>
++// #include <string.h>
++// #include <linux/types.h>
++// #include <sys/ioctl.h>
++// #include <sound/asound.h>
+ // #include <tinyalsa/asoundlib.h>
+ //
+-// // pcm_write with every signal blocked on the calling thread.
++// // em_pcm_write_whole: write the whole buffer with a raw WRITEI_FRAMES ioctl,
++// // every signal blocked on the calling thread for the whole sequence.
++//
++// // Why not pcm_write: tinyalsa pcm_write calls pcm_state on every transfer,
++// // which issues SYNC_PTR with the zeroed userspace control block on this
++// // kernel (status mmap is rejected, so the block stays calloc-zero), rewinding
++// // kernel appl_ptr/avail_min and forcing XRUN at 3.26x realtime. This helper
++// // must never cause SYNC_PTR to reach the kernel and must never call any
++// // tinyalsa function that does: pcm_prepare and pcm_start are both banned.
++// // Recovery after EPIPE/ESTRPIPE uses the raw PREPARE ioctl only; the retry
++// // WRITEI auto-starts the PREPARED stream because start_threshold equals the
++// // 2048-frame chunk pump writes. No explicit START ioctl is issued.
++//
++// // Errno note: EBADFD (77) IS reachable, but only as the fresh-stream initial
++// // state — the kernel rejects WRITEI in SETUP state (the old pcm_write hid
++// // this via pcm_prepare at pcm.c:1640). It takes the same raw-PREPARE+retry
++// // path as EPIPE/ESTRPIPE and is NOT a recovery errno in the old sense.
++// // EBADF (9) is different: dead fd, fail fast, no PREPARE, no retry.
++// //
++// // History (EchoMuse #707, measured 2026-10-01): the previous helper
++// // called pcm_write under the same mask. A blocking WRITEI interrupted
++// // by a signal returns the frames written so far, and pcm_write ignored
++// // that count and reported success, silently dropping the rest (~15
++// // writes/hour truncated by 16-864 frames, each an audible click). This
++// // helper instead returns -EIO on any short write, so a truncation is an
++// // error, never a success.
+ // //
+-// // A blocking WRITEI ioctl interrupted by a signal returns the frames it had
+-// // written so far, and pcm_write ignores that count and reports success: the
+-// // rest of the buffer is silently dropped. Measured on two Echo Dots,
+-// // 2026-10-01: ~15 writes an hour cut short by 16-864 frames, each an audible
+-// // click (EchoMuse #707). Go's runtime and exiting child processes both send
+-// // signals to arbitrary threads. Blocked signals do not interrupt the wait
+-// // and are delivered when the mask is restored, a few ms later.
++// // Blocked signals do not interrupt the wait and are delivered when the
++// // mask is restored, a few ms later.
++// // Return contract: exactly 0 iff frames > 0 frames were fully written;
++// // negative errno on every failure. Never return the frame count: the Go
++// // caller casts the int to C.uint and treats any non-zero as an error.
+ // static int em_pcm_write_whole(struct pcm *pcm, const void *data, unsigned int count) {
++//     struct snd_xferi xfer;
+ //     sigset_t all, old;
++//     unsigned int frames;
++//     unsigned int tries;
++//     unsigned int eintr_count;
++//     int last_errno;
++//     int fd;
++//     int rc;
++//     int err;
++//     int mask_rc;
++//     if (count == 0) {
++//         return -EINVAL;
++//     }
+ //     sigfillset(&all);
+-//     pthread_sigmask(SIG_BLOCK, &all, &old);
+-//     int r = pcm_write(pcm, data, count);
++//     mask_rc = pthread_sigmask(SIG_BLOCK, &all, &old);
++//     if (mask_rc != 0) {
++//         return -mask_rc;
++//     }
++//     fd = pcm_get_file_descriptor(pcm);
++//     if (fd < 0) {
++//         pthread_sigmask(SIG_SETMASK, &old, NULL);
++//         return -EBADF;
++//     }
++//     frames = pcm_bytes_to_frames(pcm, count);
++//     if (frames == 0) {
++//         pthread_sigmask(SIG_SETMASK, &old, NULL);
++//         return -EINVAL;
++//     }
++//     xfer.buf = (void *)(uintptr_t)data;
++//     xfer.frames = frames;
++//     xfer.result = 0;
++//     tries = 0;
++//     eintr_count = 0;
++//     last_errno = EIO;
++//     while (tries < 3U) {
++//         xfer.result = 0;
++//         rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
++//         if (rc == 0) {
++//             if (xfer.result == (snd_pcm_sframes_t)frames) {
++//                 pthread_sigmask(SIG_SETMASK, &old, NULL);
++//                 return 0;
++//             }
++//             pthread_sigmask(SIG_SETMASK, &old, NULL);
++//             return -EIO;
++//         }
++//         err = errno;
++//         last_errno = err;
++//         if (err == EINTR) {
++//             eintr_count++;
++//             if (eintr_count >= 16U) {
++//                 pthread_sigmask(SIG_SETMASK, &old, NULL);
++//                 return -EINTR;
++//             }
++//             continue;
++//         }
++//         eintr_count = 0;
++//         tries++;
++//         if (err == EBADF) {
++//             pthread_sigmask(SIG_SETMASK, &old, NULL);
++//             return -err;
++//         }
++//         if ((err == EPIPE || err == ESTRPIPE || err == EBADFD) && tries < 3U) {
++//             if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE, 0) < 0) {
++//                 int prepare_errno = errno;
++//                 pthread_sigmask(SIG_SETMASK, &old, NULL);
++//                 return -prepare_errno;
++//             }
++//             continue;
++//         }
++//         pthread_sigmask(SIG_SETMASK, &old, NULL);
++//         return -err;
++//     }
+ //     pthread_sigmask(SIG_SETMASK, &old, NULL);
+-//     return r;
++//     return -last_errno;
+ // }
+ import "C"
+ import (
+@@ -118,6 +215,12 @@ func (d *PcmDevice) HTimestamp() (uint, int64, error) {
+ }
+ 
+ func (d *PcmDevice) WriteFrames(buffer []byte, size int) error {
++	if len(buffer) == 0 || size <= 0 {
++		return errors.New("WriteFrames: empty buffer")
++	}
++	if size > len(buffer) {
++		return errors.New("WriteFrames: size exceeds buffer length")
++	}
+ 	framesWritten := C.uint(C.em_pcm_write_whole(d.pcmDevice, unsafe.Pointer(&buffer[0]), C.uint(size)))
+ 	if framesWritten != 0 {
+ 		// Error occurred
