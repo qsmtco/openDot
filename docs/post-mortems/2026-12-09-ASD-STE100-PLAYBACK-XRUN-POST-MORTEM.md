@@ -112,10 +112,7 @@ Spec bugs dominated (21) and were all caught before code. The one CRITICAL that 
 
 ## 6. Process: What Didn't Work
 
-1. **Cross-tree file sharing by copy:** my `.crabcakes/` files are invisible to other agents'
-   worktrees; two delegation rounds were burned discovering this. Lesson: instruction files
-   go INTO the target worktree, or the delegation references repo-relative paths that exist
-   there.
+1. **Cross-tree file sharing by copy:** gitignored scratch files in the main checkout are invisible to isolated worktrees; two delegation rounds were burned discovering this. Lesson: instruction files go INTO the target worktree, or the delegation references repo-relative paths that exist there.
 2. **Test-rig self-sabotage:** my own experiments (kill -9 wedging the substream, a vanished
    WAV, a Ctrl-C mid-play, a muted amp) produced three false "broken" results and one
    wasted evening. Lesson: before any A/B on the device, verify preconditions in one block
@@ -139,10 +136,9 @@ Spec bugs dominated (21) and were all caught before code. The one CRITICAL that 
 ## 8. Pre-Existing Issues Flagged (Not Caused by This Implementation)
 
 1. **Clock resets to 2010 on every boot** (no ntpd applet in busybox; no controller to set it).
-   Verified pre-existing on HEAD; documented in docs/rs03qr-bringup.md §10. Needs the init.c
-   HTTP-Date fallback. Not in scope.
+   Verified pre-existing on HEAD; documented in docs/rs03qr-bringup.md §10. *(Resolved in follow-up clean sweep via `device/internal/clock/sync.go`.)*
 2. **README.md:146 patch path defect** (`git -C GoTinyAlsa apply device/patches/...` cannot
-   resolve; needs `../`). Auditor-verified pre-existing. Follow-up, not fixed here.
+   resolve; needs `../`). Auditor-verified pre-existing. *(Resolved in follow-up clean sweep via `device/scripts/apply-patches.sh` and updated README/bringup docs.)*
 3. **ReadFrames has the same unchecked `&buffer[0]`** WriteFrames had (GoTinyAlsa
    pkg/tinyalsa/audio.go). Latent, no caller passes empty. Follow-up.
 
