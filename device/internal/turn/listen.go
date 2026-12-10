@@ -9,6 +9,7 @@ import (
 
 	"github.com/wilbowes/EchoMuse/internal/beamformer"
 	"github.com/wilbowes/EchoMuse/internal/config"
+	v2session "github.com/wilbowes/EchoMuse/internal/v2/session"
 	"github.com/wilbowes/EchoMuse/pkg/board"
 )
 
@@ -80,6 +81,16 @@ func Busy() bool {
 // also while idle so a wake-model change is picked up. A nil cfg, assembler,
 // or sink is safe: empty config takes the defaults, and memory stays off.
 func Run(ctx context.Context, mic MicFeed, spk Speaker, ring Ring, cfg func() Config, asm Assembler, sink Sink) error {
+	return runLoop(ctx, mic, spk, ring, cfg, asm, sink, Hooks{})
+}
+
+// RunHooks is Run with the Version 2 tool loop and follow-up session.
+// A zero Hooks value matches Run.
+func RunHooks(ctx context.Context, mic MicFeed, spk Speaker, ring Ring, cfg func() Config, asm Assembler, sink Sink, hooks Hooks) error {
+	return runLoop(ctx, mic, spk, ring, cfg, asm, sink, hooks)
+}
+
+func runLoop(ctx context.Context, mic MicFeed, spk Speaker, ring Ring, cfg func() Config, asm Assembler, sink Sink, hooks Hooks) error {
 	if mic == nil {
 		return errors.New("turn: no microphone")
 	}
@@ -87,14 +98,20 @@ func Run(ctx context.Context, mic MicFeed, spk Speaker, ring Ring, cfg func() Co
 		cfg = func() Config { return Config{} }
 	}
 	s := &session{
-		ctx:  ctx,
-		mic:  mic,
-		spk:  spk,
-		ring: ring,
-		cfg:  cfg,
-		asm:  asm,
-		sink: sink,
-		bf:   beamformer.New(board.CurrentLayout().Mics),
+		ctx:   ctx,
+		mic:   mic,
+		spk:   spk,
+		ring:  ring,
+		cfg:   cfg,
+		asm:   asm,
+		sink:  sink,
+		bf:    beamformer.New(board.CurrentLayout().Mics),
+		hooks: hooks,
+		sm: v2session.Machine{
+			Timeout:  hooks.Follow.Timeout,
+			MaxAge:   hooks.Follow.MaxAge,
+			MaxTurns: hooks.Follow.MaxTurns,
+		},
 	}
 	current.Store(s)
 	defer func() {
@@ -125,19 +142,27 @@ func Run(ctx context.Context, mic MicFeed, spk Speaker, ring Ring, cfg func() Co
 }
 
 type session struct {
-	ctx  context.Context
-	mic  MicFeed
-	spk  Speaker
-	ring Ring
-	cfg  func() Config
-	asm  Assembler
-	sink Sink
-	bf   *beamformer.Beamformer
+	ctx   context.Context
+	mic   MicFeed
+	spk   Speaker
+	ring  Ring
+	cfg   func() Config
+	asm   Assembler
+	sink  Sink
+	bf    *beamformer.Beamformer
+	hooks Hooks
+	sm    v2session.Machine
+	gate  v2session.Gate
 
-	playing   atomic.Bool
-	capturing atomic.Bool
-	wake      atomic.Bool
-	button    atomic.Bool
+	playing      atomic.Bool
+	inSession    atomic.Bool
+	endReq       atomic.Bool
+	openedByWake bool
+	playCancel   atomic.Pointer[context.CancelFunc]
+	followBuf    []byte
+	capturing    atomic.Bool
+	wake         atomic.Bool
+	button       atomic.Bool
 
 	scorer      Scorer
 	scorerModel string
@@ -162,15 +187,28 @@ func (s *session) onBatch(raw []byte) {
 	s.ensureWake(cfg)
 	lin := math.Pow(10, float64(config.Get().MicGainDb)/20)
 	var mono []byte
+	var angle float64
 	if len(raw) > 0 {
-		mono, _ = s.bf.Process(raw, -1, lin)
+		mono, angle = s.bf.Process(raw, -1, lin)
 		s.feedScore(mono)
+	}
+	if s.endReq.Load() {
+		s.closeButton()
+		return
 	}
 	if s.capturing.Load() {
 		s.feedCapture(mono, lin)
 		return
 	}
+	if s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp {
+		s.feedFollow(mono, angle)
+		return
+	}
 	if s.playing.Load() {
+		if s.hooks.Follow.Enabled && len(mono) > 0 && s.gate.Push(batchRMS(mono), angle, audioDuration(mono)) {
+			s.barge(mono)
+			return
+		}
 		s.wake.Store(false)
 		s.button.Store(false)
 		return
@@ -186,8 +224,21 @@ func (s *session) onBatch(raw []byte) {
 }
 
 func (s *session) poll() {
+	if s.endReq.Load() {
+		s.closeButton()
+		return
+	}
 	if s.capturing.Load() {
 		s.feedCapture(nil, s.mach.lin)
+		return
+	}
+	if s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp {
+		if s.sm.Dim() {
+			paint(s.ring, 0, 30, 70)
+		}
+		if closed, _ := s.sm.Tick(); closed {
+			s.finishClose(string(v2session.ReasonSilence))
+		}
 		return
 	}
 	if s.playing.Load() || (s.ring != nil && s.ring.IsMuted()) {
@@ -219,6 +270,11 @@ func (s *session) begin(mono []byte, lin float64) {
 			logf("turn: speech gate: rms (%v)", err)
 		}
 	}
+	s.openedByWake = woke && !button
+	if s.hooks.Follow.Enabled {
+		s.inSession.Store(true)
+		s.sm.Wake(true)
+	}
 	s.mach = machine{lin: lin, dropLeft: drop, vad: vad, start: time.Now()}
 	s.capturing.Store(true)
 	paint(s.ring, 0, 80, 180)
@@ -238,8 +294,19 @@ func (s *session) feedCapture(mono []byte, lin float64) {
 		return
 	}
 	s.mach = machine{}
-	if len(utt) == 0 || (s.ring != nil && s.ring.IsMuted()) {
+	if s.ring != nil && s.ring.IsMuted() {
 		s.capturing.Store(false)
+		s.idle()
+		return
+	}
+	if len(utt) == 0 {
+		s.capturing.Store(false)
+		if s.hooks.Follow.Enabled && s.openedByWake {
+			s.sayFixed(v2session.ListeningLine)
+			s.sm.OpenFollow()
+			return
+		}
+		s.inSession.Store(false)
 		s.idle()
 		return
 	}
@@ -248,6 +315,7 @@ func (s *session) feedCapture(mono []byte, lin float64) {
 }
 
 func (s *session) speak(utt []byte) {
+	s.capturing.Store(false)
 	cfg := applyDefaults(s.cfg())
 	logf("turn: model %s", cfg.Model)
 	if cfg.Token == "" {
@@ -255,22 +323,29 @@ func (s *session) speak(utt []byte) {
 		s.errorLED()
 		return
 	}
+	if s.hooks.Follow.Enabled && s.sm.State == v2session.Listening {
+		_ = s.sm.UtteranceEnded()
+	}
 	paint(s.ring, 180, 120, 0)
-	wav := WAV(utt)
-	src, err := exchange(s.ctx, cfg, contextFor(cfg, s.asm), wav)
-	if err != nil {
-		if !errors.Is(err, errBadToken) {
-			logf("turn: %v", err)
+	end := s.respond(cfg, WAV(utt))
+	if !s.hooks.Follow.Enabled {
+		s.idle()
+		return
+	}
+	s.afterSpeak(end)
+}
+
+// Action starts a turn, or ends an open follow-up session. The button calls it.
+func Action(ctx context.Context) {
+	s := current.Load()
+	if s != nil && s.inSession.Load() {
+		s.endReq.Store(true)
+		if p := s.playCancel.Load(); p != nil {
+			(*p)()
 		}
-		s.errorLED()
 		return
 	}
-	if _, err := Play(s.spk, s.sink, s.ring, &s.playing, wav, src); err != nil {
-		logf("turn: playback: %v", err)
-		s.errorLED()
-		return
-	}
-	s.idle()
+	Trigger(ctx)
 }
 
 func (s *session) ensureWake(cfg Config) {

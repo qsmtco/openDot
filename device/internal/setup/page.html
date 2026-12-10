@@ -554,6 +554,78 @@ footer{
 
     <button type="submit">Save settings</button>
   </section>
+
+  <input type="hidden" name="v2" value="1">
+  <section class="card">
+    <h2>Version 2</h2>
+    <p>Program updates install on their own. A system reflash still waits for a spoken yes.</p>
+    <label class="check"><input type="checkbox" name="autoUpdate" value="1" {{if .Cfg.V2.AutoUpdate}}checked{{end}}><span>Automatic program updates</span></label>
+    <div class="grid-2">
+      <label>Text model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
+      <label>Timezone<input name="timezone" value="{{.Cfg.V2.Timezone}}" placeholder="Local"></label>
+    </div>
+    <div class="grid-2">
+      <label>Follow-up seconds<input name="followUpSeconds" type="number" min="5" max="60" value="{{.Cfg.V2.FollowUpSeconds}}"></label>
+      <label>Session turns<input name="sessionMaxTurns" type="number" min="2" max="100" value="{{.Cfg.V2.SessionMaxTurns}}"></label>
+    </div>
+    <label>Session seconds<input name="sessionMaxSeconds" type="number" min="60" max="3600" value="{{.Cfg.V2.SessionMaxSeconds}}"></label>
+    <label class="check"><input type="checkbox" name="webSearchEnabled" value="1" {{if .Cfg.V2.WebSearchEnabled}}checked{{end}}><span>Web search</span></label>
+    <div class="grid-2">
+      <label>Engine
+        <select name="webSearchEngine">
+          <option value="auto" {{if eq .Cfg.V2.WebSearchEngine "auto"}}selected{{end}}>auto</option>
+          <option value="native" {{if eq .Cfg.V2.WebSearchEngine "native"}}selected{{end}}>native</option>
+          <option value="exa" {{if eq .Cfg.V2.WebSearchEngine "exa"}}selected{{end}}>exa</option>
+        </select>
+      </label>
+      <label>Max results<input name="webSearchMaxResults" type="number" min="1" max="10" value="{{.Cfg.V2.WebSearchMaxResults}}"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="memorySearch" value="1" {{if .Cfg.V2.MemorySearch}}checked{{end}}><span>Memory search</span></label>
+    <label class="check"><input type="checkbox" name="memoryConsolidation" value="1" {{if .Cfg.V2.MemoryConsolidation}}checked{{end}}><span>Sunday memory consolidation</span></label>
+    <label>Core cap<input name="coreMaxTokens" type="number" min="1500" max="2000" value="{{.Cfg.V2.CoreMaxTokens}}"></label>
+    <div class="grid-2">
+      <label>Reminder volume<input name="reminderVolume" type="number" min="0" max="127" value="{{.Cfg.V2.ReminderVolume}}"></label>
+      <label>Reminder repeats<input name="reminderRepeats" type="number" min="0" max="10" value="{{.Cfg.V2.ReminderRepeats}}"></label>
+    </div>
+    <label>Snooze minutes<input name="reminderSnooze" type="number" min="1" max="60" value="{{.Cfg.V2.ReminderSnooze}}"></label>
+  </section>
+  <section class="card">
+    <h2>Email, contacts, calendar</h2>
+    <p>Use an app password. It is stored on this Dot and is not shown again.</p>
+    <label>Email<input name="emailAddress" value="{{.Cfg.V2.EmailAddress}}"></label>
+    <label>Email app password<input name="emailPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.EmailPassword}}Saved{{end}}"></label>
+    <div class="grid-2">
+      <label>IMAP host<input name="imapHost" value="{{.Cfg.V2.IMAPHost}}"></label>
+      <label>IMAP port<input name="imapPort" type="number" value="{{.Cfg.V2.IMAPPort}}"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="imapTLS" value="1" {{if .Cfg.V2.IMAPTLS}}checked{{end}}><span>IMAP TLS</span></label>
+    <div class="grid-2">
+      <label>SMTP host<input name="smtpHost" value="{{.Cfg.V2.SMTPHost}}"></label>
+      <label>SMTP port<input name="smtpPort" type="number" value="{{.Cfg.V2.SMTPPort}}"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="smtpTLS" value="1" {{if .Cfg.V2.SMTPTLS}}checked{{end}}><span>SMTP TLS</span></label>
+    <label>CardDAV account<input name="cardAccount" value="{{.Cfg.V2.CardAccount}}"></label>
+    <label>CardDAV app password<input name="cardPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.CardPassword}}Saved{{end}}"></label>
+    <label>CardDAV URL<input name="cardURL" value="{{.Cfg.V2.CardURL}}"></label>
+    <label>CalDAV account<input name="calAccount" value="{{.Cfg.V2.CalAccount}}"></label>
+    <label>CalDAV app password<input name="calPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.CalPassword}}Saved{{end}}"></label>
+    <label>CalDAV URL<input name="calURL" value="{{.Cfg.V2.CalURL}}"></label>
+    <label>Default calendar<input name="calCalendar" value="{{.Cfg.V2.CalCalendar}}"></label>
+  </section>
+  <section class="card">
+    <h2>Texting and calling</h2>
+    <p>Optional. Hidden until a Twilio account is saved here. Calls need a public webhook Twilio can reach.</p>
+    <label class="check"><input type="checkbox" name="smsEnabled" value="1" {{if .Cfg.V2.SMSEnabled}}checked{{end}}><span>Enable texting</span></label>
+    <label>Twilio account SID<input name="smsAccount" value="{{.Cfg.V2.SMSAccount}}"></label>
+    <label>Twilio auth token<input name="smsToken" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.SMSToken}}Saved{{end}}"></label>
+    <label>From number<input name="smsFrom" value="{{.Cfg.V2.SMSFrom}}"></label>
+    <label class="check"><input type="checkbox" name="voipEnabled" value="1" {{if .Cfg.V2.VoIPEnabled}}checked{{end}}><span>Enable calling</span></label>
+    <label>Voice account SID<input name="voipAccount" value="{{.Cfg.V2.VoIPAccount}}"></label>
+    <label>Voice auth token<input name="voipToken" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.VoIPToken}}Saved{{end}}"></label>
+    <label>Caller ID<input name="voipFrom" value="{{.Cfg.V2.VoIPFrom}}"></label>
+    <label>Public webhook<input name="webhookBase" value="{{.Cfg.V2.WebhookBase}}"></label>
+    <button type="submit">Save settings</button>
+  </section>
 </form>
 
 <section class="card">

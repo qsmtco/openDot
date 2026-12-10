@@ -1,5 +1,6 @@
-// Package opendotcfg is the on-device settings file. The settings server
-// is the only writer. The voice loop reads Current at the start of a turn.
+// Package opendotcfg is the on-device settings file. The settings page and
+// update_settings are the writers. The voice loop reads Current at the start
+// of a turn. Secret fields stay in this file and are never logged.
 package opendotcfg
 
 import (
@@ -37,6 +38,9 @@ type File struct {
 	RecentTurns     int      `json:"recentTurns"`
 	SummaryEvery    int      `json:"summaryEvery"`
 	Volume          int      `json:"volume"`
+	// V2 is the Version 2 tool settings. A file written before V2 leaves
+	// this at the Defaults value because the overlay pointer stays nil.
+	V2 V2 `json:"v2"`
 }
 
 // Defaults is a missing file: nothing is created until the first save.
@@ -56,6 +60,7 @@ func Defaults() File {
 		RecentTurns:     16,
 		SummaryEvery:    10,
 		Volume:          100,
+		V2:              defaultV2(),
 	}
 }
 
@@ -78,6 +83,7 @@ type overlay struct {
 	RecentTurns     *int     `json:"recentTurns"`
 	SummaryEvery    *int     `json:"summaryEvery"`
 	Volume          *int     `json:"volume"`
+	V2              *V2      `json:"v2"`
 }
 
 // Read returns defaults when path is missing. It does not create the file.
@@ -149,6 +155,9 @@ func apply(f *File, o overlay) {
 	}
 	if o.Volume != nil {
 		f.Volume = *o.Volume
+	}
+	if o.V2 != nil {
+		f.V2 = *o.V2
 	}
 }
 
