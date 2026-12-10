@@ -5,122 +5,482 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>openDot</title>
 <style>
-body{margin:16px;font:18px/1.45 sans-serif;color:#111}
-main{max-width:40rem}
-input,button,select,textarea{min-height:36px;width:100%;font:inherit;margin:6px 0;box-sizing:border-box}
-textarea{min-height:8rem}
-label{display:block;margin-top:12px}
-button{cursor:pointer}
-.warn{background:#fff4d6;padding:8px}
-footer{margin-top:24px;color:#444}
+:root{
+  --bg:#f4f7fb;
+  --surface:#ffffff;
+  --surface-subtle:#f8fafd;
+  --border:#dce4f0;
+  --navy:#1a2a5a;
+  --blue:#2a7af3;
+  --blue-hover:#1d65d1;
+  --blue-soft:#eef5ff;
+  --ink:#1e293b;
+  --slate:#4a4a4a;
+  --muted:#5f6c80;
+  --warn-bg:#fff8e6;
+  --warn-border:#f3c86a;
+  --warn-ink:#784c00;
+  --danger:#c53030;
+  --danger-bg:#fff5f5;
+  --danger-border:#f4c7c7;
+  --ok:#15803d;
+  --ok-bg:#ecfdf3;
+  --font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:20px 14px 40px;
+  background:var(--bg);
+  color:var(--ink);
+  font:15px/1.5 var(--font-sans);
+  -webkit-font-smoothing:antialiased;
+}
+main{
+  max-width:34rem;
+  margin:0 auto;
+}
+.brand{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:16px;
+  padding:20px 20px 16px;
+  margin-bottom:16px;
+  text-align:center;
+  box-shadow:0 1px 3px rgba(26,42,90,.05);
+}
+.brand-logo{
+  display:block;
+  width:132px;
+  height:auto;
+  margin:0 auto 10px;
+}
+.badge{
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  padding:4px 11px;
+  border-radius:999px;
+  background:var(--surface-subtle);
+  border:1px solid var(--border);
+  color:var(--muted);
+  font-size:12.5px;
+  font-weight:500;
+}
+.badge .mono{font-family:var(--font-mono);font-size:12px}
+.badge .dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:var(--blue);
+}
+.badge-setup{
+  background:var(--blue-soft);
+  border-color:#c9defe;
+  color:var(--navy);
+}
+.badge-online .dot{background:var(--ok)}
+.card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:16px;
+  padding:20px;
+  margin-bottom:16px;
+  box-shadow:0 1px 3px rgba(26,42,90,.05);
+}
+.card-danger{
+  border-color:var(--danger-border);
+  background:linear-gradient(180deg,#ffffff 0%,#fffafa 100%);
+}
+h1,h2{
+  margin:0 0 6px;
+  color:var(--navy);
+  letter-spacing:-0.015em;
+}
+h1{font-size:20px;font-weight:650}
+h2{font-size:16.5px;font-weight:650}
+p{margin:0 0 12px;color:var(--muted)}
+p:last-child{margin-bottom:0}
+.mono{font-family:var(--font-mono);font-size:13px;color:var(--ink)}
+.warn{
+  background:var(--warn-bg);
+  border:1px solid var(--warn-border);
+  color:var(--warn-ink);
+  border-radius:10px;
+  padding:10px 12px;
+  margin:0 0 14px;
+  font-size:14px;
+}
+label{
+  display:block;
+  margin-top:12px;
+  color:var(--slate);
+  font-size:13.5px;
+  font-weight:550;
+}
+label:first-of-type{margin-top:8px}
+.hint{
+  display:block;
+  font-weight:400;
+  font-size:12.5px;
+  color:var(--muted);
+  margin-top:2px;
+}
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+select,
+textarea{
+  display:block;
+  width:100%;
+  min-height:42px;
+  margin-top:5px;
+  padding:9px 12px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--surface);
+  color:var(--ink);
+  font:16px/1.4 var(--font-sans);
+  transition:border-color .15s,box-shadow .15s;
+}
+input[type="file"]{
+  display:block;
+  width:100%;
+  margin-top:6px;
+  padding:8px 10px;
+  border:1px dashed var(--border);
+  border-radius:10px;
+  background:var(--surface-subtle);
+  font:14px/1.4 var(--font-sans);
+  color:var(--muted);
+}
+input:focus,select:focus,textarea:focus{
+  outline:none;
+  border-color:var(--blue);
+  box-shadow:0 0 0 3px rgba(42,122,243,.16);
+}
+textarea{min-height:7.5rem;resize:vertical}
+.check{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  margin-top:12px;
+  padding:10px 12px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--surface-subtle);
+  cursor:pointer;
+  font-size:14.5px;
+  color:var(--ink);
+}
+.check input[type="checkbox"]{
+  width:18px;
+  height:18px;
+  margin:0;
+  accent-color:var(--blue);
+  flex:0 0 auto;
+}
+.net-list{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  margin:12px 0 14px;
+}
+.net-item{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  margin:0;
+  padding:11px 13px;
+  border:1px solid var(--border);
+  border-radius:11px;
+  background:var(--surface-subtle);
+  cursor:pointer;
+  font-weight:500;
+  color:var(--ink);
+  transition:border-color .15s,background .15s;
+}
+.net-item:hover{border-color:#b7ccf2}
+.net-item:has(input:checked){
+  border-color:var(--blue);
+  background:var(--blue-soft);
+}
+.net-item input[type="radio"]{
+  width:17px;
+  height:17px;
+  margin:0;
+  accent-color:var(--blue);
+  flex:0 0 auto;
+}
+.net-name{flex:1 1 auto;overflow-wrap:anywhere}
+.net-sig{
+  font:12px/1 var(--font-mono);
+  color:var(--muted);
+  padding:3px 7px;
+  border-radius:6px;
+  background:var(--surface);
+  border:1px solid var(--border);
+}
+.grid-2{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:12px;
+}
+@media (max-width:480px){
+  .grid-2{grid-template-columns:1fr}
+}
+button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:100%;
+  min-height:42px;
+  margin-top:12px;
+  padding:9px 16px;
+  border-radius:10px;
+  border:1px solid transparent;
+  background:var(--blue);
+  color:#fff;
+  font:600 15px/1.2 var(--font-sans);
+  cursor:pointer;
+  transition:background .15s,border-color .15s;
+}
+button:hover{background:var(--blue-hover)}
+.btn-secondary{
+  background:var(--surface-subtle);
+  border-color:var(--border);
+  color:var(--navy);
+}
+.btn-secondary:hover{
+  background:#edf2fa;
+  border-color:#c6d3e8;
+}
+.btn-danger{
+  background:var(--danger-bg);
+  border-color:var(--danger-border);
+  color:var(--danger);
+}
+.btn-danger:hover{
+  background:#fee2e2;
+  border-color:#eca5a5;
+}
+.divider{
+  height:1px;
+  background:var(--border);
+  margin:16px 0 12px;
+}
+details{
+  margin-top:14px;
+  border:1px solid var(--border);
+  border-radius:12px;
+  padding:10px 14px;
+  background:var(--surface-subtle);
+}
+summary{
+  cursor:pointer;
+  font-weight:600;
+  color:var(--navy);
+  font-size:14px;
+  user-select:none;
+}
+details[open] summary{margin-bottom:8px}
+.stats{
+  display:inline-block;
+  margin-top:8px;
+  padding:4px 10px;
+  border-radius:8px;
+  background:var(--surface-subtle);
+  border:1px solid var(--border);
+  font:12.5px/1.4 var(--font-mono);
+  color:var(--muted);
+}
+footer{
+  margin-top:16px;
+  text-align:center;
+  font-size:13px;
+  color:var(--muted);
+}
 </style>
 </head>
 <body>
 <main>
+<header class="brand">
+  <img class="brand-logo" src="/static/logo.jpg" alt="openDot" width="132" height="108">
+  {{if .Setup}}
+  <span class="badge badge-setup"><span class="dot"></span>Setup hotspot · <span class="mono">192.168.4.1</span></span>
+  {{else if or .SetPIN .AskPIN}}
+  <span class="badge"><span class="dot"></span>Local network{{if .IP}} · <span class="mono">{{.IP}}</span>{{end}}</span>
+  {{else}}
+  <span class="badge badge-online"><span class="dot"></span>Connected · <span class="mono">{{.IP}}</span></span>
+  {{end}}
+</header>
+
 {{if .Setup}}
-<h1>Join Wi-Fi</h1>
-<p>Choose the home network. This setup network has no internet.</p>
-{{range .Networks}}
-<form method="post" action="/wifi">
-<input type="hidden" name="ssid_hex" value="{{.SSIDHex}}">
-<button class="row" type="submit">{{.SSID}}</button>
-</form>
-{{end}}
-{{if .ScanErr}}<p class="warn">{{.ScanErr}}</p>{{end}}
-<h2>Other network</h2>
-<form method="post" action="/wifi">
-<label>Name<input name="ssid" autocomplete="off"></label>
-<label>Password<input name="psk" type="password"></label>
-<button type="submit">Join</button>
-</form>
-{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
-<footer>If this page did not open by itself, go to http://192.168.4.1/</footer>
+<section class="card">
+  <h1>Join Wi-Fi</h1>
+  <p>Select your 2.4 GHz home network and enter its password. This setup hotspot has no internet access.</p>
+  {{if .ScanErr}}<p class="warn">{{.ScanErr}}</p>{{end}}
+  {{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+  <form method="post" action="/wifi" id="setup-wifi-form">
+    {{if .Networks}}
+    <div class="net-list" role="radiogroup" aria-label="Detected Wi-Fi networks">
+      {{range $i, $n := .Networks}}
+      <label class="net-item">
+        <input type="radio" name="ssid_hex" value="{{$n.SSIDHex}}" {{if eq $i 0}}checked{{end}}>
+        <span class="net-name">{{$n.SSID}}</span>
+        <span class="net-sig">{{$n.Signal}} dBm</span>
+      </label>
+      {{end}}
+    </div>
+    {{end}}
+    <label>Other or hidden network name
+      <span class="hint">Type a name here only if your network is not listed above.</span>
+      <input name="ssid" id="manual-ssid" autocomplete="off" placeholder="2.4 GHz SSID">
+    </label>
+    <label>Password
+      <span class="hint">Leave blank for an open network.</span>
+      <input name="psk" id="wifi-psk" type="password" autocomplete="off">
+    </label>
+    <button type="submit">Join Wi-Fi</button>
+  </form>
+</section>
+<footer>If this page did not open by itself, go to <span class="mono">http://192.168.4.1/</span></footer>
+<script>
+(function(){
+  var manual=document.getElementById('manual-ssid');
+  var psk=document.getElementById('wifi-psk');
+  var radios=document.querySelectorAll('input[name="ssid_hex"]');
+  if(!manual||!radios.length)return;
+  for(var i=0;i<radios.length;i++){
+    radios[i].addEventListener('change',function(){
+      if(this.checked){manual.value='';if(psk)psk.focus();}
+    });
+  }
+  manual.addEventListener('input',function(){
+    if(this.value.length>0){
+      for(var j=0;j<radios.length;j++)radios[j].checked=false;
+    }
+  });
+})();
+</script>
+
 {{else if .SetPIN}}
-<h1>Set a PIN</h1>
-<p>The PIN is sent without encryption on this network.</p>
-<form method="post" action="/pin">
-<label>PIN<input name="pin" type="password" required></label>
-<label>PIN again<input name="pin2" type="password" required></label>
-<button type="submit">Save PIN</button>
-</form>
-{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+<section class="card">
+  <h1>Set a PIN</h1>
+  <p>Choose a 4–32 character PIN to protect settings on your home network. Traffic on this local network uses plain HTTP.</p>
+  {{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+  <form method="post" action="/pin">
+    <label>PIN<input name="pin" type="password" required minlength="4" maxlength="32"></label>
+    <label>Confirm PIN<input name="pin2" type="password" required minlength="4" maxlength="32"></label>
+    <button type="submit">Save PIN</button>
+  </form>
+</section>
+
 {{else if .AskPIN}}
-<h1>PIN</h1>
-<p>The PIN is sent without encryption on this network.</p>
-<form method="post" action="/pin">
-<label>PIN<input name="pin" type="password" required></label>
-<button type="submit">Unlock</button>
-</form>
-{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+<section class="card">
+  <h1>Unlock settings</h1>
+  <p>Enter your device PIN. Traffic on this local network uses plain HTTP.</p>
+  {{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+  <form method="post" action="/pin">
+    <label>PIN<input name="pin" type="password" required></label>
+    <button type="submit">Unlock</button>
+  </form>
+</section>
+
 {{else}}
-<h1>openDot</h1>
-<section>
-<h2>Connection</h2>
-<p>{{.IP}}</p>
-<form method="post" action="/wifi">
-<label>Network hex<input name="ssid_hex" autocomplete="off"></label>
-<label>Or name<input name="ssid" autocomplete="off"></label>
-<label>Password<input name="psk" type="password"></label>
-<button type="submit">Join</button>
-</form>
-<form method="post" action="/wifi/forget">
-<button type="submit">Forget Wi-Fi</button>
-</form>
-{{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
-</section>
-<section>
-<h2>Provider</h2>
-{{if .ModelWarn}}<p class="warn">{{.ModelWarn}}</p>{{end}}
-{{if .TranscribeWarn}}<p class="warn">{{.TranscribeWarn}}</p>{{end}}
 <form method="post" action="/settings">
-<label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
-<label>Model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
-<datalist id="models">{{range .Models}}<option value="{{.}}">{{end}}</datalist>
-<label>Token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{end}}" autocomplete="off"></label>
-<label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
-<label>System<textarea name="system">{{.Cfg.System}}</textarea></label>
-<button type="submit" name="reset_system" value="1">Reset</button>
-<label>Temperature<input name="temperature" value="{{.Temp}}"></label>
+  <section class="card">
+    <h2>Provider &amp; Voice</h2>
+    <p>Configure your OpenRouter (or compatible) audio model and voice persona.</p>
+    {{if .ModelWarn}}<p class="warn">{{.ModelWarn}}</p>{{end}}
+    {{if .TranscribeWarn}}<p class="warn">{{.TranscribeWarn}}</p>{{end}}
+    <label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
+    <label>Model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
+    <datalist id="models">{{range .Models}}<option value="{{.}}">{{end}}</datalist>
+    <label>API token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{else}}sk-or-v1-...{{end}}" autocomplete="off"></label>
+    <div class="grid-2">
+      <label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
+      <label>Temperature<input name="temperature" value="{{.Temp}}" placeholder="Default"></label>
+    </div>
+    <label>System prompt<textarea name="system">{{.Cfg.System}}</textarea></label>
+    <button class="btn-secondary" type="submit" name="reset_system" value="1">Reset default prompt</button>
+  </section>
+
+  <section class="card">
+    <h2>Device &amp; Memory</h2>
+    <div class="grid-2">
+      <label>Wake word
+        <select name="wakeModel">
+          {{range .Wake}}<option value="{{.ID}}" {{if .Selected}}selected{{end}}>{{.ID}}</option>{{end}}
+        </select>
+      </label>
+      <label>Volume (0–127)<input name="volume" type="number" min="0" max="127" value="{{.Cfg.Volume}}"></label>
+    </div>
+    <label class="check">
+      <input type="checkbox" name="memoryOn" value="1" {{if .Cfg.MemoryOn}}checked{{end}}>
+      <span>Keep local conversation memory</span>
+    </label>
+    <div class="stats">{{.MemBytes}} bytes · {{.MemTurns}} turns stored</div>
+
+    <details>
+      <summary>Advanced transcription &amp; memory tuning</summary>
+      <label>Transcribe URL<input name="transcribeUrl" value="{{.Cfg.TranscribeURL}}"></label>
+      <label>Transcribe model<input name="transcribeModel" value="{{.Cfg.TranscribeModel}}"></label>
+      <label>Cleanup URL<input name="cleanupUrl" value="{{.Cfg.CleanupURL}}"></label>
+      <label>Cleanup model<input name="cleanupModel" value="{{.Cfg.CleanupModel}}"></label>
+      <label class="check">
+        <input type="checkbox" name="cleanupOn" value="1" {{if .Cfg.CleanupOn}}checked{{end}}>
+        <span>Clean up filler words in transcripts</span>
+      </label>
+      <div class="grid-2">
+        <label>Recent turns (10–20)<input name="recentTurns" type="number" min="10" max="20" value="{{.Cfg.RecentTurns}}"></label>
+        <label>Summary every (5–30)<input name="summaryEvery" type="number" min="5" max="30" value="{{.Cfg.SummaryEvery}}"></label>
+      </div>
+    </details>
+
+    <button type="submit">Save settings</button>
+  </section>
+</form>
+
+<section class="card">
+  <h2>Wi-Fi Connection</h2>
+  <p>Active address: <span class="mono">{{.IP}}</span></p>
+  {{if .Err}}<p class="warn">{{.Err}}</p>{{end}}
+  <form method="post" action="/wifi">
+    <label>Network name (SSID)<input name="ssid" autocomplete="off" placeholder="2.4 GHz network name"></label>
+    <label>Or raw hex SSID<input name="ssid_hex" autocomplete="off" placeholder="Optional hex bytes"></label>
+    <label>Password<input name="psk" type="password" autocomplete="off"></label>
+    <button class="btn-secondary" type="submit">Join network</button>
+  </form>
+  <div class="divider"></div>
+  <form method="post" action="/wifi/forget">
+    <button class="btn-danger" type="submit">Forget Wi-Fi &amp; reopen setup hotspot</button>
+  </form>
 </section>
-<section>
-<h2>Memory</h2>
-<label><input type="checkbox" name="memoryOn" value="1" style="width:auto;min-height:36px" {{if .Cfg.MemoryOn}}checked{{end}}> Memory on</label>
-<p>{{.MemBytes}} bytes, {{.MemTurns}} turns</p>
+
+<section class="card">
+  <h2>Memory Backup</h2>
+  <p>Download, restore, or clear the on-device conversation memory JSON file.</p>
+  <form method="get" action="/memory/export">
+    <button class="btn-secondary" type="submit">Export memory</button>
+  </form>
+  <form method="post" action="/memory/import" enctype="multipart/form-data">
+    <label>Import memory JSON<input type="file" name="file" accept=".json,application/json"></label>
+    <button class="btn-secondary" type="submit">Import memory</button>
+  </form>
+  <div class="divider"></div>
+  <form method="post" action="/memory/clear">
+    <input type="hidden" name="confirm" value="clear">
+    <button class="btn-danger" type="submit">Clear memory</button>
+  </form>
 </section>
-<details>
-<summary>Advanced</summary>
-<label>Transcribe URL<input name="transcribeUrl" value="{{.Cfg.TranscribeURL}}"></label>
-<label>Transcribe model<input name="transcribeModel" value="{{.Cfg.TranscribeModel}}"></label>
-<label>Cleanup URL<input name="cleanupUrl" value="{{.Cfg.CleanupURL}}"></label>
-<label>Cleanup model<input name="cleanupModel" value="{{.Cfg.CleanupModel}}"></label>
-<label><input type="checkbox" name="cleanupOn" value="1" style="width:auto;min-height:36px" {{if .Cfg.CleanupOn}}checked{{end}}> Transcript cleanup</label>
-<label>Recent turns<input name="recentTurns" value="{{.Cfg.RecentTurns}}"></label>
-<label>Summary every<input name="summaryEvery" value="{{.Cfg.SummaryEvery}}"></label>
-</details>
-<section>
-<h2>Device</h2>
-<label>Wake word
-<select name="wakeModel">
-{{range .Wake}}<option value="{{.ID}}" {{if .Selected}}selected{{end}}>{{.ID}}</option>{{end}}
-</select>
-</label>
-<label>Volume<input name="volume" value="{{.Cfg.Volume}}"></label>
-<button type="submit">Save</button>
-</form>
-<form method="get" action="/memory/export"><button type="submit">Export memory</button></form>
-<form method="post" action="/memory/import" enctype="multipart/form-data">
-<label>Import<input type="file" name="file"></label>
-<button type="submit">Import memory</button>
-</form>
-<form method="post" action="/memory/clear">
-<input type="hidden" name="confirm" value="clear">
-<button type="submit">Clear memory</button>
-</form>
-<form method="post" action="/reset">
-<p>Factory reset deletes Wi-Fi, the token, settings, and memory.</p>
-<input type="hidden" name="confirm" value="factory">
-<button type="submit">Factory reset</button>
-</form>
+
+<section class="card card-danger">
+  <h2>Factory Reset</h2>
+  <p>Deletes saved Wi-Fi credentials, API token, PIN, settings, and memory, then re-opens the setup hotspot on next boot.</p>
+  <form method="post" action="/reset">
+    <input type="hidden" name="confirm" value="factory">
+    <button class="btn-danger" type="submit">Factory reset</button>
+  </form>
 </section>
 {{end}}
 </main>

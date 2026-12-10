@@ -275,6 +275,84 @@ func TestClearWithoutConfirm(t *testing.T) {
 	}
 }
 
+func TestLogoAndSharedThemeAcrossSetupAndSettings(t *testing.T) {
+	a, _ := testApp(t)
+	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+
+	// 1. Logo asset serves without a session in setup-AP mode.
+	logoRes, err := http.Get(s.URL + "/static/logo.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logoBytes, _ := io.ReadAll(logoRes.Body)
+	logoRes.Body.Close()
+	if logoRes.StatusCode != 200 || logoRes.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("setup logo status=%d ct=%q", logoRes.StatusCode, logoRes.Header.Get("Content-Type"))
+	}
+	if len(logoBytes) < 1024 || logoBytes[0] != 0xff || logoBytes[1] != 0xd8 {
+		t.Fatalf("unexpected jpeg header len=%d", len(logoBytes))
+	}
+
+	// 2. First-boot setup-AP page embeds the logo and shared theme tokens.
+	apRes, err := http.Get(s.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apHTML, _ := io.ReadAll(apRes.Body)
+	apRes.Body.Close()
+	for _, want := range []string{`src="/static/logo.jpg"`, `--blue:#2a7af3`, `class="brand"`, `Join Wi-Fi`} {
+		if !bytes.Contains(apHTML, []byte(want)) {
+			t.Fatalf("setup page missing %q", want)
+		}
+	}
+
+	// 3. Switch to LAN mode, set PIN, verify PIN screen + authenticated settings page share the same logo and theme.
+	_ = os.Remove(a.Paths.Mode)
+	pinScreenRes, err := http.Get(s.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinHTML, _ := io.ReadAll(pinScreenRes.Body)
+	pinScreenRes.Body.Close()
+	if !bytes.Contains(pinHTML, []byte(`src="/static/logo.jpg"`)) {
+		t.Fatal("set-PIN page missing logo")
+	}
+
+	pinSet, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinSet.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	req.AddCookie(pinSet.Cookies()[0])
+	lanRes, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanHTML, _ := io.ReadAll(lanRes.Body)
+	lanRes.Body.Close()
+	for _, want := range []string{`src="/static/logo.jpg"`, `--blue:#2a7af3`, `class="brand"`, `Provider &amp; Voice`} {
+		if !bytes.Contains(lanHTML, []byte(want)) {
+			t.Fatalf("settings page missing %q", want)
+		}
+	}
+
+	// Logo still serves on LAN without cookies (needed on AskPIN / SetPIN screens).
+	logoLAN, err := http.Get(s.URL + "/static/logo.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logoLAN.Body.Close()
+	if logoLAN.StatusCode != 200 {
+		t.Fatalf("lan logo status=%d", logoLAN.StatusCode)
+	}
+}
+
 type memFake struct {
 	turns   int
 	cleared bool
