@@ -25,4 +25,5 @@ var WakeFiles = []string{
 	"alexa_v0.1.onnx",
 	"hey_mycroft_v0.1.onnx",
 	"hey_rhasspy_v0.1.onnx",
+	"hey_coco.onnx",
 }
