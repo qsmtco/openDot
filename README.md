@@ -1,37 +1,54 @@
-# openDot
+<p align="center">
+  <img src="device/internal/setup/static/logo.jpg" alt="openDot" width="210">
+</p>
 
-openDot turns an Amazon Echo Dot 2nd Gen (**RS03QR**, codename `biscuit`, device type ID `A3S5BH2HU6VAYF`) into a standalone, owner-controlled voice speaker running [emOS](emos/README.md) and a single 32-bit ARM Go daemon (`server`).
+<h3 align="center">Give an Echo Dot 2 its own brain — and evict the cloud that came with it.</h3>
 
-- **No Amazon userspace:** Android `init`, `system_server`, `mediaserver`, Alexa, and OTA daemons never start.
-- **No home server required:** No Home Assistant, no Python controller, and no cloud relay. The Dot scores wake words locally with ONNX Runtime (`openWakeWord` + `silero_vad`), streams spoken turns directly to your configured audio LLM endpoint ([OpenRouter](https://openrouter.ai/) `openai/gpt-audio` by default), and stores rolling conversation memory locally on `/data/opendot/memory.json`.
-- **Phone-friendly onboarding:** Boots into an open setup hotspot (`openDot-XXXX` at `http://192.168.4.1/`) when no Wi-Fi is configured, hands off to your 2.4 GHz home Wi-Fi without rebooting, syncs its wall clock automatically, and serves PIN-protected settings at `http://<dot-lan-ip>/`.
+**openDot** turns a stock Amazon Echo Dot 2nd Gen (**Model `RS03QR`**, board codename `biscuit`, device type ID `A3S5BH2HU6VAYF`) into a standalone, self-contained AI voice puck.
 
-Hardware bring-up notes and debugging history live in [docs/rs03qr-bringup.md](docs/rs03qr-bringup.md) and [emos/README.md](emos/README.md).
+Instead of booting Fire OS, `system_server`, Alexa, and a pile of background telemetry daemons, your Dot boots straight into **[emOS](emos/README.md)** — a tiny C `PID 1` — and a single 32-bit ARM Go daemon (`server`). The seven-mic ring, TI codec, and 12-LED light ring stay right where they belong; everything else gets out of the way:
 
-> **Security & recovery rules:** Keep your device's factory `boot_a_x.img` backup and `~/.android/adbkey` safe on your computer and **out of git**. Never commit API keys (`sk-or-...`), Wi-Fi credentials, or boot images.
+- **Zero Amazon userspace:** Android `init`, `mediaserver`, Alexa, and OTA services never start.
+- **Zero home server required:** No Home Assistant box, no Docker stack in a closet, and no middleman relay. Wake-word detection (`openWakeWord` + `silero_vad` via ONNX Runtime) runs locally on the Dot's Cortex-A53 cores; spoken turns stream directly over TLS to your own audio LLM key ([OpenRouter](https://openrouter.ai/) `openai/gpt-audio` by default); rolling conversation memory lives locally at `/data/opendot/memory.json`.
+- **Phone-first onboarding:** On a fresh boot with no Wi-Fi configured, the Dot opens a 2.4 GHz setup hotspot (`openDot-XXXX` at `http://192.168.4.1/`), joins your home Wi-Fi without rebooting, steps its wall clock automatically, and serves a PIN-protected settings page at `http://<dot-lan-ip>/`.
+
+Deep-dive bring-up notes and hardware post-mortems live in [`docs/rs03qr-bringup.md`](docs/rs03qr-bringup.md) and [`emos/README.md`](emos/README.md).
+
+> **Keep backups & secrets off git:** Always store your factory `boot_a_x.img` dump and `~/.android/adbkey` outside the repository. Never commit API keys (`sk-or-...`), Wi-Fi passphrases, or partition images.
 
 ---
 
-## Prerequisites & Pinned Downloads
+## How the Pieces Fit Together
 
-Build and flash commands assume an `x86_64` Linux host and a **data-capable micro-USB cable**.
+1. **Boot (`mmcblk0p10` -> `emOS` `PID 1`):** Loads the stock Fire OS 6 `3.18.19` kernel (patched in-place for MediaTek P2P AP association ACKs), mounts `/system` read-only and `/data` read-write, drives the 12-LED ring (`is31fl3236`), supervises Wi-Fi + DHCP, and hands off to `/data/local/bin/start_server.sh`.
+2. **Supervisor (`start_server.sh`):** Initialises the TLV320AIC3204/3101 mixer controls, manages A/B binary slots (`server_a` / `server_b` via `/data/local/bin/server`) with automatic 3-strike fast-exit rollback, and mutes the speaker amp cleanly whenever `server` stops.
+3. **Daemon (`server`):**
+   - If `/run/setup-mode` is present, brings up `openDot-XXXX` (`192.168.4.1/24`) with embedded DHCP + captive-portal HTTP setup.
+   - Once `wlan0` holds a home-LAN IPv4 address, syncs `CLOCK_REALTIME` via SNTPv4 (`pool.ntp.org:123`) or plain HTTP `Date:` header fallback (`device/internal/clock/sync.go`) so TLS works out of the box after every power outage.
+   - Runs continuous 16 kHz capture -> local wake word -> endpointed WAV turn -> streaming OpenRouter audio completion -> 48 kHz stereo ALSA playback, plus background Whisper transcription and memory extraction.
 
-| Component | Version / Pin | URL |
+---
+
+## Prerequisites & Pinned Artifacts
+
+All build and flash steps below run on an **`x86_64` Linux host** with a **data-capable micro-USB cable** (charge-only cables will never enumerate the MediaTek preloader).
+
+| Component | Pinned Version | Download |
 |---|---|---|
-| Android platform-tools (`adb`, `fastboot`) | current Linux zip | https://dl.google.com/android/repository/platform-tools-latest-linux.zip |
-| Android NDK | r21e (`21.4.7075529`) | https://dl.google.com/android/repository/android-ndk-r21e-linux-x86_64.zip |
+| Android platform-tools (`adb`, `fastboot`) | Current Linux zip | https://dl.google.com/android/repository/platform-tools-latest-linux.zip |
+| Android NDK | `r21e` (`21.4.7075529`) | https://dl.google.com/android/repository/android-ndk-r21e-linux-x86_64.zip |
 | Go | `1.26.0` | https://go.dev/dl/go1.26.0.linux-amd64.tar.gz |
 | `uv` (`uvx`) | Astral installer | https://docs.astral.sh/uv/ |
 | `firebreak` | `uvx firebreak@latest` | https://github.com/bboe/firebreak |
 | `wpa_supplicant` | `2.10` | https://w1.fi/releases/wpa_supplicant-2.10.tar.gz |
 | `libnl-tiny` | `40493a655d8caa2ccf5206dde1e733abe2920432` | https://github.com/openwrt/libnl-tiny.git |
 | `busybox` | Debian `busybox-static` `1.35.0-4+deb12u1+b1` (`armhf`) | https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_armhf.deb |
-| Wake models | `openWakeWord` `v0.5.1` (7 `.onnx` files) | https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1 |
+| Wake-word models | `openWakeWord` `v0.5.1` (7 `.onnx` files) | https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1 |
 | ONNX Runtime | `1.19.2` (`armeabi-v7a`) | https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.19.2/onnxruntime-android-1.19.2.aar |
 | `tinyalsa` | `v2.0.0` (`1c5fb68ced57d838f2b7ecd0c00bc1fefc9ab60d`) | https://github.com/tinyalsa/tinyalsa.git |
 | `GoTinyAlsa` (submodule) | `87dafa7032286031c63aa7ec95779b032d31f2b8` + `device/patches/*.patch` | https://github.com/wilbowes/GoTinyAlsa |
 
-SHA-256 pins verified by the build and check scripts:
+Reference SHA-256 digests enforced by the build and payload checks:
 
 ```text
 wpa_supplicant-2.10.tar.gz
@@ -40,33 +57,33 @@ wpa_supplicant-2.10.tar.gz
 embedding_model.onnx (openWakeWord v0.5.1)
 70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f
 
-silero_vad.onnx as published (input to controller/tools/silero_typed.py — DO NOT install raw)
+silero_vad.onnx as published upstream (input to controller/tools/silero_typed.py — DO NOT push raw)
 a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28
 
-silero_vad.onnx after controller/tools/silero_typed.py (install this file)
+silero_vad.onnx after controller/tools/silero_typed.py (push THIS file to the Dot)
 da5e8a9c9c07981b907e8affe5497fe604958c51b67bff07231778d701d164d0
 ```
 
 ---
 
-## Step 1 — Clone the Repository & Prepare Host Tools
+## Step 1 — Clone `openDot` & Set Up the Host Toolchain
 
-1. Clone `openDot` with submodules:
+1. Clone the repository with submodules:
 
 ```bash
 git clone --recurse-submodules https://github.com/qsmtco/openDot.git
 cd openDot
 ```
 
-2. Install **Android NDK r21e** so its toolchain lives at `/opt/android/ndk/21.4.7075529` (the zip unpacks as `android-ndk-r21e`; move or symlink it so `/opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang` and `armv7a-linux-androideabi22-clang` exist).
-3. Install **Go 1.26.0** on `PATH` (or at `~/.local/go/bin/go`), **Android `platform-tools`** (`adb` and `fastboot` on `PATH` or `~/.local/platform-tools/`), and **`uv`**.
-4. Install the USB `udev` rules from the [firebreak README](https://github.com/bboe/firebreak#install) (covering Amazon `1949`, fastboot `0bb4:0c01`, MediaTek bootrom `0e8d:0003`, preloader `0e8d:2000`, and Fire OS 6 `0e8d:201c`) and stop `ModemManager` so it does not grab MediaTek USB serial nodes:
+2. Install **Android NDK r21e** at `/opt/android/ndk/21.4.7075529` (the Google zip extracts as `android-ndk-r21e`; move or symlink it so `/opt/android/ndk/21.4.7075529/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang` and `armv7a-linux-androideabi22-clang` exist).
+3. Install **Go `1.26.0`** (`PATH` or `~/.local/go/bin/go`), **Android `platform-tools`** (`adb` and `fastboot` on `PATH` or `~/.local/platform-tools/`), and **`uv`**.
+4. Install the USB `udev` rules from the [`firebreak` README](https://github.com/bboe/firebreak#install) (Amazon `1949`, fastboot `0bb4:0c01`, MediaTek bootrom `0e8d:0003`, preloader `0e8d:2000`, Fire OS 6 `0e8d:201c`) and stop `ModemManager` so it cannot hijack MediaTek USB serial ports:
 
 ```bash
 sudo systemctl stop ModemManager || true
 ```
 
-5. Create a working directory **outside** the git repo for device backups and downloaded blobs:
+5. Create an external workspace outside the git repository for your unit's partition backup and downloaded binaries:
 
 ```bash
 mkdir -p "$HOME/opendot-work/oww"
@@ -74,68 +91,63 @@ mkdir -p "$HOME/opendot-work/oww"
 
 ---
 
-## Step 2 — Unlock the Echo Dot 2 (`RS03QR`) & Confirm Board ID
+## Step 2 — Unlock the Bootloader & Verify `RS03QR` (`biscuit`)
 
-1. **Check the physical label** on the underside of the Echo Dot before plugging it in: it must say **Model No. `RS03QR`** (Echo Dot 2nd Gen, micro-USB power port). Do **not** register a fresh unit in the Alexa app or connect it to Wi-Fi before unlocking.
-2. Run [firebreak](https://github.com/bboe/firebreak) to unlock the bootloader and install rooted Fire OS 6 (`NS6575/8349`) with amonet v2 and TWRP (`omni_biscuit`). Units still on older Fire OS 5 builds (such as `5.5.2.0`) require `--factory-reset`:
+1. **Check the bottom ring label** before plugging in USB: it must read **Model No. `RS03QR`** (Echo Dot 2nd Gen, micro-USB port). Do **not** register a new unit in the Alexa app or connect it to Wi-Fi beforehand.
+2. Run [`firebreak`](https://github.com/bboe/firebreak) to unlock the MT8163 bootrom and install rooted Fire OS 6 (`NS6575/8349`) with `amonet` v2 and TWRP (`omni_biscuit`). Units still on older Fire OS 5 builds (such as `5.5.2.0`) require `--factory-reset`:
 
 ```bash
 uvx firebreak@latest --verbose unlock --factory-reset
 ```
 
-Follow `firebreak`'s prompts and confirm the erase when asked. For a full walkthrough of the bootrom unlock, see [docs/rooting.md](docs/rooting.md).
+Follow `firebreak`'s prompts. Full bootrom notes are in [`docs/rooting.md`](docs/rooting.md).
 
-3. Once `firebreak` finishes and the Dot boots into rooted Fire OS 6 (`adb get-state` prints `device`), back up your host's ADB key outside git and run the `RS03QR` hardware identity gate:
+3. Once the Dot boots into rooted Fire OS 6 (`adb get-state` prints `device`), back up your host ADB keys outside git and run the hardware identity check:
 
 ```bash
 cp ~/.android/adbkey ~/.android/adbkey.pub "$HOME/opendot-work/" 2>/dev/null || true
 ./emos/tools/require-biscuit-id.sh
 ```
 
-`require-biscuit-id.sh` reads `/proc/idme/device_type_id` over `adb` and exits `0` **only** when the device reports `device_type_id=A3S5BH2HU6VAYF`. Any other Echo model prints `refuse flash` and exits `1`.
+`require-biscuit-id.sh` reads `/proc/idme/device_type_id` over `adb` and succeeds **only** for `A3S5BH2HU6VAYF` (`RS03QR`).
 
 ---
 
-## Step 3 — Back Up the Stock Boot Partition
+## Step 3 — Back Up the Stock Boot Partition (`boot_a_x`)
 
-Read `mmcblk0p10` (`boot_a_x`) before writing anything to the device:
+Dump `/dev/block/mmcblk0p10` before flashing anything:
 
 ```bash
 adb root
+sleep 1
 adb exec-out dd if=/dev/block/mmcblk0p10 > "$HOME/opendot-work/boot_a_x.img"
 ls -lh "$HOME/opendot-work/boot_a_x.img"
-```
-
-Expect `16777317` bytes (~16 MB; `adb root` may prepend a short status line if not already root — run `adb root` first, wait a second, then run `adb exec-out dd ...` so `boot_a_x.img` starts with `ANDROID!`, `16777216` bytes). Verify the header:
-
-```bash
 head -c 8 "$HOME/opendot-work/boot_a_x.img"
-# must print: ANDROID!
+# must print: ANDROID! (16777216 bytes)
 ```
 
-Keep `boot_a_x.img` permanently. `emos/build.sh` extracts your unit's kernel and DTBs from it, and writing `boot_a_x.img` back to `mmcblk0p10` restores Amazon's boot slot in ten seconds.
+Keep `boot_a_x.img` safe. `emos/build.sh` unpacks your device's kernel and DTBs from it, and writing `boot_a_x.img` back to `mmcblk0p10` restores stock Fire OS boot in seconds.
 
 ---
 
 ## Step 4 — Build All Userspace Payloads on the Host
 
-Build `wpa_supplicant`, `busybox`, the wake-word bundle, and the `server` daemon **before** building the emOS image so `emos/build.sh` can also embed `emos/prebuilt/{wpa_supplicant,wpa_cli,busybox}` into the ramdisk (`/sbin/`).
+Build the Wi-Fi tools, `busybox`, wake-word models, and `server` binary first so `emos/build.sh` can also pack `emos/prebuilt/{wpa_supplicant,wpa_cli,busybox}` directly into the ramdisk (`/sbin/`).
 
-### 4.1 Build static `wpa_supplicant` and `wpa_cli` (with `CONFIG_AP=y`)
+### 4.1 Static `wpa_supplicant` & `wpa_cli` (`CONFIG_AP=y`)
 
-Amazon's `/system/bin/wpa_supplicant` on Fire OS 6 requires Android Binder IPC and lacks `CONFIG_AP`. Build emOS's standalone static ARM32 `wpa_supplicant` and `wpa_cli`:
+Amazon's `/system/bin/wpa_supplicant` on Fire OS 6 depends on Android Binder IPC and omits `CONFIG_AP`. Compile `emOS`'s standalone static ARM32 binaries:
 
 ```bash
 (cd emos/tools && ./build-wpa-supplicant.sh)
 mkdir -p emos/prebuilt
-cp emos/tools/build-wpa/out/wpa_supplicant emos/tools/build-wpa/out/wpa_cli emos/prebuilt/
+cp emos/tools/build-wpa/out/wpa_supplicant emos/tools/build-wpa/out/wpa_cli emos/prebuilt/ 2>/dev/null || true
+ls -l emos/prebuilt/wpa_supplicant emos/prebuilt/wpa_cli
 ```
 
-*(If `build-wpa-supplicant.sh` already placed `wpa_supplicant` and `wpa_cli` in `emos/prebuilt/`, the `cp` is a no-op; verify `ls -l emos/prebuilt/wpa_supplicant emos/prebuilt/wpa_cli`.)*
+### 4.2 Static `armhf` `busybox`
 
-### 4.2 Unpack static `armhf` `busybox`
-
-Fire OS 6 ships `toybox` without `ip` or `udhcpc`. Extract Debian's static `armhf` `busybox`:
+Fire OS 6's `toybox` lacks `ip` and `udhcpc`. Extract Debian's static `armhf` `busybox`:
 
 ```bash
 curl -fL -o "$HOME/opendot-work/busybox-static.deb" \
@@ -145,9 +157,9 @@ cp "$HOME/opendot-work/busybox-deb/bin/busybox" emos/prebuilt/busybox
 chmod 755 emos/prebuilt/busybox
 ```
 
-### 4.3 Download & Rewrite the Wake-Word Assets (`silero_typed.py`)
+### 4.3 Wake-Word Models & the ARMv7 `silero_vad.onnx` Alignment Fix
 
-Download the seven `openWakeWord` `v0.5.1` ONNX models and extract `jni/armeabi-v7a/libonnxruntime.so` from the ONNX Runtime `1.19.2` AAR:
+Download the seven `openWakeWord` `v0.5.1` `.onnx` models and unpack `jni/armeabi-v7a/libonnxruntime.so` from ONNX Runtime `1.19.2`:
 
 ```bash
 OWW_DIR="$HOME/opendot-work/oww"
@@ -171,7 +183,7 @@ unzip -j "$HOME/opendot-work/onnxruntime-android-1.19.2.aar" \
   jni/armeabi-v7a/libonnxruntime.so -d "$OWW_DIR"
 ```
 
-**Critical ARMv7 alignment rewrite:** As published upstream, `silero_vad.onnx` stores tensor weights in unaligned `raw_data` protobuf bytes, causing ONNX Runtime 1.19 on 32-bit ARM to crash with `SIGBUS` (`exit 135`) on the first wake word. Rewrite `silero_vad.onnx` into typed fields and run `check-oww-payload.sh`:
+**Do not skip this step:** Upstream `silero_vad.onnx` stores tensor weights in unaligned protobuf `raw_data`, which triggers an immediate `SIGBUS` (`exit 135`) on 32-bit ARMv7 the first time a wake word fires. Rewrite it into aligned typed arrays with [`controller/tools/silero_typed.py`](controller/tools/silero_typed.py) and verify the bundle:
 
 ```bash
 uv run --with onnx --with numpy python3 controller/tools/silero_typed.py \
@@ -183,36 +195,30 @@ sha256sum "$OWW_DIR/silero_vad.onnx"
 ./emos/tools/check-oww-payload.sh "$OWW_DIR"
 ```
 
-### 4.4 Build the 32-bit ARMv7 `server` Daemon
+### 4.4 Build the 32-bit ARMv7 `server` Binary
 
-`GoTinyAlsa` is pinned at submodule commit `87dafa7032286031c63aa7ec95779b032d31f2b8` (never commit a new submodule SHA or push to `wilbowes/GoTinyAlsa`). Two local patches in `device/patches/` are required before building:
+`GoTinyAlsa` stays pinned at submodule commit `87dafa7032286031c63aa7ec95779b032d31f2b8` (never advance the submodule SHA or push to `wilbowes/GoTinyAlsa`). [`device/scripts/build-armv7.sh`](device/scripts/build-armv7.sh) idempotently applies both local patches in [`device/patches/`](device/patches/) via [`device/scripts/apply-patches.sh`](device/scripts/apply-patches.sh), compiles static `tinyalsa` `v2.0.0` (`libtinyalsa.a`), builds `device/build/server` (`GOOS=android GOARCH=arm GOARM=7 -tags server`, `--hash-style=both`, embedded setup UI + logo), and verifies dynamic linkage:
 
-1. [`device/patches/gotinyalsa-arm-uint.patch`](device/patches/gotinyalsa-arm-uint.patch) — casts `pcm_config` `start_threshold`, `stop_threshold`, and `silence_threshold` to `C.uint` (`unsigned int` on 32-bit ARM NDK headers).
-2. [`device/patches/gotinyalsa-writei-frames.patch`](device/patches/gotinyalsa-writei-frames.patch) — replaces `tinyalsa` v2.0.0's `pcm_write` call in `em_pcm_write_whole` with raw `SNDRV_PCM_IOCTL_WRITEI_FRAMES` + raw `SNDRV_PCM_IOCTL_PREPARE` on `EPIPE`/`ESTRPIPE`/`EBADFD` under `SIG_BLOCK`. (On Echo Dot 2's 32-bit 3.18.19 kernel, ALSA status/control `mmap` returns `-ENXIO`, so `tinyalsa` v2.0.0's `pcm_state()` pushes a zeroed `SNDRV_PCM_IOCTL_SYNC_PTR` struct on every write and drives playback into XRUN at ~3.26x realtime.)
+- [`device/patches/gotinyalsa-arm-uint.patch`](device/patches/gotinyalsa-arm-uint.patch) — `C.uint` threshold casts required by 32-bit ARM NDK headers.
+- [`device/patches/gotinyalsa-writei-frames.patch`](device/patches/gotinyalsa-writei-frames.patch) — replaces `tinyalsa` v2.0.0's `pcm_write` in `em_pcm_write_whole` with raw `SNDRV_PCM_IOCTL_WRITEI_FRAMES` + raw `SNDRV_PCM_IOCTL_PREPARE` (`EPIPE`/`ESTRPIPE`/`EBADFD`) under `SIG_BLOCK`, avoiding `tinyalsa`'s `-ENXIO` mmap fallback `SYNC_PTR` bug that otherwise garbles audio at ~3.26x realtime.
 
-Run the turnkey host build script from the repo root (it initialises `GoTinyAlsa`, applies both patches idempotently, clones/builds static `tinyalsa` `v2.0.0` `libtinyalsa.a`, compiles `device/build/server` with `-tags server` and `--hash-style=both`, and checks that `libtinyalsa.so` is not dynamically linked):
+Run from the repository root:
 
 ```bash
 ./device/scripts/build-armv7.sh
 ```
 
-To include write-loop benchmark telemetry (`[speaker] write loop:` every 60s in `/tmp/server.log`), pass `EM_EXTRA_TAGS=bench`:
-
-```bash
-EM_EXTRA_TAGS=bench ./device/scripts/build-armv7.sh
-```
-
-`file device/build/server` reports `ELF 32-bit LSB shared object, ARM, EABI5 ... interpreter /system/bin/linker`.
+*(Optional: pass `EM_EXTRA_TAGS=bench ./device/scripts/build-armv7.sh` to log 60-second `[speaker] write loop:` timing summaries.)*
 
 ---
 
 ## Step 5 — Build the Patched `emOS` Boot Image (`emos-boot-setup.img`)
 
-Build the boot image in three steps from `emos/`:
+Build the boot image in three commands from `emos/`:
 
-1. Pack a first `emOS` image from your stock `boot_a_x.img` (automatically matching your kernel's 32-bit/64-bit architecture and bundling `emos/prebuilt/{wpa_supplicant,wpa_cli,busybox}` into `/sbin/`).
-2. Apply [`emos/tools/patch-aaa-txdone.py`](emos/tools/patch-aaa-txdone.py) so MediaTek's P2P AP driver (`wlan_mt`) retains associated setup-AP stations when `aaaFsmRunEventTxDone` reports `TX_RESULT_MPDU_ERROR` (`status=3`); see [Association TX-done](#association-tx-done).
-3. Repack `emOS` **using the patched `emos-boot-txdone.img` as the reference** (passing `boot_a_x.img` here would discard the kernel patch!):
+1. Pack an initial `emOS` boot image from your stock `boot_a_x.img` (carrying your device's kernel/DTBs plus `emos/prebuilt/{wpa_supplicant,wpa_cli,busybox}`).
+2. Apply [`emos/tools/patch-aaa-txdone.py`](emos/tools/patch-aaa-txdone.py) so MediaTek's built-in `wlan_mt` driver keeps newly associated setup-AP clients when `aaaFsmRunEventTxDone` reports `TX_RESULT_MPDU_ERROR` (`status=3`).
+3. Repack `emOS` **using `emos-boot-txdone.img` as the input image** (re-running against `boot_a_x.img` would overwrite the patched kernel):
 
 ```bash
 cd emos
@@ -222,13 +228,13 @@ python3 tools/patch-aaa-txdone.py "$HOME/opendot-work/emos-boot.img" "$HOME/open
 cd ..
 ```
 
-Leave `EMOS_SYSTEM_PART` unset (`init` defaults to `/dev/block/mmcblk0p13`, which is `system_a` on `biscuit`).
+Leave `EMOS_SYSTEM_PART` unset (`init` defaults to `/dev/block/mmcblk0p13`, `system_a` on `biscuit`).
 
 ---
 
-## Step 6 — Install `/data` Payloads & Flash `emos-boot-setup.img`
+## Step 6 — Stage `/data` & Flash `emos-boot-setup.img` in TWRP
 
-Boot into TWRP recovery (`omni_biscuit`) from rooted Fire OS (`adb reboot recovery`), or if already on `emOS` serial, run `/init recovery`. Once `adb devices` shows `recovery`, mount `/data` if not already mounted (`adb shell mount /data 2>/dev/null || true`) and push all persistent files and the boot image:
+Boot into TWRP recovery (`adb reboot recovery` from rooted Fire OS, or `/init recovery` from an existing `emOS` serial console). Once `adb devices` reports `recovery`, ensure `/data` is mounted (`adb shell mount /data 2>/dev/null || true`), push all `/data/local` files, and flash `mmcblk0p10` with readback verification:
 
 ```bash
 OWW_DIR="$HOME/opendot-work/oww"
@@ -236,14 +242,15 @@ OWW_DIR="$HOME/opendot-work/oww"
 adb shell mkdir -p /data/local/bin /data/local/etc/echomuse /data/local/share/echomuse/oww
 
 adb push device/build/server /data/local/bin/server_a
+adb shell cp -p /data/local/bin/server_a /data/local/bin/server_b
 adb shell ln -sfn server_a /data/local/bin/server
 adb push controller/device_payloads/start_server.sh /data/local/bin/start_server.sh
 adb push emos/prebuilt/wpa_supplicant emos/prebuilt/wpa_cli emos/prebuilt/busybox /data/local/bin/
 
-# MANDATORY: adb push does not preserve +x, and init skips non-executable
-# supplicants via access(X_OK), falling back to Amazon's broken /system binary.
+# Required: adb push strips +x, and init ignores non-executable supplicants via access(X_OK).
 adb shell chmod 755 \
   /data/local/bin/server_a \
+  /data/local/bin/server_b \
   /data/local/bin/start_server.sh \
   /data/local/bin/wpa_supplicant \
   /data/local/bin/wpa_cli \
@@ -260,7 +267,7 @@ adb push \
   "$OWW_DIR/libonnxruntime.so" \
   /data/local/share/echomuse/oww/
 
-# Flash emos-boot-setup.img to mmcblk0p10 and verify readback after dropping cache
+# Flash emos-boot-setup.img to mmcblk0p10 and verify SHA-256 readback after dropping cache
 adb push "$HOME/opendot-work/emos-boot-setup.img" /tmp/emos-boot-setup.img
 IMG_BYTES=$(stat -c%s "$HOME/opendot-work/emos-boot-setup.img")
 HOST_SHA=$(sha256sum "$HOME/opendot-work/emos-boot-setup.img" | awk '{print $1}')
@@ -273,139 +280,114 @@ test "$HOST_SHA" = "$DEV_SHA"
 adb reboot
 ```
 
-After reboot, `adb` disappears by design (`emOS` exposes a USB CDC-ACM root console `1949:2007` on `/dev/ttyACM0` at `115200` baud; unplug USB whenever you are ready to run on wall power).
+After reboot, `adb` is gone by design — `emOS` exposes a root serial console (`1949:2007`) on `/dev/ttyACM0` at `115200` baud. Unplug from your computer and plug into a regular USB wall adapter whenever you like.
 
 ---
 
-## Step 7 — Onboarding: Wi-Fi, PIN, OpenRouter & First Voice Turn
+## Step 7 — First-Boot Wi-Fi Setup, Settings & Talking to Your Dot
 
-### 7.1 Connect to the `openDot-XXXX` Setup Hotspot
+### 7.1 Join Your Home Wi-Fi via `openDot-XXXX` (`http://192.168.4.1/`)
 
-On first boot with no `/data/emos/wpa.conf`, `init` finishes the boot ring animation, creates `/run/setup-mode` and `/run/daemon-go`, and starts `/data/local/bin/start_server.sh` -> `/data/local/bin/server`.
+With no `/data/emos/wpa.conf` present, `init` finishes the boot ring animation, touches `/run/setup-mode` and `/run/daemon-go`, and launches `server`. The daemon brings up an open 2.4 GHz AP on `p2p0` (channel 6, `192.168.4.1/24`) named **`openDot-XXXX`** (last four hex digits of `wlan0`'s MAC):
 
-The daemon brings up `p2p0` (`0` -> `1` -> `S` on `/dev/wmtWifi`), starts an open 2.4 GHz AP on channel 6 (2437 MHz) named **`openDot-XXXX`** (the last four lowercase hex digits of `wlan0`'s MAC), assigns `192.168.4.1/24`, and serves DHCP (`192.168.4.10`–`192.168.4.50`) plus the Wi-Fi setup page on port 80:
+1. Connect your phone or laptop to **`openDot-XXXX`** (open network, no password).
+2. Open **`http://192.168.4.1/`** if a captive sheet does not pop up automatically.
+3. Select your **2.4 GHz WPA/WPA2-PSK** (or open) network, enter its password, and tap **Join Wi-Fi**. *(The MT8163 radio supports 2.4 GHz WPA/WPA2-PSK and open SSIDs — not 5 GHz-only or WPA3-SAE-only networks.)*
+4. The Dot shuts down the hotspot, writes `/data/emos/wpa.conf` (`0600`), and hands `wlan0` back to `init` + `udhcpc` **without rebooting**.
+   - Wrong password? After ~45s of failed handshakes, `init` automatically re-opens `openDot-XXXX`.
+   - Hotspot timed out after 10 idle minutes? Press the physical **Action (`•`)** button on top of the Dot to re-open it.
 
-1. On your phone or laptop, join the **`openDot-XXXX`** Wi-Fi network (open, no password).
-2. Open **`http://192.168.4.1/`** in a browser (if a captive sheet does not open automatically, type the URL directly; DNS is intentionally not spoofed once off captive probes).
-3. Tap your **2.4 GHz WPA2-PSK** (or open) home network, enter the passphrase, and tap **Join**. *(Note: the MT8163 combo radio supports 2.4 GHz WPA/WPA2-PSK and open networks, not 5 GHz-only or WPA3-SAE-only SSIDs.)*
-4. The Dot tears down `openDot-XXXX`, writes `/data/emos/wpa.conf` (`0600`), and signals `init` via `/run/join-requested` to bring up `wlan0` + DHCP — **without rebooting**.
-   - If the passphrase was wrong, `init` detects the handshake failure after ~45s and automatically brings `openDot-XXXX` back with your SSID pre-filled.
-   - If the AP disappears before setup finishes (10-minute idle timeout), press the physical **Action (`•`)** button on top of the Dot to re-arm it.
+### 7.2 Set Your PIN & OpenRouter Key (`http://<dot-lan-ip>/`)
 
-### 7.2 Set Your Device PIN & Configure OpenRouter on `http://<dot-lan-ip>/`
-
-1. Reconnect your phone or laptop to your home Wi-Fi and find the Dot's LAN IPv4 address (`<dot-lan-ip>`) from your router's DHCP client list (hostname `em-<serial>`) or, if still on USB, via:
+1. Reconnect your phone or computer to your home Wi-Fi and look up `<dot-lan-ip>` in your router's DHCP table (hostname `em-<serial>`) or over USB serial:
 
 ```bash
 python3 emos/tools/emconsole.py /dev/ttyACM0 'ip -4 addr show wlan0'
 ```
 
-2. Open **`http://<dot-lan-ip>/`** in a browser.
-3. **First visit — Set PIN:** Choose a 4–32 character PIN. Only a `bcrypt` hash (cost 10) is stored in `/data/opendot/config.json` (`0600`); session cookies live in RAM only.
-4. **Provider settings:**
-   - **Endpoint:** `https://openrouter.ai/api/v1/chat/completions` *(default)*
-   - **Model:** `openai/gpt-audio` *(default; `openai/gpt-audio-mini` also supported)*
-   - **API Token:** Paste your OpenRouter key (`sk-or-v1-...`). Once saved, the token is write-only in the UI (`Saved` placeholder) and never echoed in HTML, JSON, or logs.
-   - **Voice / System Prompt / Wake Word / Volume:** Defaults are `alloy`, `hey_jarvis_v0.1` (options: `hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1`, `hey_rhasspy_v0.1`), and volume `100` (`0`–`127`).
-5. Tap **Save**. Settings apply immediately on the next wake word without restarting `server`.
+2. Open **`http://<dot-lan-ip>/`** in a browser:
+   - **Set a PIN (first visit):** Pick a 4–32 character PIN (`bcrypt` cost-10 hash stored in `/data/opendot/config.json`; session cookies stay in RAM).
+   - **Provider & Voice:** Keep the default `https://openrouter.ai/api/v1/chat/completions` endpoint and `openai/gpt-audio` model (or pick `openai/gpt-audio-mini`), paste your OpenRouter API token (`sk-or-v1-...`), choose a voice (`alloy` default) and system prompt, and tap **Save settings**. Saved tokens are write-only (`Saved` placeholder) and never echoed back.
+   - **Device & Memory:** Pick your wake word (`hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1`, or `hey_rhasspy_v0.1`), adjust volume (`0`–`127`), or export/import/clear conversation memory.
 
-### 7.3 Automatic Boot Clock Sync (TLS Readiness)
+### 7.3 Automatic Wall-Clock Sync
 
-The Echo Dot 2 has no battery-backed RTC and boots reading `2010-01-01 00:00:00 UTC`. As soon as `wlan0` obtains an IPv4 address (both on cold boot and immediately after Setup AP -> LAN handoff), the daemon's `internal/clock` syncer steps `CLOCK_REALTIME` using standard SNTPv4 (`pool.ntp.org:123`) with an unencrypted HTTP `Date:` header fallback against the configured provider host (`http://openrouter.ai/` without following the HTTPS redirect before stepping the clock). Power cycles require zero USB intervention.
+Echo Dot 2 hardware has no battery-backed RTC and wakes up in `2010-01-01 UTC`. Whenever `wlan0` acquires a LAN IPv4 address, `device/internal/clock/sync.go` automatically steps `CLOCK_REALTIME` via SNTPv4 (`pool.ntp.org:123`) with a plain HTTP `Date:` header fallback against your configured provider host before any TLS handshake runs.
 
-### 7.4 Speak a Turn & Use Physical Controls
+### 7.4 Using Your Dot
 
-- **Wake word or Action button:** Say **"Hey Jarvis"** (or press and release the **Action `•`** button), ask a question, and pause.
-- **LED ring states:**
-  - **Blue:** Listening (endpointing via `silero_vad` / RMS; 5s no-speech timeout, 600ms end-of-speech silence, 20s cap)
-  - **Amber:** Thinking (streaming audio request in flight)
-  - **Green:** Speaking (24 kHz PCM16 reply upsampled to 48 kHz stereo ALSA output)
-  - **Red (2s flash):** Missing/invalid token, network/TLS error, or model returned text without audio
-  - **Solid Red:** Hardware/software microphone mute active
-- **Buttons:** Volume **`+` / `-`** steps loudness locally; **Mute** blocks wake/button capture; wakes during active playback are ignored (no barge-in).
-- **Local memory:** After playback starts, a background goroutine transcribes your utterance (`openai/whisper-large-v3-turbo`), cleans filler words (`google/gemini-2.5-flash-lite`), extracts household facts, refreshes a rolling summary every 10 clean turns, and persists everything atomically to `/data/opendot/memory.json` (export, import, or clear any time from `http://<dot-lan-ip>/`).
+- **Start a turn:** Say **"Hey Jarvis"** (or tap the **Action `•`** button), speak naturally, and pause.
+- **Light ring guide:**
+  - **Blue:** Listening (`silero_vad` / RMS endpointing; 5s no-speech timeout, 600ms silence tail, 20s max turn)
+  - **Amber:** Thinking (streaming audio completion in flight)
+  - **Green:** Speaking (24 kHz PCM16 streamed and upsampled to 48 kHz stereo ALSA output)
+  - **Red (2s flash):** Missing/invalid API token, network/TLS error, or text-only model response
+  - **Solid Red:** Microphone muted
+- **Top buttons:** **`+` / `-`** change speaker volume locally; **Mute** blocks wake-word and button capture; wakes while speaking are ignored (no barge-in).
 
 ---
 
 ## Step 8 — Updating `server` Over LAN (A/B Slots)
 
-`/data/local/bin/start_server.sh` manages A/B binary slots (`server_a` and `server_b`) via the `/data/local/bin/server` symlink and automatically rolls back to the previous slot if a new binary exits in under 15 seconds three times in a row.
+`/data/local/bin/start_server.sh` supervises `/data/local/bin/server` (`server_a` <-> `server_b`) and automatically rolls back to the alternate slot if a newly deployed binary exits in under 15 seconds three times in a row.
 
-To deploy a newly built `device/build/server` from your workstation while USB serial is attached:
+To build and deploy a fresh `server` binary without reflashing boot or touching `/data` configs:
 
 ```bash
-# Terminal 1 (workstation): serve device/build/ temporarily on LAN
+# 1. Build on your workstation
+./device/scripts/build-armv7.sh
+
+# 2. Serve device/build/ temporarily on your workstation LAN IP
 python3 -m http.server 8099 --directory device/build
 
-# Terminal 2 (workstation -> Dot over USB serial): stage into inactive slot and send SIGTERM
-python3 emos/tools/emconsole.py /dev/ttyACM0 \
+# 3. In a second terminal, pull into the inactive slot over USB serial and send SIGTERM
+python3 emos/tools/emconsole.py --timeout 60 /dev/ttyACM0 \
   'CUR=$(readlink /data/local/bin/server); if [ "$CUR" = "server_a" ]; then NEXT=server_b; else NEXT=server_a; fi; \
    /sbin/busybox wget -O /data/local/bin/$NEXT.tmp http://<workstation-lan-ip>:8099/server && \
    chmod 755 /data/local/bin/$NEXT.tmp && \
    mv /data/local/bin/$NEXT.tmp /data/local/bin/$NEXT && \
-   ln -sfn $NEXT /data/local/bin/server && \
-   PID=$(ps | awk "/\/data\/local\/bin\/server$/ {print \$1}"); kill $PID'
+   ln -sfn $NEXT /data/local/bin/server && sync && \
+   PID=$(/sbin/busybox pidof server) && kill -TERM $PID'
 ```
 
-> **Never `kill -9` a running `server` mid-stream:** `SIGTERM` (`kill $PID`) lets `server` mute the DAC and cleanly close the MediaTek I2S playback substream (`PcmSpeaker.Close()`). `SIGKILL` leaves the kernel substream wedged until a power cycle.
+> **Always use `SIGTERM` (`kill -TERM`), never `kill -9`:** `SIGTERM` lets `server` mute the DAC and close `/dev/snd/pcmC0D23p` cleanly (`PcmSpeaker.Close()`). `SIGKILL` leaves the MediaTek I2S playback substream wedged until a power cycle.
 
 ---
 
-## Step 9 — Diagnostics, Technical Reference & Recovery
+## Step 9 — Diagnostics, Recovery & Host Tests
 
-### USB Serial Console (`emconsole.py`)
+### Serial Console & Audio Health
 
-`emOS` exposes an unauthenticated root shell on `/dev/ttyACM0` (`115200` baud) unless a console password was set at `/data/local/etc/echomuse/console.pw`. Always use [`emos/tools/emconsole.py`](emos/tools/emconsole.py) (or `stty raw -echo` before opening `/dev/ttyACM0` interactively — default terminal `ECHO` feeds the prompt back into `/system/bin/sh`):
+Always connect to `/dev/ttyACM0` through [`emos/tools/emconsole.py`](emos/tools/emconsole.py) (opening `/dev/ttyACM0` with default terminal `ECHO` feeds the shell prompt back into `sh`):
 
 ```bash
 python3 emos/tools/emconsole.py --list
-python3 emos/tools/emconsole.py /dev/ttyACM0 'uname -a' 'date -u' 'ps'
-```
-
-Note that `/system/bin/reboot` fails under `emOS` (no Android property service). Use `/data/local/bin/busybox reboot` for a normal reboot, or `/init recovery` to reboot into TWRP (`omni_biscuit`).
-
-### Audio & ALSA Playback Health Check
-
-While `server` is running, verify the MediaTek I2S playback substream (`card0/pcm23p/sub0`) is healthy and clocking at 1.0x realtime (`48,000` frames/s, zero `SYNC_PTR` XRUN clobber):
-
-```bash
 python3 emos/tools/emconsole.py /dev/ttyACM0 \
-  'cat /proc/asound/card0/pcm23p/sub0/hw_params' \
+  'uname -a' \
+  'date -u' \
   'cat /proc/asound/card0/pcm23p/sub0/sw_params' \
   'cat /proc/asound/card0/pcm23p/sub0/status; sleep 1; cat /proc/asound/card0/pcm23p/sub0/status'
 ```
 
-Expected healthy values:
-- `hw_params`: `format: S16_LE`, `channels: 2`, `rate: 48000`, `period_size: 2048`, `buffer_size: 8192`
-- `sw_params`: `avail_min: 2048`, `start_threshold: 2048`, `stop_threshold: 8192`, `silence_threshold: 8192`
-- `status`: `state: RUNNING`, `delay` between `6144` and `8192`, `avail` between `0` and `2048`, and both `hw_ptr` and `appl_ptr` advancing by ~`48000` frames per second.
-- If `supervisor.log` (`/data/local/etc/echomuse/supervisor.log`) shows `code=135` right after a wake word, `/data/local/share/echomuse/oww/silero_vad.onnx` was pushed without running `controller/tools/silero_typed.py` (check `sha256sum`: must be `da5e8a9c...`, not `a35ebf52...`).
+Healthy playback shows `avail_min: 2048`, `start_threshold: 2048`, `stop_threshold: 8192`, `state: RUNNING`, and `hw_ptr` / `appl_ptr` advancing by ~`48,000` frames/s (`1.0x` realtime). Use `/data/local/bin/busybox reboot` for a normal reboot (`/system/bin/reboot` requires Android properties and is a no-op under `emOS`).
 
-### Association TX-done Kernel Patch
+### Recovery & Returning to Stock
 
-`wlan_mt` is built into Fire OS 6's `3.18.19-gecb8cb46060-dirty` kernel (`CONFIG_MTK_COMBO_WIFI=y`). On the P2P AP path (`p2p0`), `aaaFsmRunEventTxDone` (`AAA_STATE_SEND_ASSOC2`) deletes a newly associated client station if the association-response ACK comes back as `TX_RESULT_MPDU_ERROR` (`status=3`), stranding DHCP/ARP even when the phone accepted the association response.
+- **Boot into TWRP:** Run `/init recovery` over `/dev/ttyACM0`, or unplug power and hold **Mute** (or **Volume `+`**) while plugging USB back in.
+- **Re-flash `emOS`:** From TWRP, `dd` `emos-boot-setup.img` to `/dev/block/mmcblk0p10` with `bs=2048 conv=fsync`.
+- **Restore stock Fire OS:** From TWRP, `dd` your saved `boot_a_x.img` back to `/dev/block/mmcblk0p10` with `bs=2048 conv=fsync`.
 
-[`emos/patches/aaa-txdone-mpdu-error.patch`](emos/patches/aaa-txdone-mpdu-error.patch) documents the source-level fix, and [`emos/tools/patch-aaa-txdone.py`](emos/tools/patch-aaa-txdone.py) patches the nine verified ARM32 instruction words directly in the uncompressed kernel (`356aa0b09434a236387defa983193478e207670f0e8fb5b1c72599319bb024a6` -> `209425b5ff47485e9be8fd53b9046d9ea7258bb3117d75d97a70119bf0f6cdc5`, refusing any non-matching kernel image).
-
-### Recovery
-
-- **Enter TWRP from `emOS`:** Run `/init recovery` on `/dev/ttyACM0`, or unplug power, hold **Mute** (or **Volume `+`**), and plug USB back in while holding until the ring changes.
-- **Recover `emOS` boot:** From TWRP, `dd` `emos-boot-setup.img` onto `/dev/block/mmcblk0p10` with `conv=fsync`.
-- **Return to stock Fire OS:** From TWRP, write your saved `boot_a_x.img` back to `/dev/block/mmcblk0p10` (`busybox dd if=boot_a_x.img of=/dev/block/mmcblk0p10 bs=2048 conv=fsync`).
-
----
-
-## Running Host Tests & Checks
+### Running Off-Target Checks on Your Workstation
 
 ```bash
-# 1. Verify GoTinyAlsa submodule patches apply idempotently
+# 1. Verify GoTinyAlsa patches apply idempotently
 ./device/scripts/apply-patches.sh
 ./device/scripts/apply-patches.sh --check
 
-# 2. Run all host-runnable Go unit tests & AST guards
-(cd device && go test ./internal/... ./pkg/... ./tools/...)
+# 2. Run Go unit tests & firmware AST guards
+(cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/...)
 
-# 3. Run emOS C init checks, boot-ring simulator, and em-wifi shell checks
+# 3. Run all 14 emOS C init checks, LED ring simulator, and em-wifi shell checks
 (cd emos/init && for f in *check.c; do cc -O2 -o "/tmp/${f%.c}" "$f" && "/tmp/${f%.c}"; done)
 (cd emos/init && cc -O2 -o /tmp/ringsim ringsim.c -lm && /tmp/ringsim --check)
 sh emos/device/em-wifi-check.sh
@@ -415,6 +397,6 @@ sh emos/device/em-wifi-check.sh
 
 ## License
 
-openDot is [MIT](LICENSE). It is forked from [EchoMuse](https://github.com/wilbowes/EchoMuse) by Wil Bowes (MIT). Upstream license notices and bundled third-party licenses in [NOTICE.md](NOTICE.md) stay with this repository.
+openDot is released under the [MIT License](LICENSE). Forked from [EchoMuse](https://github.com/wilbowes/EchoMuse) by Wil Bowes (MIT); upstream notices and third-party licenses remain in [`NOTICE.md`](NOTICE.md).
 
-openDot is not affiliated with Amazon, EchoMuse, OpenRouter, or Meta.
+openDot is an independent open-source project and is not affiliated with Amazon, EchoMuse, OpenRouter, or Meta.

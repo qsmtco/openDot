@@ -23,7 +23,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-//go:embed page.html
+//go:embed page.html static/logo.jpg
 var pageFS embed.FS
 
 // Memory is the settings page's view of the store. Nil means the memory
@@ -117,6 +117,7 @@ func New(p Paths, mem Memory, vol func(int)) *App {
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", a.getRoot)
+	mux.HandleFunc("GET /static/logo.jpg", a.getLogo)
 	mux.HandleFunc("GET /scan", a.getScan)
 	mux.HandleFunc("POST /wifi", a.postWifi)
 	mux.HandleFunc("POST /wifi/forget", a.postForget)
@@ -191,6 +192,17 @@ func (a *App) render(w http.ResponseWriter, v pageView) {
 	if err := a.page.Execute(w, v); err != nil {
 		log.Printf("[setup] page: %v", err)
 	}
+}
+
+func (a *App) getLogo(w http.ResponseWriter, _ *http.Request) {
+	b, err := pageFS.ReadFile("static/logo.jpg")
+	if err != nil {
+		http.Error(w, "logo missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(b)
 }
 
 func (a *App) getScan(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +316,7 @@ func (a *App) postPin(w http.ResponseWriter, r *http.Request) {
 	if bcrypt.CompareHashAndPassword([]byte(cfg.PinHash), []byte(pin)) != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
-		_ = a.page.Execute(w, pageView{AskPIN: true, Err: "Wrong PIN"})
+		_ = a.page.Execute(w, pageView{AskPIN: true, IP: lanIP(), Err: "Wrong PIN"})
 		return
 	}
 	a.setSession(w)
