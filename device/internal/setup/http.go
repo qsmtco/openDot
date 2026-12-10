@@ -78,6 +78,7 @@ var wakeModels = []string{
 	"alexa_v0.1",
 	"hey_mycroft_v0.1",
 	"hey_rhasspy_v0.1",
+	"hey_coco",
 }
 
 var fallbackModels = []string{"openai/gpt-audio", "openai/gpt-audio-mini"}
