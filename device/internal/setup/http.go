@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wilbowes/EchoMuse/internal/clock"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
 	"golang.org/x/crypto/bcrypt"
@@ -585,6 +587,7 @@ func (a *App) maybeRefreshModels() {
 }
 
 func (a *App) fetchModels() {
+	_ = clock.EnsureSynced(context.Background(), opendotcfg.Read(a.Paths.Config).Endpoint)
 	req, err := http.NewRequest(http.MethodGet, "https://openrouter.ai/api/v1/models?output_modalities=audio", nil)
 	if err != nil {
 		return

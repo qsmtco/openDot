@@ -33,6 +33,15 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	return syncDir(filepath.Dir(path))
 }
 
+// Move renames src to dst and syncs the destination directory so the new
+// directory entry survives a power cut.
+func Move(src, dst string) error {
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
+}
+
 // writeSynced is os.WriteFile that returns only once the data is on flash.
 func writeSynced(path string, data []byte, perm os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)

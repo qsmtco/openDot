@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/aec"
+	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/bindings/als"
 	internalbuttons "github.com/wilbowes/EchoMuse/internal/bindings/buttons"
 	"github.com/wilbowes/EchoMuse/internal/bindings/jack"
@@ -31,6 +32,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/bindings/speaker"
 	"github.com/wilbowes/EchoMuse/internal/bluetooth"
 	"github.com/wilbowes/EchoMuse/internal/client"
+	"github.com/wilbowes/EchoMuse/internal/clock"
 	"github.com/wilbowes/EchoMuse/internal/config"
 	"github.com/wilbowes/EchoMuse/internal/cue"
 	"github.com/wilbowes/EchoMuse/internal/listen"
@@ -129,7 +131,7 @@ func main() {
 	// (#541). A part found by its old number instead of by name says so here.
 	layout := board.CurrentLayout()
 	b := board.Current()
-	if b == nil || b.ID != "biscuit" {
+	if b == nil || !b.OpenDot {
 		log.Printf("[board] %s: openDot runs only on an Echo Dot 2nd Gen (RS03QR)", board.IDOf(b))
 		os.Exit(1)
 	}
@@ -216,7 +218,7 @@ func main() {
 	st, err := memory.Open(memPath)
 	if err != nil {
 		log.Printf("[memory] %v", err)
-		if renErr := os.Rename(memPath, memPath+".bad"); renErr != nil {
+		if renErr := atomicfile.Move(memPath, memPath+".bad"); renErr != nil {
 			log.Printf("[memory] rename: %v", renErr)
 			st = nil
 		} else if st, err = memory.Open(memPath); err != nil {
@@ -248,6 +250,9 @@ func main() {
 			log.Printf("[setup] %v", err)
 		}
 	}()
+	go clock.RunBootSync(ctx, func() string {
+		return opendotcfg.Current().Endpoint
+	})
 
 	// No controller and no data client. The voice loop captures on the
 	// device and posts to the configured endpoint. Memory and the settings

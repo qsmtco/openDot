@@ -28,6 +28,8 @@ type Board struct {
 	Tuning *Tuning
 	// Hardware is where this board's parts are found. See hardware.go.
 	Hardware *Hardware
+	// OpenDot marks boards supported by the standalone openDot daemon (RS03QR).
+	OpenDot bool
 }
 
 // Biscuit is the Echo Dot 2nd gen (MT8163). The same id was read off devices
@@ -37,6 +39,7 @@ var Biscuit = &Board{
 	DeviceTypeID: "A3S5BH2HU6VAYF",
 	Tuning:       biscuitTuning,
 	Hardware:     biscuitHardware,
+	OpenDot:      true,
 }
 
 // Radar is the Echo 2nd gen (full size, 2017). Its id was read off 035T

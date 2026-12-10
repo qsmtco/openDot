@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/wilbowes/EchoMuse/internal/clock"
 )
 
 const (
@@ -52,6 +54,11 @@ type requestBody struct {
 func exchange(ctx context.Context, cfg Config, cx Context, wav []byte) (*decoder, error) {
 	if cfg.Token == "" {
 		return nil, errNoToken
+	}
+	if strings.HasPrefix(strings.ToLower(cfg.Endpoint), "https://") {
+		if err := clock.EnsureSynced(ctx, cfg.Endpoint); err != nil {
+			logf("turn: clock sync before tls failed: %v", err)
+		}
 	}
 	voice := cfg.Voice
 	if voice == "" {
