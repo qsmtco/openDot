@@ -68,6 +68,13 @@ func Trigger(ctx context.Context) {
 	s.button.Store(true)
 }
 
+// Busy reports whether a voice turn is currently capturing speech or playing a
+// response so background announcements can wait or yield without overlapping.
+func Busy() bool {
+	s := current.Load()
+	return s != nil && (s.capturing.Load() || s.playing.Load())
+}
+
 // Run listens until ctx is cancelled or the microphone subscription closes.
 // A failed turn does not return. cfg is read at the start of each turn, and
 // also while idle so a wake-model change is picked up. A nil cfg, assembler,

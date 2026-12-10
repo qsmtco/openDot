@@ -10,7 +10,7 @@ Instead of booting Fire OS, `system_server`, Alexa, and a pile of background tel
 
 - **Zero Amazon userspace:** Android `init`, `mediaserver`, Alexa, and OTA services never start.
 - **Zero home server required:** No Home Assistant box, no Docker stack in a closet, and no middleman relay. Wake-word detection (`openWakeWord` + `silero_vad` via ONNX Runtime) runs locally on the Dot's Cortex-A53 cores; spoken turns stream directly over TLS to your own audio LLM key ([OpenRouter](https://openrouter.ai/) `openai/gpt-audio` by default); rolling conversation memory lives locally at `/data/opendot/memory.json`.
-- **Phone-first onboarding:** On a fresh boot with no Wi-Fi configured, the Dot opens a 2.4 GHz setup hotspot (`openDot-XXXX` at `http://192.168.4.1/`), joins your home Wi-Fi without rebooting, steps its wall clock automatically, and serves a PIN-protected settings page at `http://<dot-lan-ip>/`.
+- **Phone-first onboarding:** On a fresh boot with no Wi-Fi configured, the Dot opens a 2.4 GHz setup hotspot (`openDot-XXXX` at `http://192.168.4.1/`), joins your home Wi-Fi without rebooting, advertises `http://opendot.local` (plus its unique `http://opendot-XXXX.local`) over mDNS, speaks its IPv4 address out loud on first join, steps its wall clock automatically, and serves a PIN-protected settings page.
 
 Deep-dive bring-up notes and hardware post-mortems live in [`docs/rs03qr-bringup.md`](docs/rs03qr-bringup.md) and [`emos/README.md`](emos/README.md).
 
@@ -24,7 +24,7 @@ Deep-dive bring-up notes and hardware post-mortems live in [`docs/rs03qr-bringup
 2. **Supervisor (`start_server.sh`):** Initialises the TLV320AIC3204/3101 mixer controls, manages A/B binary slots (`server_a` / `server_b` via `/data/local/bin/server`) with automatic 3-strike fast-exit rollback, and mutes the speaker amp cleanly whenever `server` stops.
 3. **Daemon (`server`):**
    - If `/run/setup-mode` is present, brings up `openDot-XXXX` (`192.168.4.1/24`) with embedded DHCP + captive-portal HTTP setup.
-   - Once `wlan0` holds a home-LAN IPv4 address, syncs `CLOCK_REALTIME` via SNTPv4 (`pool.ntp.org:123`) or plain HTTP `Date:` header fallback (`device/internal/clock/sync.go`) so TLS works out of the box after every power outage.
+   - Once `wlan0` holds a home-LAN IPv4 address, advertises `opendot.local` (probed with automatic conflict yield) and `opendot-XXXX.local` (`_http._tcp` port 80) over mDNS (`device/internal/mdns/`), announces its numeric IPv4 address offline on first setup join (`device/internal/announce/`), and syncs `CLOCK_REALTIME` via SNTPv4 (`pool.ntp.org:123`) or plain HTTP `Date:` header fallback (`device/internal/clock/sync.go`) so TLS works out of the box after every power outage.
    - Runs continuous 16 kHz capture -> local wake word -> endpointed WAV turn -> streaming OpenRouter audio completion -> 48 kHz stereo ALSA playback, plus background Whisper transcription and memory extraction.
 
 ---
@@ -293,19 +293,17 @@ With no `/data/emos/wpa.conf` present, `init` finishes the boot ring animation, 
 1. Connect your phone or laptop to **`openDot-XXXX`** (open network, no password).
 2. Open **`http://192.168.4.1/`** if a captive sheet does not pop up automatically.
 3. Select your **2.4 GHz WPA/WPA2-PSK** (or open) network, enter its password, and tap **Join Wi-Fi**. *(The MT8163 radio supports 2.4 GHz WPA/WPA2-PSK and open SSIDs — not 5 GHz-only or WPA3-SAE-only networks.)*
-4. The Dot shuts down the hotspot, writes `/data/emos/wpa.conf` (`0600`), and hands `wlan0` back to `init` + `udhcpc` **without rebooting**.
+4. The Dot shows the connection confirmation screen (`http://opendot.local` and `http://opendot-XXXX.local`), shuts down the hotspot, writes `/data/emos/wpa.conf` (`0600`), and hands `wlan0` back to `init` + `udhcpc` **without rebooting**. Once online, it advertises its `.local` address over mDNS and speaks its IPv4 address out loud twice (`"I'm online. My address is ..."`).
    - Wrong password? After ~45s of failed handshakes, `init` automatically re-opens `openDot-XXXX`.
    - Hotspot timed out after 10 idle minutes? Press the physical **Action (`•`)** button on top of the Dot to re-open it.
 
-### 7.2 Set Your PIN & OpenRouter Key (`http://<dot-lan-ip>/`)
+### 7.2 Set Your PIN & OpenRouter Key (`http://opendot.local/`)
 
-1. Reconnect your phone or computer to your home Wi-Fi and look up `<dot-lan-ip>` in your router's DHCP table (hostname `em-<serial>`) or over USB serial:
+1. Reconnect your phone or computer to your home Wi-Fi and open **`http://opendot.local/`** in your browser (or **`http://opendot-XXXX.local/`**, matching the four hex digits of your Dot's `openDot-XXXX` hotspot name — guaranteed unique when multiple Dots share the same network).
+   - If your browser or network blocks `.local` multicast lookups, listen to your Dot and type the numeric IPv4 address it speaks out loud directly into your browser (`http://<spoken-ip>/`).
+   - Missed the spoken address? Hold the top **Action (`•`)** button for **2 seconds** (or tap **Speak IP address** on the settings page) to hear it again anytime.
 
-```bash
-python3 emos/tools/emconsole.py /dev/ttyACM0 'ip -4 addr show wlan0'
-```
-
-2. Open **`http://<dot-lan-ip>/`** in a browser:
+2. Configure your Dot on the settings page:
    - **Set a PIN (first visit):** Pick a 4–32 character PIN (`bcrypt` cost-10 hash stored in `/data/opendot/config.json`; session cookies stay in RAM).
    - **Provider & Voice:** Keep the default `https://openrouter.ai/api/v1/chat/completions` endpoint and `openai/gpt-audio` model (or pick `openai/gpt-audio-mini`), paste your OpenRouter API token (`sk-or-v1-...`), choose a voice (`alloy` default) and system prompt, and tap **Save settings**. Saved tokens are write-only (`Saved` placeholder) and never echoed back.
    - **Device & Memory:** Pick your wake word (`hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1`, or `hey_rhasspy_v0.1`), adjust volume (`0`–`127`), or export/import/clear conversation memory.
@@ -323,7 +321,7 @@ Echo Dot 2 hardware has no battery-backed RTC and wakes up in `2010-01-01 UTC`. 
   - **Green:** Speaking (24 kHz PCM16 streamed and upsampled to 48 kHz stereo ALSA output)
   - **Red (2s flash):** Missing/invalid API token, network/TLS error, or text-only model response
   - **Solid Red:** Microphone muted
-- **Top buttons:** **`+` / `-`** change speaker volume locally; **Mute** blocks wake-word and button capture; wakes while speaking are ignored (no barge-in).
+- **Top buttons:** **`+` / `-`** change speaker volume locally; **Action (`•`)** short tap starts a voice turn, while a **2-second hold** speaks the Dot's current IPv4 address out loud; **Mute** blocks wake-word and button capture; wakes while speaking are ignored (no barge-in).
 
 ---
 
@@ -385,7 +383,7 @@ Healthy playback shows `avail_min: 2048`, `start_threshold: 2048`, `stop_thresho
 ./device/scripts/apply-patches.sh --check
 
 # 2. Run Go unit tests & firmware AST guards
-(cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/...)
+(cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...)
 
 # 3. Run all 14 emOS C init checks, LED ring simulator, and em-wifi shell checks
 (cd emos/init && for f in *check.c; do cc -O2 -o "/tmp/${f%.c}" "$f" && "/tmp/${f%.c}"; done)
