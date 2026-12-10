@@ -98,3 +98,23 @@ func TestCloseWithNothingOpenIsQuiet(t *testing.T) {
 		t.Fatalf("calls = %v, want one -D per tool", f.calls)
 	}
 }
+
+func TestOpenAndCloseUDPScopedToInterface(t *testing.T) {
+	f := &fake{absent: map[string]bool{"ip6tables": true}}
+	install(t, f)
+	const udpKey = "iptables INPUT -i wlan0 -p udp --dport 5353 -j ACCEPT"
+	if err := OpenUDP("wlan0", 5353); err != nil {
+		t.Fatalf("OpenUDP: %v", err)
+	}
+	if err := OpenUDP("wlan0", 5353); err != nil {
+		t.Fatalf("second OpenUDP: %v", err)
+	}
+	if f.rules[udpKey] != 1 {
+		t.Fatalf("rules[%q] = %d, want 1", udpKey, f.rules[udpKey])
+	}
+	CloseUDP("wlan0", 5353)
+	if f.rules[udpKey] != 0 {
+		t.Fatalf("after CloseUDP: rules[%q] = %d, want 0", udpKey, f.rules[udpKey])
+	}
+}
+

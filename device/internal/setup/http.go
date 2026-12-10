@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"embed"
@@ -12,11 +13,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/wilbowes/EchoMuse/internal/announce"
 	"github.com/wilbowes/EchoMuse/internal/clock"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
@@ -37,24 +41,36 @@ type Memory interface {
 
 // Paths are the files the daemon and init share. Tests point them at a temp dir.
 type Paths struct {
-	Mode           string
-	SetupRequested string
-	JoinRequested  string
-	WpaConf        string
-	Config         string
-	MAC            string
+	Mode            string
+	SetupRequested  string
+	JoinRequested   string
+	AnnouncePending string
+	WpaConf         string
+	Config          string
+	MAC             string
 }
 
 // DefaultPaths are the on-device locations.
 func DefaultPaths() Paths {
 	return Paths{
-		Mode:           "/run/setup-mode",
-		SetupRequested: "/data/opendot/setup.requested",
-		JoinRequested:  "/run/join-requested",
-		WpaConf:        "/data/emos/wpa.conf",
-		Config:         opendotcfg.Path,
-		MAC:            "/sys/class/net/wlan0/address",
+		Mode:            "/run/setup-mode",
+		SetupRequested:  "/data/opendot/setup.requested",
+		JoinRequested:   "/run/join-requested",
+		AnnouncePending: "/data/opendot/announce-ip.pending",
+		WpaConf:         "/data/emos/wpa.conf",
+		Config:          opendotcfg.Path,
+		MAC:             "/sys/class/net/wlan0/address",
 	}
+}
+
+// MDNSInfo describes the station-mode mDNS hostnames currently advertised by
+// this Dot so UI pages reflect live conflict/claim state accurately.
+type MDNSInfo struct {
+	Active         bool
+	UniqueHostname string
+	ShortHostname  string
+	ShortClaimed   bool
+	IP             string
 }
 
 var wakeModels = []string{
@@ -76,6 +92,8 @@ type App struct {
 	Paths     Paths
 	Mem       Memory
 	SetVolume func(int)
+	MDNS      func() MDNSInfo
+	SpeakIP   func() bool
 
 	mu        sync.Mutex
 	sessions  map[string]struct{}
@@ -91,10 +109,14 @@ type App struct {
 	now          func() time.Time
 	client       *http.Client
 	allowFetch   bool
+	handoffPause time.Duration
 	page         *template.Template
 }
 
 func New(p Paths, mem Memory, vol func(int)) *App {
+	if p.AnnouncePending == "" && p.Config != "" {
+		p.AnnouncePending = filepath.Join(filepath.Dir(p.Config), "announce-ip.pending")
+	}
 	t, err := template.ParseFS(pageFS, "page.html")
 	if err != nil {
 		panic(err)
@@ -121,6 +143,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /scan", a.getScan)
 	mux.HandleFunc("POST /wifi", a.postWifi)
 	mux.HandleFunc("POST /wifi/forget", a.postForget)
+	mux.HandleFunc("POST /announce-ip", a.postAnnounceIP)
 	mux.HandleFunc("POST /pin", a.postPin)
 	mux.HandleFunc("POST /settings", a.postSettings)
 	mux.HandleFunc("GET /memory", a.getMemory)
@@ -150,11 +173,17 @@ func (a *App) captive(w http.ResponseWriter, r *http.Request) {
 func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
 	a.maybeRefreshModels()
 	cfg := opendotcfg.Read(a.Paths.Config)
-	view := pageView{Cfg: cfg, IP: lanIP(), Models: a.modelList(), Wake: a.wakeOptions(cfg.WakeModel)}
+	view := a.baseView()
+	view.Cfg = cfg
+	view.Models = a.modelList()
+	view.Wake = a.wakeOptions(cfg.WakeModel)
 	if cfg.Temperature != nil {
 		view.Temp = strconv.FormatFloat(*cfg.Temperature, 'f', -1, 64)
 	}
 	view.TokenSet = cfg.Token != ""
+	if r.URL.Query().Get("notice") == "speaking" {
+		view.Notice = "Your Dot is speaking its IP address out loud now."
+	}
 	if a.setup() {
 		view.Setup = true
 		nets, err := a.cachedScan()
@@ -185,6 +214,72 @@ func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
 		view.MemBytes, view.MemTurns = a.Mem.Stats()
 	}
 	a.render(w, view)
+}
+
+func (a *App) macSuffix() string {
+	b, err := os.ReadFile(a.Paths.MAC)
+	if err != nil {
+		return "0000"
+	}
+	return SuffixFromMAC(string(b))
+}
+
+func (a *App) baseView() pageView {
+	uniqueHost := "opendot-" + a.macSuffix() + ".local"
+	shortHost := "opendot.local"
+	ip := lanIP()
+	showShort := false
+
+	if a.MDNS != nil {
+		info := a.MDNS()
+		if info.UniqueHostname != "" {
+			uniqueHost = info.UniqueHostname
+		}
+		if info.ShortHostname != "" {
+			shortHost = info.ShortHostname
+		}
+		if info.IP != "" {
+			ip = info.IP
+		}
+		showShort = info.Active && info.ShortClaimed
+	}
+
+	primaryHost := uniqueHost
+	if showShort {
+		primaryHost = shortHost
+	}
+	return pageView{
+		IP:            ip,
+		UniqueHost:    uniqueHost,
+		ShortHost:     shortHost,
+		PrimaryHost:   primaryHost,
+		ShowShortHost: showShort,
+	}
+}
+
+func (a *App) joiningView(ssid string) pageView {
+	v := a.baseView()
+	v.Joining = true
+	v.JoinedSSID = ssid
+	// Before station probing runs, show opendot.local as primary AND always
+	// show opendot-XXXX.local alongside it as this Dot's guaranteed address;
+	// if mDNS already observed a conflict on opendot.local, show only the
+	// unique address as primary.
+	yielded := false
+	if a.MDNS != nil {
+		info := a.MDNS()
+		if info.Active && !info.ShortClaimed {
+			yielded = true
+		}
+	}
+	if yielded {
+		v.JoiningPrimaryURL = "http://" + v.UniqueHost
+		v.JoiningShowUnique = false
+	} else {
+		v.JoiningPrimaryURL = "http://" + v.ShortHost
+		v.JoiningShowUnique = true
+	}
+	return v
 }
 
 func (a *App) render(w http.ResponseWriter, v pageView) {
@@ -241,7 +336,8 @@ func (a *App) cachedScan() ([]wifi.Network, error) {
 }
 
 func (a *App) postWifi(w http.ResponseWriter, r *http.Request) {
-	if !a.setup() && !a.requireSession(w, r) {
+	wasSetup := a.setup()
+	if !wasSetup && !a.requireSession(w, r) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -259,11 +355,60 @@ func (a *App) postWifi(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if wasSetup {
+		if err := announce.MarkFirstJoinPending(a.Paths.AnnouncePending); err != nil {
+			log.Printf("[setup] mark announce pending: %v", err)
+		}
+		var body bytes.Buffer
+		if err := a.page.Execute(&body, a.joiningView(wifi.SSIDText(ssid))); err != nil {
+			log.Printf("[setup] joining page: %v", err)
+		}
+		if a.handoffPause > 0 {
+			// Production path: finish and flush the entire HTTP 200 HTML
+			// confirmation response over p2p0 BEFORE Handoff() triggers AP
+			// teardown so the phone browser never loses the response mid-flight.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+			_, _ = w.Write(body.Bytes())
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			time.AfterFunc(a.handoffPause, func() {
+				if err := a.Handoff(); err != nil {
+					log.Printf("[setup] handoff: %v", err)
+				}
+			})
+			return
+		}
+		if err := a.Handoff(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+		_, _ = w.Write(body.Bytes())
+		return
+	}
 	if err := a.Handoff(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (a *App) postAnnounceIP(w http.ResponseWriter, r *http.Request) {
+	if a.setup() {
+		http.NotFound(w, r)
+		return
+	}
+	if !a.requireSession(w, r) {
+		return
+	}
+	if a.SpeakIP == nil || !a.SpeakIP() {
+		http.Error(w, "spoken IP unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	http.Redirect(w, r, "/?notice=speaking", http.StatusSeeOther)
 }
 
 func ssidFromForm(v url.Values) ([]byte, error) {
@@ -316,7 +461,10 @@ func (a *App) postPin(w http.ResponseWriter, r *http.Request) {
 	if bcrypt.CompareHashAndPassword([]byte(cfg.PinHash), []byte(pin)) != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
-		_ = a.page.Execute(w, pageView{AskPIN: true, IP: lanIP(), Err: "Wrong PIN"})
+		v := a.baseView()
+		v.AskPIN = true
+		v.Err = "Wrong PIN"
+		_ = a.page.Execute(w, v)
 		return
 	}
 	a.setSession(w)
@@ -543,6 +691,7 @@ func (a *App) postReset(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = osRemove(a.Paths.Config)
 	_ = osRemove(a.Paths.WpaConf)
+	_ = osRemove(a.Paths.AnnouncePending)
 	if a.Mem != nil {
 		_ = a.Mem.Clear()
 	}
@@ -665,22 +814,31 @@ func (a *App) wakeOptions(cur string) []wakeOpt {
 }
 
 type pageView struct {
-	Setup          bool
-	SetPIN         bool
-	AskPIN         bool
-	Err            string
-	ScanErr        string
-	Networks       []wifi.Network
-	Cfg            opendotcfg.File
-	TokenSet       bool
-	Temp           string
-	Models         []string
-	Wake           []wakeOpt
-	ModelWarn      string
-	TranscribeWarn string
-	IP             string
-	MemBytes       int
-	MemTurns       int
+	Setup             bool
+	Joining           bool
+	JoinedSSID        string
+	JoiningPrimaryURL string
+	JoiningShowUnique bool
+	SetPIN            bool
+	AskPIN            bool
+	Err               string
+	Notice            string
+	ScanErr           string
+	Networks          []wifi.Network
+	Cfg               opendotcfg.File
+	TokenSet          bool
+	Temp              string
+	Models            []string
+	Wake              []wakeOpt
+	ModelWarn         string
+	TranscribeWarn    string
+	IP                string
+	UniqueHost        string
+	ShortHost         string
+	PrimaryHost       string
+	ShowShortHost     bool
+	MemBytes          int
+	MemTurns          int
 }
 
 type wakeOpt struct {

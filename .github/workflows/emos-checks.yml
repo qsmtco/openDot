@@ -124,7 +124,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v5.0.0
         with:
           go-version: '1.26.0'
-      - run: cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/...
+      - run: cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...
 
       # Three files, not the suite. test_emos_build.py pins the em-wifi /
       # init.c supplicant order, the firewall rule text and the syslogd argv

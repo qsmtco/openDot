@@ -30,26 +30,53 @@ func rule(port int) []string {
 	return []string{"INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT"}
 }
 
+func udpInterfaceRule(iface string, port int) []string {
+	if iface == "" {
+		return []string{"INPUT", "-p", "udp", "--dport", strconv.Itoa(port), "-j", "ACCEPT"}
+	}
+	return []string{"INPUT", "-i", iface, "-p", "udp", "--dport", strconv.Itoa(port), "-j", "ACCEPT"}
+}
+
 // Open admits inbound TCP to port. Idempotent: it checks before inserting,
 // so a firmware restart does not stack duplicates.
 func Open(port int) error {
+	return openRule(rule(port))
+}
+
+// Close removes every copy of the rule, including one added by hand.
+// Closing a port that is not open does nothing.
+func Close(port int) {
+	closeRule(rule(port))
+}
+
+// OpenUDP admits inbound UDP to port on iface (or all interfaces when iface is
+// empty). Used by station-mode mDNS on wlan0 so legacy unicast mDNS queries
+// from ephemeral source ports reach UDP 5353 alongside port-5353 multicast.
+func OpenUDP(iface string, port int) error {
+	return openRule(udpInterfaceRule(iface, port))
+}
+
+// CloseUDP removes every copy of the rule installed by OpenUDP.
+func CloseUDP(iface string, port int) {
+	closeRule(udpInterfaceRule(iface, port))
+}
+
+func openRule(r []string) error {
 	var errs []error
 	for _, t := range tools {
-		if run(t, append([]string{"-C"}, rule(port)...)...) == nil {
+		if run(t, append([]string{"-C"}, r...)...) == nil {
 			continue
 		}
-		if err := run(t, append([]string{"-I"}, rule(port)...)...); err != nil && !missing(err) {
+		if err := run(t, append([]string{"-I"}, r...)...); err != nil && !missing(err) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// Close removes every copy of the rule, including one added by hand.
-// Closing a port that is not open does nothing.
-func Close(port int) {
+func closeRule(r []string) {
 	for _, t := range tools {
-		for i := 0; i < 8 && run(t, append([]string{"-D"}, rule(port)...)...) == nil; i++ {
+		for i := 0; i < 8 && run(t, append([]string{"-D"}, r...)...) == nil; i++ {
 		}
 	}
 }

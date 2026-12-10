@@ -1,8 +1,16 @@
-# EchoMuse — architecture reference
+# EchoMuse / openDot — architecture & setup reference
 
-> **Looking for how to *set up* EchoMuse?** Start with the
-> **[Quickstart](docs/quickstart.md)**. This page is reference material about
-> how the hardware and pipeline actually work.
+> **Looking for how to *set up* openDot on an Echo Dot 2 (`RS03QR`)?** See the
+> **[openDot Guide](README.md#step-7--first-boot-wi-fi-setup-settings--talking-to-your-dot)**
+> and the first-run Wi-Fi flow below. For legacy EchoMuse controller deployments,
+> see **[Quickstart](docs/quickstart.md)**.
+
+## openDot First-Run Wi-Fi Setup & LAN Discovery
+
+1. **Connect to the setup hotspot:** On first boot with no saved Wi-Fi, your Dot opens a 2.4 GHz network named **`openDot-XXXX`** (last four hex digits of `wlan0`'s MAC). Join `openDot-XXXX` from your phone or computer and open **`http://192.168.4.1/`** if a captive portal window does not appear automatically.
+2. **Submit your home Wi-Fi:** Choose your 2.4 GHz network, enter its password, and tap **Join Wi-Fi**. Your Dot serves a confirmation screen showing its `.local` web address before shutting down the setup hotspot.
+3. **Open settings on your home Wi-Fi:** Reconnect your phone or computer to your home Wi-Fi and open **`http://opendot.local`** (or **`http://opendot-XXXX.local`**, this Dot's guaranteed unique address when two or more Dots share the same network).
+4. **Spoken IP fallback:** As soon as your Dot joins your home Wi-Fi for the first time, it says its numeric IPv4 address out loud twice (`"I'm online. My address is ..."`). If `http://opendot.local` does not open in your browser, type the spoken numbers directly into your browser's address bar instead. You can trigger the spoken IP again anytime from the **Speak IP address** button on the settings page or by holding the physical **Action (`•`)** button on top of the Dot for **2 seconds**.
 
 | If you want… | Go to |
 |---|---|

@@ -66,11 +66,20 @@ func osRemove(path string) error { return os.Remove(path) }
 
 var volumeFn func(int)
 var memoryAPI Memory
+var mdnsInfoFn func() MDNSInfo
+var speakIPFn func() bool
 
 // Bind connects the page to speaker volume and the memory store.
 func Bind(vol func(int), mem Memory) {
 	volumeFn = vol
 	memoryAPI = mem
+}
+
+// BindDiscovery connects the page to live station-mode mDNS status and the
+// on-demand spoken-IP announcer.
+func BindDiscovery(mdnsFn func() MDNSInfo, speakFn func() bool) {
+	mdnsInfoFn = mdnsFn
+	speakIPFn = speakFn
 }
 
 // Active reports whether /run/setup-mode exists.
@@ -86,6 +95,9 @@ func Rearm() { log.Printf("[setup] rearm") }
 // required for the page; a missing supplicant is logged by the watcher.
 func Run(ctx context.Context) error {
 	app := New(DefaultPaths(), memoryAPI, volumeFn)
+	app.MDNS = mdnsInfoFn
+	app.SpeakIP = speakIPFn
+	app.handoffPause = 400 * time.Millisecond
 	hs := &http.Server{
 		Addr:              ":80",
 		Handler:           app.Handler(),

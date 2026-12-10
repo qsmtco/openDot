@@ -112,6 +112,70 @@ p:last-child{margin-bottom:0}
   margin:0 0 14px;
   font-size:14px;
 }
+.notice{
+  background:var(--ok-bg);
+  border:1px solid #bbf7d0;
+  color:var(--ok);
+  border-radius:10px;
+  padding:10px 12px;
+  margin:0 0 14px;
+  font-size:14px;
+  font-weight:500;
+}
+.join-lead{
+  font-size:16.5px;
+  line-height:1.5;
+  color:var(--ink);
+  font-weight:500;
+  margin:8px 0 16px;
+}
+.step-box{
+  background:var(--surface-subtle);
+  border:1px solid var(--border);
+  border-radius:12px;
+  padding:14px 15px;
+  margin-bottom:12px;
+}
+.step-box:last-child{margin-bottom:0}
+.step-title{
+  font-size:15.5px;
+  font-weight:600;
+  color:var(--navy);
+  margin:0 0 6px;
+}
+.addr-pill{
+  display:block;
+  margin:8px 0 6px;
+  padding:11px 13px;
+  border-radius:10px;
+  background:var(--blue-soft);
+  border:1px solid #c9defe;
+  font:600 16px/1.35 var(--font-mono);
+  color:var(--navy);
+  overflow-wrap:anywhere;
+}
+.addr-grid{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  margin:10px 0 4px;
+}
+.addr-row{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:6px 12px;
+  padding:9px 12px;
+  border-radius:10px;
+  background:var(--surface-subtle);
+  border:1px solid var(--border);
+}
+.addr-label{
+  font-size:13px;
+  color:var(--muted);
+  font-weight:500;
+}
 label{
   display:block;
   margin-top:12px;
@@ -305,16 +369,35 @@ footer{
 <main>
 <header class="brand">
   <img class="brand-logo" src="/static/logo.jpg" alt="openDot" width="132" height="108">
-  {{if .Setup}}
+  {{if .Joining}}
+  <span class="badge badge-setup"><span class="dot"></span>Joining Wi-Fi{{if .JoinedSSID}} · <span class="mono">{{.JoinedSSID}}</span>{{end}}</span>
+  {{else if .Setup}}
   <span class="badge badge-setup"><span class="dot"></span>Setup hotspot · <span class="mono">192.168.4.1</span></span>
   {{else if or .SetPIN .AskPIN}}
-  <span class="badge"><span class="dot"></span>Local network{{if .IP}} · <span class="mono">{{.IP}}</span>{{end}}</span>
+  <span class="badge"><span class="dot"></span>{{if .PrimaryHost}}<span class="mono">{{.PrimaryHost}}</span>{{else}}Local network{{end}}{{if .IP}} · <span class="mono">{{.IP}}</span>{{end}}</span>
   {{else}}
-  <span class="badge badge-online"><span class="dot"></span>Connected · <span class="mono">{{.IP}}</span></span>
+  <span class="badge badge-online"><span class="dot"></span>Connected{{if .PrimaryHost}} · <span class="mono">{{.PrimaryHost}}</span>{{end}}{{if .IP}} · <span class="mono">{{.IP}}</span>{{end}}</span>
   {{end}}
 </header>
 
-{{if .Setup}}
+{{if .Joining}}
+<section class="card">
+  <h1>Connecting to Wi-Fi</h1>
+  <p class="join-lead">Your Dot is joining your Wi-Fi now. This page will disconnect — that's expected.</p>
+  <div class="step-box">
+    <p class="step-title">1. Reconnect your phone to your home Wi-Fi, then open</p>
+    <span class="addr-pill">{{.JoiningPrimaryURL}}</span>
+    {{if .JoiningShowUnique}}
+    <p>This Dot's guaranteed unique address: <span class="mono">http://{{.UniqueHost}}</span></p>
+    {{end}}
+  </div>
+  <div class="step-box">
+    <p class="step-title">2. Listen for the spoken address</p>
+    <p>Listen to your Dot — it will say its address out loud. If the name above doesn't open, type the numbers it says into your browser instead.</p>
+  </div>
+</section>
+
+{{else if .Setup}}
 <section class="card">
   <h1>Join Wi-Fi</h1>
   <p>Select your 2.4 GHz home network and enter its password. This setup hotspot has no internet access.</p>
@@ -387,6 +470,38 @@ footer{
 </section>
 
 {{else}}
+{{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}
+
+<section class="card">
+  <h2>Device Address</h2>
+  <p>Reach this page from your home Wi-Fi using any address below, or have your Dot read its numeric IP out loud.</p>
+  <div class="addr-grid">
+    {{if .ShowShortHost}}
+    <div class="addr-row">
+      <span class="addr-label">Primary web address</span>
+      <span class="mono">http://{{.ShortHost}}</span>
+    </div>
+    <div class="addr-row">
+      <span class="addr-label">Unique Dot address</span>
+      <span class="mono">http://{{.UniqueHost}}</span>
+    </div>
+    {{else}}
+    <div class="addr-row">
+      <span class="addr-label">Web address</span>
+      <span class="mono">http://{{.UniqueHost}}</span>
+    </div>
+    {{end}}
+    <div class="addr-row">
+      <span class="addr-label">IPv4 address</span>
+      <span class="mono">{{.IP}}</span>
+    </div>
+  </div>
+  <form method="post" action="/announce-ip">
+    <button class="btn-secondary" type="submit">Speak IP address</button>
+  </form>
+  <span class="hint">Tip: You can also hold the physical Action (•) button on top of your Dot for 2 seconds to hear its IP address.</span>
+</section>
+
 <form method="post" action="/settings">
   <section class="card">
     <h2>Provider &amp; Voice</h2>

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/aec"
+	"github.com/wilbowes/EchoMuse/internal/announce"
 	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/bindings/als"
 	internalbuttons "github.com/wilbowes/EchoMuse/internal/bindings/buttons"
@@ -36,6 +37,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/config"
 	"github.com/wilbowes/EchoMuse/internal/cue"
 	"github.com/wilbowes/EchoMuse/internal/listen"
+	"github.com/wilbowes/EchoMuse/internal/mdns"
 	"github.com/wilbowes/EchoMuse/internal/memory"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/platform"
@@ -245,6 +247,49 @@ func main() {
 	} else {
 		setup.Bind(s.SetVolume, nil)
 	}
+
+	setupPaths := setup.DefaultPaths()
+	announcer := announce.New(announce.Config{
+		Player: pcmSpeaker,
+		CurrentIP: func() (string, bool) {
+			return mdns.LiveStationIPv4("wlan0", setupPaths.Mode)
+		},
+		TurnBusy: turn.Busy,
+		VoiceActive: func() bool {
+			return pcmSpeaker.VoiceAudible(250 * time.Millisecond)
+		},
+	})
+	announcer.Start(ctx)
+
+	mdnsSvc := mdns.New(mdns.Config{
+		InterfaceName: "wlan0",
+		MACPath:       setupPaths.MAC,
+		SetupModePath: setupPaths.Mode,
+		HTTPPort:      80,
+		OnOnline: func(_ mdns.Status) {
+			if announce.ConsumeFirstJoinPending(setupPaths.AnnouncePending) {
+				announcer.Trigger("first-setup-join")
+			}
+		},
+	})
+	mdnsSvc.Start(ctx)
+
+	setup.BindDiscovery(
+		func() setup.MDNSInfo {
+			st := mdnsSvc.Status()
+			return setup.MDNSInfo{
+				Active:         st.Active,
+				UniqueHostname: st.UniqueHostname,
+				ShortHostname:  st.ShortHostname,
+				ShortClaimed:   st.ShortClaimed,
+				IP:             st.IP,
+			}
+		},
+		func() bool {
+			return announcer.Trigger("settings-page")
+		},
+	)
+
 	go func() {
 		if err := setup.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[setup] %v", err)
@@ -278,16 +323,21 @@ func main() {
 	}
 
 	_, err = buttonController.SubscribeToButton(func(event pkgbuttons.ButtonClickEvent) {
-		log.Printf("Button event: clickType=%d down=%v", event.ClickType, event.Down)
-		if event.ClickType != pkgbuttons.DotClick || event.Down {
+		log.Printf("Button event: clickType=%d down=%v heldMs=%d", event.ClickType, event.Down, event.HeldMs)
+		if event.ClickType != pkgbuttons.DotClick {
 			return
 		}
-		s.CancelVolumeDisplay()
-		if setup.Active() {
+		switch announce.ClassifyDotButton(event.Down, event.HeldMs, setup.Active()) {
+		case announce.DotActionRearmSetup:
+			s.CancelVolumeDisplay()
 			setup.Rearm()
-			return
+		case announce.DotActionSpeakIP:
+			s.CancelVolumeDisplay()
+			announcer.Trigger("action-button-hold")
+		case announce.DotActionStartTurn:
+			s.CancelVolumeDisplay()
+			turn.Trigger(ctx)
 		}
-		turn.Trigger(ctx)
 	})
 	if err != nil {
 		log.Fatalf("Button subscription failed: %v", err)
@@ -333,7 +383,9 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	sig := <-sigCh
-	log.Printf("Received %v — shutting down (muting output, amp off)", sig)
+	log.Printf("Received %v — shutting down (sending mDNS goodbye, muting output, amp off)", sig)
+	mdnsSvc.Shutdown()
+	announcer.Shutdown()
 	stop()
 	// "restart", not "shutdown": this is an OTA or a supervisor restart far
 	// more often than a power-off, and restart asks the server to redial.

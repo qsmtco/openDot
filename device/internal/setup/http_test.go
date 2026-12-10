@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
@@ -350,6 +351,214 @@ func TestLogoAndSharedThemeAcrossSetupAndSettings(t *testing.T) {
 	logoLAN.Body.Close()
 	if logoLAN.StatusCode != 200 {
 		t.Fatalf("lan logo status=%d", logoLAN.StatusCode)
+	}
+}
+
+func TestSetupWifiRendersCompletionPageAndMarksFirstJoinAnnounce(t *testing.T) {
+	a, _ := testApp(t)
+	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.Paths.MAC, []byte("fc:65:de:11:ce:a6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+
+	res, err := noFollow().PostForm(s.URL+"/wifi", map[string][]string{
+		"ssid_hex": {"43616665"},
+		"psk":      {"password1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 OK HTML confirmation page", res.StatusCode)
+	}
+	html := string(body)
+	for _, want := range []string{
+		"Your Dot is joining your Wi-Fi now. This page will disconnect",
+		"Reconnect your phone to your home Wi-Fi, then open",
+		"http://opendot.local",
+		"http://opendot-cea6.local",
+		"Listen to your Dot",
+		"type the numbers it says into your browser instead",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("confirmation page missing %q:\n%s", want, html)
+		}
+	}
+	for _, forbidden := range []string{"router", "DHCP", "dhcp"} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("confirmation page must not reference %q", forbidden)
+		}
+	}
+	if _, err := os.Stat(a.Paths.AnnouncePending); err != nil {
+		t.Fatalf("expected AnnouncePending marker at %s: %v", a.Paths.AnnouncePending, err)
+	}
+}
+
+func TestSetupWifiFlushesCompletePageBeforeDelayedHandoff(t *testing.T) {
+	a, _ := testApp(t)
+	a.handoffPause = 80 * time.Millisecond
+	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+
+	res, err := noFollow().PostForm(s.URL+"/wifi", map[string][]string{
+		"ssid_hex": {"43616665"},
+		"psk":      {"password1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if !bytes.Contains(body, []byte("</html>")) {
+		t.Fatalf("incomplete HTML body received: %s", body)
+	}
+	// Immediately upon receiving the complete HTML response, setup-mode is
+	// STILL present (AP has not torn down mid-response).
+	if _, err := os.Stat(a.Paths.Mode); err != nil {
+		t.Fatalf("setup-mode was torn down before HTTP response finished: %v", err)
+	}
+	// After the grace window elapses, Handoff() removes setup-mode and writes join-requested.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(a.Paths.JoinRequested); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("delayed Handoff did not write join-requested")
+}
+
+func TestSettingsPageReflectsMDNSClaimAndYieldAndSpeakIPAuth(t *testing.T) {
+	a, _ := testApp(t)
+	if err := os.WriteFile(a.Paths.MAC, []byte("fc:65:de:00:be:ef\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := true
+	ip := "192.168.1.42"
+	spokenCount := 0
+	a.MDNS = func() MDNSInfo {
+		return MDNSInfo{
+			Active:         true,
+			UniqueHostname: "opendot-beef.local",
+			ShortHostname:  "opendot.local",
+			ShortClaimed:   claimed,
+			IP:             ip,
+		}
+	}
+
+	// Setup-mode sad path: /announce-ip must return 404 while in setup mode.
+	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+
+	setupAnnRes, err := noFollow().PostForm(s.URL+"/announce-ip", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupAnnRes.Body.Close()
+	if setupAnnRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("setup-mode /announce-ip = %d, want 404", setupAnnRes.StatusCode)
+	}
+	_ = os.Remove(a.Paths.Mode)
+
+	// Set PIN to get an authenticated LAN session.
+	pinRes, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinRes.Body.Close()
+	cookie := pinRes.Cookies()[0]
+
+	// Unauthenticated sad path: /announce-ip without PIN cookie -> 401.
+	unauthRes, err := noFollow().PostForm(s.URL+"/announce-ip", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthRes.Body.Close()
+	if unauthRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /announce-ip = %d, want 401", unauthRes.StatusCode)
+	}
+
+	// Unavailable sad path: SpeakIP nil -> 503.
+	req503, _ := http.NewRequest(http.MethodPost, s.URL+"/announce-ip", nil)
+	req503.AddCookie(cookie)
+	res503, err := noFollow().Do(req503)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res503.Body.Close()
+	if res503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("nil SpeakIP /announce-ip = %d, want 503", res503.StatusCode)
+	}
+
+	// Wire SpeakIP and verify POST /announce-ip triggers announcement.
+	a.SpeakIP = func() bool {
+		spokenCount++
+		return true
+	}
+	reqSpeak, _ := http.NewRequest(http.MethodPost, s.URL+"/announce-ip", nil)
+	reqSpeak.AddCookie(cookie)
+	resSpeak, err := noFollow().Do(reqSpeak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resSpeak.Body.Close()
+	if resSpeak.StatusCode != http.StatusSeeOther || spokenCount != 1 {
+		t.Fatalf("POST /announce-ip status=%d spokenCount=%d, want 303 and 1", resSpeak.StatusCode, spokenCount)
+	}
+
+	// Case 1: ShortClaimed == true -> shows opendot.local, opendot-beef.local, IP, and Speak IP address button.
+	reqClaimed, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	reqClaimed.AddCookie(cookie)
+	resClaimed, err := http.DefaultClient.Do(reqClaimed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedBytes, _ := io.ReadAll(resClaimed.Body)
+	resClaimed.Body.Close()
+	claimedHTML := string(claimedBytes)
+	for _, want := range []string{"http://opendot.local", "http://opendot-beef.local", "192.168.1.42", "Speak IP address"} {
+		if !strings.Contains(claimedHTML, want) {
+			t.Fatalf("claimed settings page missing %q", want)
+		}
+	}
+
+	// Case 2 (R2.5): ShortClaimed == false (yielded to another Dot) -> shows
+	// opendot-beef.local and IP, and MUST NOT show opendot.local anywhere.
+	claimed = false
+	ip = "192.168.1.43"
+	reqYielded, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	reqYielded.AddCookie(cookie)
+	resYielded, err := http.DefaultClient.Do(reqYielded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yieldedBytes, _ := io.ReadAll(resYielded.Body)
+	resYielded.Body.Close()
+	yieldedHTML := string(yieldedBytes)
+	for _, want := range []string{"http://opendot-beef.local", "192.168.1.43", "Speak IP address"} {
+		if !strings.Contains(yieldedHTML, want) {
+			t.Fatalf("yielded settings page missing %q", want)
+		}
+	}
+	if strings.Contains(yieldedHTML, "opendot.local") {
+		t.Fatalf("yielded settings page must NEVER show opendot.local:\n%s", yieldedHTML)
 	}
 }
 
