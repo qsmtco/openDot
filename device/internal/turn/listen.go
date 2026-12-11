@@ -160,6 +160,7 @@ type session struct {
 	openedByWake bool
 	playCancel   atomic.Pointer[context.CancelFunc]
 	followBuf    []byte
+	deafUntil    time.Time
 	capturing    atomic.Bool
 	wake         atomic.Bool
 	button       atomic.Bool
@@ -182,7 +183,30 @@ func (s *session) onCross(float32, float32, time.Time) {
 	s.wake.Store(true)
 }
 
+func (s *session) deaf() bool {
+	return !s.deafUntil.IsZero() && time.Now().Before(s.deafUntil)
+}
+
+// holdEar drops the mic backlog of a reply that was just queued. Follow-up
+// and barge both treat that backlog as a person talking.
+func (s *session) holdEar() {
+	s.deafUntil = time.Now().Add(replyDeaf)
+	s.followBuf = nil
+	s.gate.Reset()
+	s.wake.Store(false)
+}
+
 func (s *session) onBatch(raw []byte) {
+	if s.endReq.Load() {
+		s.closeButton()
+		return
+	}
+	if s.deaf() {
+		s.wake.Store(false)
+		s.followBuf = nil
+		s.gate.Reset()
+		return
+	}
 	cfg := applyDefaults(s.cfg())
 	s.ensureWake(cfg)
 	lin := math.Pow(10, float64(config.Get().MicGainDb)/20)
@@ -226,6 +250,10 @@ func (s *session) onBatch(raw []byte) {
 func (s *session) poll() {
 	if s.endReq.Load() {
 		s.closeButton()
+		return
+	}
+	if s.deaf() {
+		s.wake.Store(false)
 		return
 	}
 	if s.capturing.Load() {
@@ -328,6 +356,7 @@ func (s *session) speak(utt []byte) {
 	}
 	paint(s.ring, 180, 120, 0)
 	end := s.respond(cfg, WAV(utt))
+	s.holdEar()
 	if !s.hooks.Follow.Enabled {
 		s.idle()
 		return

@@ -206,6 +206,33 @@ func TestResampleSuppressesImaging(t *testing.T) {
 	}
 }
 
+func TestPlayWaitsForQueuedAudio(t *testing.T) {
+	const samples = 4800 // 200ms at 24 kHz, 200ms after the 2x resample
+	pcm := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
+	}
+	start := time.Now()
+	had, err := Play(&memSpeaker{}, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
+	elapsed := time.Since(start)
+	if err != nil || !had {
+		t.Fatalf("play %v had %v", err, had)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("play returned in %s while 200ms was still queued", elapsed)
+	}
+}
+
+func TestFollowUpIgnoresTheReplyBacklog(t *testing.T) {
+	s := &session{hooks: Hooks{Follow: FollowCfg{Enabled: true}}}
+	s.sm.OpenFollow()
+	s.inSession.Store(true)
+	s.holdEar()
+	s.onBatch([]byte{0xff, 0x7f, 0xff, 0x7f})
+	if s.capturing.Load() || s.sm.State.String() != "follow-up" {
+		t.Fatalf("reply backlog started a turn: state %s capturing %v", s.sm.State, s.capturing.Load())
+	}
+}
 
 func TestPlayPeriodsAre4096(t *testing.T) {
 	const n = 24000
