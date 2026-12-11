@@ -552,7 +552,7 @@ func foldFile(s *Store, path string, now time.Time) error {
 			return err
 		}
 	}
-	return os.Rename(path, path+".migrated")
+	return atomicfile.Move(path, path+".migrated")
 }
 
 func oneLine(s string) string {

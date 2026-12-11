@@ -409,15 +409,10 @@ func flip(dir, name string) error {
 	if err := os.Symlink(name, tmp); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(dir, "server")); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	// Move syncs the directory after the rename, which is what keeps the new
+	// slot link across a power cut. A bare os.Rename is rejected by the
+	// firmware check.
+	return atomicfile.Move(tmp, filepath.Join(dir, "server"))
 }
 
 func (c *Client) trialPath() string {
