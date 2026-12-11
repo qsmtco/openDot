@@ -365,6 +365,9 @@ func (c *Client) installDaemon(version string, binary []byte, restartNow bool) e
 		return err
 	}
 	if err := atomicfile.Write(c.trialPath(), append(raw, '\n'), 0o600); err != nil {
+		if previous != "" {
+			_ = flip(dir, previous)
+		}
 		return err
 	}
 	if err := c.writeAnnounce(UpdatedLine(version)); err != nil {
@@ -406,7 +409,15 @@ func flip(dir, name string) error {
 	if err := os.Symlink(name, tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, "server"))
+	if err := os.Rename(tmp, filepath.Join(dir, "server")); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func (c *Client) trialPath() string {

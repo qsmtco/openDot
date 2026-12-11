@@ -110,6 +110,50 @@ func TestVectorBeatsKeywordMiss(t *testing.T) {
 	}
 }
 
+func TestSearchSeesANoteWrittenAfterTheIndex(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	s := &Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := s.Append("the toolcat needs oil", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Search(context.Background(), "toolcat", 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append("amanda gate code is 44", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search(context.Background(), "amanda", 3)
+	if err != nil || len(hits) == 0 || !strings.Contains(hits[0].Text, "amanda") {
+		t.Fatalf("%v %v", hits, err)
+	}
+}
+
+func TestSearchEmbedDoesNotHoldTheLock(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	s := &Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := s.Append("the toolcat needs oil", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Embed = embedFunc(func(string) ([]float32, error) {
+		done := make(chan struct{})
+		go func() {
+			_, _ = s.Append("a side note about the shop", time.Time{})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("append blocked while embedding")
+		}
+		return nil, errors.New("offline")
+	})
+	if _, err := s.Search(context.Background(), "toolcat", 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEmbedFailureStillSearches(t *testing.T) {
 	dir := t.TempDir()
 	s := &Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Loc: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC) }}

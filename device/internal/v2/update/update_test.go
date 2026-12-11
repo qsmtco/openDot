@@ -348,6 +348,36 @@ func TestEmptyAndOversized(t *testing.T) {
 	}
 }
 
+func TestTrialWriteFailureRestoresTheSlot(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "server_a"), []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("server_a", filepath.Join(bin, "server")); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, srv := testClient(t, dir, bin, filepath.Join(dir, "state"), filepath.Join(dir, "rec"), KindDaemon, "2.0.0", []byte("new-daemon"))
+	defer srv.Close()
+	c.Paths.BinDir = bin
+	c.Paths.StateDir = blocked
+	c.Current = func() string { return "1.0.0" }
+	if _, err := c.Manual(context.Background()); err == nil {
+		t.Fatal("trial write should fail")
+	}
+	link, err := os.Readlink(filepath.Join(bin, "server"))
+	if err != nil || link != "server_a" {
+		t.Fatalf("slot left on %q (%v)", link, err)
+	}
+}
+
 func testClient(t *testing.T, dir, bin, state, rec, kind, version string, asset []byte) (*Client, *httptest.Server) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

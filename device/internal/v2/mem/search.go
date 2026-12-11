@@ -42,12 +42,13 @@ type idxChunk struct {
 // the keyword leg for that chunk.
 func (s *Store) Rebuild(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	all, err := s.load()
+	prev := s.readIndex()
+	embedder := s.Embed
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	prev := s.readIndex()
 	hits := map[string]int{}
 	vecs := map[string][]float32{}
 	for _, c := range prev.Chunks {
@@ -64,8 +65,8 @@ func (s *Store) Rebuild(ctx context.Context) error {
 		}
 		if v, ok := vecs[e.ID]; ok {
 			ch.Vec = v
-		} else if s.Embed != nil {
-			v, err := s.Embed.Embed(ctx, e.Text)
+		} else if embedder != nil {
+			v, err := embedder.Embed(ctx, e.Text)
 			if err == nil && len(v) > 0 {
 				ch.Vec = v
 			}
@@ -77,6 +78,8 @@ func (s *Store) Rebuild(ctx context.Context) error {
 		return err
 	}
 	raw = append(raw, '\n')
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return atomicfile.Write(s.indexPath(), raw, 0o600)
 }
 
@@ -102,21 +105,37 @@ func (s *Store) Search(ctx context.Context, query string, n int) ([]Hit, error) 
 	if n <= 0 {
 		n = 5
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ix := s.readIndex()
-	if len(ix.Chunks) == 0 {
-		all, err := s.load()
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range all {
-			ix.Chunks = append(ix.Chunks, idxChunk{ID: e.ID, File: e.File, Date: e.Date.Format("2006-01-02"), Text: e.Text, Core: e.Core})
-		}
-	}
 	qtok := tokens(query)
 	if len(qtok) == 0 {
 		return nil, errEmpty("query")
+	}
+	s.mu.Lock()
+	all, err := s.load()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	prev := s.readIndex()
+	gen := s.gen
+	embedder := s.Embed
+	now := s.now()
+	half := s.HalfLife
+	s.mu.Unlock()
+	saved := map[string]idxChunk{}
+	for _, c := range prev.Chunks {
+		saved[c.ID] = c
+	}
+	var ix indexFile
+	for _, e := range all {
+		ch := idxChunk{ID: e.ID, File: e.File, Date: e.Date.Format("2006-01-02"), Text: e.Text, Core: e.Core}
+		if old, ok := saved[e.ID]; ok {
+			ch.Vec = old.Vec
+			ch.Hits = old.Hits
+		}
+		if !e.Until.IsZero() {
+			ch.Until = e.Until.Format("2006-01-02")
+		}
+		ix.Chunks = append(ix.Chunks, ch)
 	}
 	df := map[string]int{}
 	docs := make([][]string, len(ix.Chunks))
@@ -137,13 +156,13 @@ func (s *Store) Search(ctx context.Context, query string, n int) ([]Hit, error) 
 		avg = float64(total) / float64(len(docs))
 	}
 	var qvec []float32
-	if s.Embed != nil {
-		if v, err := s.Embed.Embed(ctx, query); err == nil {
+	if embedder != nil {
+		if v, err := embedder.Embed(ctx, query); err == nil {
 			qvec = v
 		}
 	}
-	now := s.now()
-	half := s.HalfLife
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if half <= 0 {
 		half = DefaultHalfLife
 	}
@@ -197,9 +216,11 @@ func (s *Store) Search(ctx context.Context, query string, n int) ([]Hit, error) 
 	if len(hits) > n {
 		hits = hits[:n]
 	}
-	rawb, err := json.MarshalIndent(ix, "", "  ")
-	if err == nil {
-		_ = atomicfile.Write(s.indexPath(), append(rawb, '\n'), 0o600)
+	if s.gen == gen {
+		rawb, err := json.MarshalIndent(ix, "", "  ")
+		if err == nil {
+			_ = atomicfile.Write(s.indexPath(), append(rawb, '\n'), 0o600)
+		}
 	}
 	return hits, nil
 }

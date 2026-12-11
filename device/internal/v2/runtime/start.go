@@ -19,11 +19,17 @@ func (rt *Runtime) Start(ctx context.Context, audioOK, networkOK func() bool) {
 	go rt.weeklyLoop(ctx)
 	go rt.reminderLoop(ctx)
 	go rt.bootLoop(ctx, audioOK, networkOK)
+	go func() {
+		if rt.Mem == nil {
+			return
+		}
+		_ = rt.Mem.Rebuild(ctx)
+	}()
 }
 
 func (rt *Runtime) weeklyLoop(ctx context.Context) {
 	for {
-		rt.maybeWeekly(ctx)
+		checkErr := rt.maybeWeekly(ctx)
 		rt.maybeRollover()
 		cfg := rt.cfg()
 		loc, err := cfg.Zone()
@@ -31,10 +37,7 @@ func (rt *Runtime) weeklyLoop(ctx context.Context) {
 			loc = time.Local
 		}
 		next := update.NextCheck(rt.now(), loc, time.Weekday(cfg.V2.WeeklyDOW), cfg.V2.WeeklyHour, cfg.V2.WeeklyMinute)
-		wait := time.Until(next)
-		if wait < time.Second {
-			wait = time.Second
-		}
+		wait := retryDelay(checkErr != nil, time.Until(next))
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -45,9 +48,21 @@ func (rt *Runtime) weeklyLoop(ctx context.Context) {
 	}
 }
 
-func (rt *Runtime) maybeWeekly(ctx context.Context) {
+// retryDelay is how long to sleep after a weekly check. A failed check is
+// tried again in 15 minutes instead of waiting until the next Sunday.
+func retryDelay(failed bool, untilNext time.Duration) time.Duration {
+	if failed && (untilNext > 15*time.Minute || untilNext < 0) {
+		return 15 * time.Minute
+	}
+	if untilNext < time.Second {
+		return time.Second
+	}
+	return untilNext
+}
+
+func (rt *Runtime) maybeWeekly(ctx context.Context) error {
 	if rt.Updates == nil {
-		return
+		return nil
 	}
 	cfg := rt.cfg()
 	loc, err := cfg.Zone()
@@ -58,18 +73,19 @@ func (rt *Runtime) maybeWeekly(ctx context.Context) {
 	stamp := rt.stampPath()
 	if stamp != "" {
 		if info, err := os.Stat(stamp); err == nil && !info.ModTime().Before(due) {
-			return
+			return nil
 		}
 	}
 	if !cfg.V2.AutoUpdate {
-		return
+		return nil
 	}
 	if _, err := rt.Updates.Weekly(ctx, true); err != nil {
-		return
+		return err
 	}
 	if stamp != "" {
 		_ = os.WriteFile(stamp, []byte(due.Format(time.RFC3339)+"\n"), 0o600)
 	}
+	return nil
 }
 
 func (rt *Runtime) stampPath() string {

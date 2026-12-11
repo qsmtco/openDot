@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -132,6 +133,66 @@ func TestSettingsSecretsAlertsAndDuplicates(t *testing.T) {
 		// still on until confirm
 	} else {
 		t.Fatal("auto update turned off without a yes")
+	}
+}
+
+func TestRetryDelayAndSecretToolError(t *testing.T) {
+	if retryDelay(true, 6*24*time.Hour) != 15*time.Minute {
+		t.Fatal("failed check waited a week")
+	}
+	if retryDelay(false, 6*24*time.Hour) != 6*24*time.Hour {
+		t.Fatal("healthy check was shortened")
+	}
+	if retryDelay(false, 0) != time.Second {
+		t.Fatal("zero wait")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	const token = "sk-or-v1-mailbox-secret"
+	cfg := opendotcfg.Defaults()
+	cfg.Token = token
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var second string
+	step := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		step++
+		if step == 2 {
+			second = string(body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if step == 1 {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"tool_calls":[{"id":"1","type":"function","function":{"name":"search_email","arguments":{"query":"lease"}}}]}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"I couldn't reach it."}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		MailSearch: func(context.Context, string) ([]string, error) {
+			return nil, errors.New("mailbox down " + token)
+		},
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step != 1 {
+		t.Fatal("the mailbox error was sent back to the model")
+	}
+	if d.Say != "I could not reach the mailbox." || strings.Contains(d.Say, token) || strings.Contains(second, token) {
+		t.Fatal("secret reached the model or the spoken line")
+	}
+	logb, _ := os.ReadFile(rt.LogPath)
+	if strings.Contains(string(logb), token) {
+		t.Fatal("secret logged")
 	}
 }
 

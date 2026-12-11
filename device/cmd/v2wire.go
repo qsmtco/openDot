@@ -17,7 +17,8 @@ import (
 )
 
 func wireTools(rt *runtime.Runtime) {
-	rt.MailSearch = searchMail
+	rt.MailSearch = func(ctx context.Context, q string) ([]string, error) { return listMail(ctx, q, false) }
+	rt.MailRead = func(ctx context.Context, q string) ([]string, error) { return listMail(ctx, q, true) }
 	rt.MailSend = sendMail
 	rt.Contacts = searchContacts
 	rt.PutContact = putContact
@@ -61,12 +62,17 @@ func domainOf(addr string) string {
 	return ""
 }
 
-func searchMail(ctx context.Context, q string) ([]string, error) {
+func listMail(ctx context.Context, q string, markSeen bool) ([]string, error) {
 	a, err := mailAccount()
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := mail.Search(ctx, a, q, 5)
+	var msgs []mail.Message
+	if markSeen {
+		msgs, err = mail.Read(ctx, a, q, 5)
+	} else {
+		msgs, err = mail.Search(ctx, a, q, 5)
+	}
 	if err != nil {
 		return nil, err
 	}

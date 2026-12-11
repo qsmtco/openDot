@@ -41,6 +41,7 @@ type Entry struct {
 // Store is the Markdown files plus a rebuildable index.
 type Store struct {
 	mu       sync.Mutex
+	gen      uint64
 	Dir      string
 	CorePath string
 	Index    string
@@ -152,6 +153,7 @@ func (s *Store) Append(text string, until time.Time) (Entry, error) {
 	if err := appendLine(e.File, format(e)); err != nil {
 		return Entry{}, err
 	}
+	s.gen++
 	return e, nil
 }
 
@@ -197,6 +199,7 @@ func (s *Store) Replace(id, text string) (Entry, error) {
 	if err := appendLine(e.File, format(e)); err != nil {
 		return Entry{}, err
 	}
+	s.gen++
 	return e, nil
 }
 
@@ -221,7 +224,11 @@ func (s *Store) Delete(id string) error {
 	if !found {
 		return errors.New("mem: no entry with that id")
 	}
-	return s.removeID(all, id)
+	if err := s.removeID(all, id); err != nil {
+		return err
+	}
+	s.gen++
+	return nil
 }
 
 func (s *Store) removeID(all []Entry, id string) error {
@@ -565,7 +572,11 @@ func (s *Store) Promote(entries []Entry) error {
 		return err
 	}
 	cur = append(cur, entries...)
-	return s.writeCore(cur)
+	if err := s.writeCore(cur); err != nil {
+		return err
+	}
+	s.gen++
+	return nil
 }
 
 // Expire removes core and log lines whose until date is before now.
@@ -592,6 +603,7 @@ func (s *Store) Expire(now time.Time) (int, error) {
 			return 0, err
 		}
 	}
+	s.gen++
 	return len(drop), nil
 }
 
@@ -647,5 +659,9 @@ func (s *Store) applyModelCore(text string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.writeCore(entries)
+	if err := s.writeCore(entries); err != nil {
+		return err
+	}
+	s.gen++
+	return nil
 }

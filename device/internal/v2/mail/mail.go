@@ -89,6 +89,15 @@ func Check(ctx context.Context, a Account) error {
 
 // Search returns matching messages. It uses BODY.PEEK so a search does not mark mail seen.
 func Search(ctx context.Context, a Account, query string, n int) ([]Message, error) {
+	return fetchQuery(ctx, a, query, n, false)
+}
+
+// Read is Search that then marks each returned message seen.
+func Read(ctx context.Context, a Account, query string, n int) ([]Message, error) {
+	return fetchQuery(ctx, a, query, n, true)
+}
+
+func fetchQuery(ctx context.Context, a Account, query string, n int, markSeen bool) ([]Message, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, errors.New("mail: empty search")
@@ -126,6 +135,11 @@ func Search(ctx context.Context, a Account, query string, n int) ([]Message, err
 		msg, err := c.fetch(id)
 		if err != nil {
 			return nil, err
+		}
+		if markSeen {
+			if _, err := c.cmd("STORE " + id + " +FLAGS (\\Seen)"); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, msg)
 	}
@@ -265,6 +279,23 @@ func (im *imap) readUntil(tag string) ([]string, error) {
 		if err != nil {
 			return lines, err
 		}
+		if n := literalSize(line); n >= 0 {
+			if n > 1<<20 {
+				return lines, errors.New("mail: response is too large")
+			}
+			buf := make([]byte, n)
+			if _, err := io.ReadFull(im.r, buf); err != nil {
+				return lines, err
+			}
+			lines = append(lines, strings.TrimRight(line, "\r\n"))
+			text := strings.ReplaceAll(string(buf), "\r\n", "\n")
+			for _, part := range strings.Split(text, "\n") {
+				if part != "" {
+					lines = append(lines, part)
+				}
+			}
+			continue
+		}
 		line = strings.TrimRight(line, "\r\n")
 		lines = append(lines, line)
 		if tag == "" {
@@ -277,6 +308,41 @@ func (im *imap) readUntil(tag string) ([]string, error) {
 			return lines, errors.New("mail: " + stripTag(line))
 		}
 	}
+}
+
+// literalSize is the IMAP {n} octet count when it ends a protocol line.
+// A negative result means the line is ordinary text.
+func literalSize(line string) int {
+	trim := strings.TrimRight(line, "\r\n")
+	if trim == "" || (trim[0] != '*' && trim[0] != '+') {
+		return -1
+	}
+	if !strings.HasSuffix(trim, "}") {
+		return -1
+	}
+	start := strings.LastIndex(trim, "{")
+	if start < 0 || start+1 >= len(trim)-1 {
+		return -1
+	}
+	n, err := strconv.Atoi(trim[start+1 : len(trim)-1])
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+func protocolLine(ln string) bool {
+	if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, ")") {
+		return true
+	}
+	if ln[0] != 'a' {
+		return false
+	}
+	i := 1
+	for i < len(ln) && ln[i] >= '0' && ln[i] <= '9' {
+		i++
+	}
+	return i > 1 && i < len(ln) && ln[i] == ' '
 }
 
 func stripTag(line string) string {
@@ -309,7 +375,7 @@ func (im *imap) fetch(id string) (Message, error) {
 	}
 	var b strings.Builder
 	for _, ln := range body {
-		if strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, ")") || strings.HasPrefix(ln, "a") {
+		if protocolLine(ln) {
 			continue
 		}
 		b.WriteString(ln)

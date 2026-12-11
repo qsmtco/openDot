@@ -66,13 +66,16 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 			vr.src.Close()
 		}
 		s.markSpeaking()
+		spoke := d.Say == ""
 		if d.Say != "" {
 			if err := s.playText(cfg, d.Say); err != nil && !s.endReq.Load() {
 				logf("turn: say: %v", err)
 				s.errorLED()
+			} else if err == nil {
+				spoke = true
 			}
 		}
-		if d.After != nil && !s.endReq.Load() {
+		if d.After != nil && spoke && !s.endReq.Load() {
 			d.After()
 		}
 		return d.End

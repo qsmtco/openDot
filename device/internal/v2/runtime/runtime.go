@@ -35,6 +35,7 @@ type Runtime struct {
 	Remind     *remind.Book
 	LLM        func(opendotcfg.File) *llm.Client
 	MailSearch func(ctx context.Context, q string) ([]string, error)
+	MailRead   func(ctx context.Context, q string) ([]string, error)
 	MailSend   func(ctx context.Context, to, subject, body string) error
 	Contacts   func(ctx context.Context, name string) ([]dav.Person, error)
 	PutContact func(ctx context.Context, p dav.Person) error
@@ -48,6 +49,7 @@ type Runtime struct {
 	Volume     func(int)
 
 	mu          sync.Mutex
+	alertMu     sync.Mutex
 	pending     *staged
 	thisTurn    bool
 	after       func()
@@ -113,6 +115,7 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	var end bool
 	used := false
 	last := ""
+	secrets := cfg.Secrets()
 	for round := 0; round < 4; round++ {
 		msg, err := client.Chat(ctx, cfg.V2.TextModel, msgs, tools)
 		if err != nil {
@@ -132,13 +135,14 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 			used = true
 			out, err := rt.exec(ctx, cfg, call)
 			if err != nil {
-				rt.logTool(call.Name, err.Error(), false)
-				last = err.Error()
-				msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: err.Error()})
+				safe := redact.Apply(err.Error(), secrets)
+				rt.logTool(call.Name, safe, false)
+				last = safe
+				msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: safe})
 				continue
 			}
 			rt.logTool(call.Name, out.log, out.ok)
-			last = out.text
+			last = redact.Apply(out.text, secrets)
 			if out.exact != "" {
 				spoken = out.exact
 				end = out.end
@@ -151,7 +155,7 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 				stop = true
 				break
 			}
-			msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: out.text})
+			msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: last})
 		}
 		if stop {
 			break
@@ -163,6 +167,7 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	if spoken == "" && rt.pendingReadback() != "" {
 		spoken = rt.pendingReadback()
 	}
+	spoken = redact.Apply(spoken, secrets)
 	d := turn.Decision{Say: spoken, End: end}
 	rt.mu.Lock()
 	d.After = rt.after
@@ -210,7 +215,9 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 		return rt.memoryWrite(arg(call.Args, "op"), arg(call.Args, "text"), arg(call.Args, "target"), arg(call.Args, "until"))
 	case "web_search":
 		return rt.web(ctx, cfg, arg(call.Args, "query"))
-	case "read_email", "search_email":
+	case "read_email":
+		return rt.readMail(ctx, arg(call.Args, "query"))
+	case "search_email":
 		return rt.searchMail(ctx, arg(call.Args, "query"))
 	case "send_email":
 		return rt.sendMail(arg(call.Args, "to"), arg(call.Args, "subject"), arg(call.Args, "body"))
@@ -540,13 +547,24 @@ func (rt *Runtime) web(ctx context.Context, cfg opendotcfg.File, q string) (outc
 	return outcome{text: b.String(), log: "search", ok: true}, nil
 }
 
+func (rt *Runtime) readMail(ctx context.Context, q string) (outcome, error) {
+	if rt.MailRead != nil {
+		return rt.mailResult(ctx, q, rt.MailRead)
+	}
+	return rt.searchMail(ctx, q)
+}
+
 func (rt *Runtime) searchMail(ctx context.Context, q string) (outcome, error) {
-	if rt.MailSearch == nil {
+	return rt.mailResult(ctx, q, rt.MailSearch)
+}
+
+func (rt *Runtime) mailResult(ctx context.Context, q string, fn func(context.Context, string) ([]string, error)) (outcome, error) {
+	if fn == nil {
 		return outcome{}, errors.New("email is not set up")
 	}
-	lines, err := rt.MailSearch(ctx, q)
+	lines, err := fn(ctx, q)
 	if err != nil {
-		return outcome{text: "I could not reach the mailbox.", log: "failed", ok: false}, err
+		return outcome{text: "I could not reach the mailbox.", exact: "I could not reach the mailbox.", log: err.Error(), ok: false}, nil
 	}
 	if len(lines) == 0 {
 		return outcome{text: "No matching email.", exact: "No matching email.", log: "none", ok: true}, nil
@@ -576,7 +594,7 @@ func (rt *Runtime) searchContacts(ctx context.Context, name string) (outcome, er
 	}
 	people, err := rt.Contacts(ctx, name)
 	if err != nil {
-		return outcome{text: "I cannot reach the address book.", log: "failed", ok: false}, err
+		return outcome{text: "I cannot reach the address book.", exact: "I cannot reach the address book.", log: err.Error(), ok: false}, nil
 	}
 	if len(people) == 0 {
 		return outcome{text: "I don't have a contact by that name.", exact: "I don't have a contact by that name.", log: "none", ok: true}, nil
@@ -637,7 +655,7 @@ func (rt *Runtime) listEvents(ctx context.Context, cfg opendotcfg.File, start, e
 	}
 	events, err := rt.Events(ctx, s, e)
 	if err != nil {
-		return outcome{text: "I cannot reach the calendar.", log: "failed", ok: false}, err
+		return outcome{text: "I cannot reach the calendar.", exact: "I cannot reach the calendar.", log: err.Error(), ok: false}, nil
 	}
 	if len(events) == 0 {
 		return outcome{text: "Nothing on then.", exact: "Nothing on then.", log: "none", ok: true}, nil
@@ -805,6 +823,8 @@ func (rt *Runtime) noteAlert(uid, title string, at time.Time) {
 	if rt.AlertsPath == "" {
 		return
 	}
+	rt.alertMu.Lock()
+	defer rt.alertMu.Unlock()
 	all := rt.readAlerts()
 	all = append(all, alert{UID: uid, Title: title, At: at})
 	rt.writeAlerts(all)
@@ -813,6 +833,8 @@ func (rt *Runtime) noteAlert(uid, title string, at time.Time) {
 // DueAlerts returns reminders the Dot itself created whose time has come.
 // Events created elsewhere are not spoken.
 func (rt *Runtime) DueAlerts(now time.Time) []string {
+	rt.alertMu.Lock()
+	defer rt.alertMu.Unlock()
 	all := rt.readAlerts()
 	var said []string
 	changed := false
