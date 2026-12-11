@@ -31,10 +31,18 @@ func maxDecodedPCM() int {
 	return n
 }
 
+// replyDeaf is how long the microphone is ignored after a reply has been
+// handed to the speaker. The listen loop is blocked while Play queues audio,
+// so the mic channel is holding that reply when the loop resumes. Opening
+// follow-up on those batches makes the Dot answer itself.
+const replyDeaf = 700 * time.Millisecond
+
 // Play drains decoded pcm16, resamples  pcm16RateHz to 48 kHz, and queues
 // 4096-byte periods. The first successful PumpPeriod sets playing and calls
 // OnReplyStarted before any later period. A nil sink is ignored. Flush and
-// PumpMusic are not called.
+// PumpMusic are not called. Play does not return until the queued audio has
+// had time to leave the speaker buffer; the caller then ignores the mic for
+// replyDeaf so the buffered echo is not a new turn.
 func Play(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, src *decoder) (hadAudio bool, err error) {
 	defer src.Close()
 	var (
@@ -44,7 +52,9 @@ func Play(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, s
 		decoded    int
 		started    bool
 		capped     bool
+		clock      replyClock
 	)
+	defer func() { clock.wait(&hadAudio) }()
 	limit := maxDecodedPCM()
 	for {
 		pcm, piece, nerr := src.Next()
@@ -61,7 +71,7 @@ func Play(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, s
 			pending = append(pending, rs.push(pcm, false)...)
 		}
 		for len(pending) >= periodBytes {
-			if err := pumpOne(spk, sink, ring, playing, wav, pending[:periodBytes], &transcript, &started, &hadAudio); err != nil {
+			if err := clock.pump(spk, sink, ring, playing, wav, pending[:periodBytes], &transcript, &started, &hadAudio); err != nil {
 				spk.EndStream()
 				finishSink(sink, transcript, hadAudio)
 				playing.Store(false)
@@ -85,7 +95,7 @@ func Play(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, s
 	if len(pending) > 0 {
 		tail := make([]byte, periodBytes)
 		copy(tail, pending)
-		if err := pumpOne(spk, sink, ring, playing, wav, tail, &transcript, &started, &hadAudio); err != nil {
+		if err := clock.pump(spk, sink, ring, playing, wav, tail, &transcript, &started, &hadAudio); err != nil {
 			spk.EndStream()
 			finishSink(sink, transcript, hadAudio)
 			playing.Store(false)
@@ -99,6 +109,38 @@ func Play(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, s
 	playing.Store(false)
 	finishSink(sink, transcript, true)
 	return true, nil
+}
+
+// replyClock is the audio handed to the speaker, timed from the first period.
+type replyClock struct {
+	first  time.Time
+	queued int
+}
+
+func (c *replyClock) pump(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, period []byte, transcript *string, started *bool, hadAudio *bool) error {
+	if c.first.IsZero() {
+		c.first = time.Now()
+	}
+	if err := pumpOne(spk, sink, ring, playing, wav, period, transcript, started, hadAudio); err != nil {
+		return err
+	}
+	c.queued += len(period)
+	return nil
+}
+
+// wait blocks until the queued 48 kHz mono audio can have finished playing.
+// A speaker that accepts periods without blocking would otherwise return while
+// the reply is still coming out of the box.
+func (c replyClock) wait(hadAudio *bool) {
+	if hadAudio == nil || !*hadAudio || c.first.IsZero() || c.queued <= 0 {
+		return
+	}
+	d := time.Duration(c.queued/2) * time.Second / 48000
+	remain := d - time.Since(c.first)
+	if remain <= 0 {
+		return
+	}
+	time.Sleep(remain)
 }
 
 func pumpOne(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, period []byte, transcript *string, started *bool, hadAudio *bool) error {

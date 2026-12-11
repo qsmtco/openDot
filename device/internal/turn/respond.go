@@ -127,6 +127,7 @@ func (s *session) sayFixed(text string) {
 	if err := s.playText(cfg, text); err != nil {
 		logf("turn: say: %v", err)
 	}
+	s.holdEar()
 }
 
 func (s *session) feedFollow(mono []byte, angle float64) {
