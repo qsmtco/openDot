@@ -63,8 +63,9 @@ type V2 struct {
 	AllowedVoices       []string `json:"allowedVoices,omitempty"`
 }
 
-// DefaultTextModel is the tool-calling model. It is not the voice model.
-const DefaultTextModel = "google/gemini-2.5-flash"
+// DefaultTextModel is the audio model that hears the person and calls tools.
+// The speech model is turn.DefaultModel. Muse Ember is a settings trial, not this default.
+const DefaultTextModel = "google/gemini-3.7-flash"
 
 // DefaultEmbedModel is Titan Embed V2 on OpenRouter. Text search does not
 // require it; embeddings use this slug when a vector is requested.

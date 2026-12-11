@@ -196,6 +196,43 @@ func TestRetryDelayAndSecretToolError(t *testing.T) {
 	}
 }
 
+func TestWebSearchSpeechOmitsURL(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-search-token-value"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), `"plugins"`) {
+			io.WriteString(w, `{"choices":[{"message":{"content":"Open at nine.","annotations":[{"type":"url_citation","url_citation":{"url":"https://shop.example/hours","title":"Shop"}}]}}]}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"{\"heard\":\"look up the shop\",\"answer\":\"\"}","tool_calls":[{"id":"1","type":"function","function":{"name":"web_search","arguments":{"query":"shop hours"}}}]}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), []byte("RIFFwav"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Heard != "look up the shop" {
+		t.Fatalf("heard %q", d.Heard)
+	}
+	if d.Say == d.Heard || strings.Contains(d.Say, "https://") || !strings.Contains(d.Say, "Shop") || !strings.Contains(d.Say, "Open at nine") {
+		t.Fatalf("say %q", d.Say)
+	}
+}
+
 func TestToolList(t *testing.T) {
 	rt := &Runtime{}
 	cfg := opendotcfg.Defaults()
@@ -221,6 +258,21 @@ func TestToolList(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("sms hidden while ready")
+	}
+	var write llm.Tool
+	for _, tool := range rt.visible(opendotcfg.Defaults()) {
+		if tool.Name == "memory_write" {
+			write = tool
+		}
+		if tool.Name == "web_search" && !strings.Contains(string(tool.Parameters), `"query"`) {
+			t.Fatal("web search has no query")
+		}
+		if tool.Name == "web_search" && strings.Contains(string(tool.Parameters), "imap") {
+			t.Fatal("web search has imap")
+		}
+	}
+	if !strings.Contains(string(write.Parameters), `"target"`) || !strings.Contains(string(write.Parameters), `"until"`) {
+		t.Fatalf("memory_write %s", write.Parameters)
 	}
 }
 

@@ -5,15 +5,19 @@ import (
 	"time"
 )
 
-// Decision is what the tool loop wants spoken. An empty Say means the voice
-// model's own reply should play. After runs once that speech has finished.
+// Decision is what the tool loop wants spoken. Say is the tool result or the
+// answer, and it is sent to the speech model. Heard is what the person said,
+// stored as the user turn. An empty Say does not play the voice model.
+// After runs once that speech has finished.
 type Decision struct {
 	Say   string
+	Heard string
 	End   bool
 	After func()
 }
 
-// Decider evaluates one utterance. The voice model does not call tools.
+// Decider hears one utterance and may call tools. A nil Decider keeps the
+// original one-request voice path.
 type Decider interface {
 	Decide(ctx context.Context, wav []byte) (Decision, error)
 }

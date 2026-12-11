@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,6 +32,7 @@ type Sink struct {
 
 	mu          sync.Mutex
 	userReady   bool
+	userNoted   bool
 	userText    string
 	userQ       Quality
 	assistReady bool
@@ -51,16 +53,53 @@ func NewSink(st *Store, cfg func() Settings) *Sink {
 	return s
 }
 
-// OnReplyStarted copies the WAV and starts transcription. It does not wait
-// on the network. Playback can continue.
+// NoteHeard stores what the person said. The tool loop calls it before playback.
+// An empty WAV must not replace this with a Whisper transcript.
+func (s *Sink) NoteHeard(text string) {
+	if s.cfg != nil && !s.cfg().MemoryOn {
+		return
+	}
+	text = strings.TrimSpace(text)
+	// An empty note clears a line that never played. It must not look like
+	// a heard sentence.
+	s.mu.Lock()
+	s.userText = text
+	if text == "" {
+		s.userQ = QualityMissing
+	} else {
+		s.userQ = QualityClean
+	}
+	s.userReady = true
+	s.userNoted = true
+	s.mu.Unlock()
+}
+
+// OnReplyStarted copies a real user WAV and starts transcription. It does not
+// wait on the network. Memory off returns before Transcribe. An empty WAV does
+// not call Transcribe; NoteHeard already holds the user line.
 func (s *Sink) OnReplyStarted(audioWAV []byte, _ string) {
 	cfg := s.cfg()
 	if !cfg.MemoryOn {
 		return
 	}
+	if len(audioWAV) == 0 {
+		s.mu.Lock()
+		s.assistReady = false
+		s.written = false
+		s.hadAudio = false
+		if !s.userNoted {
+			s.userText = ""
+			s.userQ = QualityMissing
+			s.userReady = true
+		}
+		s.userNoted = false
+		s.mu.Unlock()
+		return
+	}
 	wav := append([]byte(nil), audioWAV...)
 	s.mu.Lock()
 	s.userReady = false
+	s.userNoted = false
 	s.assistReady = false
 	s.written = false
 	s.hadAudio = false

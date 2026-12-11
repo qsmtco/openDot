@@ -5,6 +5,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +91,90 @@ func (c *Client) Chat(ctx context.Context, model string, msgs []Message, tools [
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		Choices []struct {
+			Message struct {
+				Role      string `json:"role"`
+				Content   any    `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments any    `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := c.post(ctx, c.endpoint(), payload, &parsed); err != nil {
+		return Message{}, err
+	}
+	if len(parsed.Choices) == 0 {
+		return Message{}, errors.New("llm: empty completion")
+	}
+	msg := parsed.Choices[0].Message
+	out := Message{Role: msg.Role, Content: contentString(msg.Content)}
+	for _, tc := range msg.ToolCalls {
+		args := ""
+		switch v := tc.Function.Arguments.(type) {
+		case string:
+			args = v
+		default:
+			b, _ := json.Marshal(v)
+			args = string(b)
+		}
+		if tc.Function.Name == "" {
+			return Message{}, errors.New("llm: tool call is missing a name")
+		}
+		out.Calls = append(out.Calls, Call{ID: tc.ID, Name: tc.Function.Name, Args: args})
+	}
+	return out, nil
+}
+
+// Hear posts one non-streaming completion whose user turn is a WAV plus a
+// short instruction. The model returns text and may call tools. It does not
+// return audio: modalities and the audio-output block are not sent.
+// Content is the model's message text. Calls are the tool calls. Those are
+// different fields. The caller must not treat Content as both the heard line
+// and the spoken answer.
+func (c *Client) Hear(ctx context.Context, model, system string, history []Message, wav []byte, tools []Tool) (Message, error) {
+	if strings.TrimSpace(c.Token) == "" {
+		return Message{}, errors.New("llm: no token")
+	}
+	if strings.TrimSpace(model) == "" {
+		return Message{}, errors.New("llm: no model")
+	}
+	if strings.Contains(model, ":online") {
+		return Message{}, errors.New("llm: the model slug must not include :online")
+	}
+	msgs := make([]any, 0, 2+len(history))
+	if strings.TrimSpace(system) != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": system})
+	}
+	msgs = append(msgs, encode(history)...)
+	msgs = append(msgs, map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]string{
+				"type": "text",
+				"text": "Listen to the audio. Call a tool when the person asks for that action. Reply with a JSON object and nothing else: {\"heard\":\"what they said\",\"answer\":\"what to say when you do not call a tool\"}. heard is never the reply. When you call a tool, leave answer empty.",
+			},
+			map[string]any{
+				"type": "input_audio",
+				"input_audio": map[string]string{
+					"data":   base64.StdEncoding.EncodeToString(wav),
+					"format": "wav",
+				},
+			},
+		},
+	})
+	payload := map[string]any{
+		"model":    model,
+		"messages": msgs,
+	}
+	if len(tools) > 0 {
+		payload["tools"] = encodeTools(tools)
+	}
+	var parsed struct {
 		Choices []struct {
 			Message struct {
 				Role      string `json:"role"`

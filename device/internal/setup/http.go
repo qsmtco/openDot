@@ -512,11 +512,21 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 		next.Temperature = &n
 	}
 	next.WakeModel = f.Get("wakeModel")
-	next.TranscribeURL = f.Get("transcribeUrl")
-	next.TranscribeModel = f.Get("transcribeModel")
-	next.CleanupURL = f.Get("cleanupUrl")
-	next.CleanupModel = f.Get("cleanupModel")
-	next.CleanupOn = f.Get("cleanupOn") == "1"
+	if _, ok := f["transcribeUrl"]; ok {
+		next.TranscribeURL = f.Get("transcribeUrl")
+	}
+	if _, ok := f["transcribeModel"]; ok {
+		next.TranscribeModel = f.Get("transcribeModel")
+	}
+	if _, ok := f["cleanupUrl"]; ok {
+		next.CleanupURL = f.Get("cleanupUrl")
+	}
+	if _, ok := f["cleanupModel"]; ok {
+		next.CleanupModel = f.Get("cleanupModel")
+	}
+	if _, ok := f["cleanupOn"]; ok {
+		next.CleanupOn = f.Get("cleanupOn") == "1"
+	}
 	next.MemoryOn = f.Get("memoryOn") == "1"
 	if n, err := strconv.Atoi(f.Get("recentTurns")); err == nil {
 		if n < 10 {

@@ -1,6 +1,5 @@
-// Package runtime is the Version 2 tool loop. The text model calls tools.
-// The daemon validates them, confirms the ones that change something, and
-// returns words for the voice model to speak.
+// Package runtime is the Version 2 tool loop. One audio model hears the
+// person and calls tools. A separate speech model speaks the tool result.
 package runtime
 
 import (
@@ -13,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wilbowes/EchoMuse/internal/memory"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/v2/dav"
@@ -83,8 +81,9 @@ func (rt *Runtime) CancelPending() {
 	rt.mu.Unlock()
 }
 
-// Decide transcribes the turn, lets the text model call tools, and returns
-// the words to speak. An empty Say means the voice model's own audio should play.
+// Decide sends the WAV to the audio tool model. Heard is what the person
+// said. Say is the tool result, or the model's answer when it called nothing.
+// Those two strings are never the same field. Whisper is not called.
 func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error) {
 	cfg := rt.cfg()
 	rt.mu.Lock()
@@ -93,89 +92,121 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	interrupted := rt.interrupted
 	rt.interrupted = false
 	rt.mu.Unlock()
-	transcript := ""
-	if len(wav) > 0 && cfg.Token != "" {
-		text, err := memory.Transcribe(ctx, wav, cfg.TranscribeURL, cfg.TranscribeModel, cfg.Token)
-		if err != nil {
-			rt.logTool("transcribe", "failed", false)
-		} else if cfg.CleanupOn && text != "" {
-			text, _ = memory.Clean(ctx, text, cfg.CleanupURL, cfg.CleanupModel, cfg.Token)
-			transcript = text
-		} else {
-			transcript = text
-		}
-	}
 	client := rt.client(cfg)
 	if client == nil {
-		return turn.Decision{}, nil
+		return turn.Decision{}, errors.New("llm: no token")
 	}
-	tools := rt.visible(cfg)
-	msgs := rt.messages(cfg, transcript, interrupted)
-	var spoken string
-	var end bool
-	used := false
-	last := ""
+	model := strings.TrimSpace(cfg.V2.TextModel)
+	if model == "" {
+		model = opendotcfg.DefaultTextModel
+	}
+	var hist []llm.Message
+	if rt.History != nil {
+		for _, h := range rt.History() {
+			if h.Role == "user" || h.Role == "assistant" {
+				hist = append(hist, llm.Message{Role: h.Role, Content: h.Text})
+			}
+		}
+	}
+	msg, err := client.Hear(ctx, model, rt.hearingSystem(interrupted), hist, wav, rt.visible(cfg))
+	if err != nil {
+		return turn.Decision{}, err
+	}
+	heard, answer, ok := splitHeardAnswer(msg.Content)
+	if !ok && len(msg.Calls) == 0 {
+		answer = strings.TrimSpace(msg.Content)
+		heard = ""
+	}
 	secrets := cfg.Secrets()
-	for round := 0; round < 4; round++ {
-		msg, err := client.Chat(ctx, cfg.V2.TextModel, msgs, tools)
-		if err != nil {
-			if round == 0 && !used {
-				return turn.Decision{}, err
-			}
-			spoken = "That did not work."
-			break
-		}
-		if len(msg.Calls) == 0 {
-			spoken = strings.TrimSpace(msg.Content)
-			break
-		}
-		msgs = append(msgs, llm.Message{Role: "assistant", Content: msg.Content, Calls: msg.Calls})
-		stop := false
-		for _, call := range msg.Calls {
-			used = true
-			out, err := rt.exec(ctx, cfg, call)
-			if err != nil {
-				safe := redact.Apply(err.Error(), secrets)
-				rt.logTool(call.Name, safe, false)
-				last = safe
-				msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: safe})
-				continue
-			}
-			rt.logTool(call.Name, out.log, out.ok)
-			last = redact.Apply(out.text, secrets)
-			if out.exact != "" {
-				spoken = out.exact
-				end = out.end
-				stop = true
-				break
-			}
-			if out.end {
-				end = true
-				spoken = out.text
-				stop = true
-				break
-			}
-			msgs = append(msgs, llm.Message{Role: "tool", ToolID: call.ID, Content: last})
-		}
-		if stop {
-			break
-		}
+	if len(msg.Calls) == 0 {
+		return turn.Decision{Heard: heard, Say: speakable(answer, secrets)}, nil
 	}
-	if spoken == "" && used {
-		spoken = last
+	say, end := rt.speakCalls(ctx, cfg, msg.Calls, secrets)
+	if say == "" {
+		say = rt.pendingReadback()
 	}
-	if spoken == "" && rt.pendingReadback() != "" {
-		spoken = rt.pendingReadback()
+	say = speakable(say, secrets)
+	if strings.Contains(say, update.ReflashConfirm) {
+		say = update.ReflashConfirm
 	}
-	spoken = redact.Apply(spoken, secrets)
-	d := turn.Decision{Say: spoken, End: end}
+	d := turn.Decision{Heard: heard, Say: say, End: end}
 	rt.mu.Lock()
 	d.After = rt.after
 	rt.mu.Unlock()
-	if strings.Contains(spoken, update.ReflashConfirm) {
-		d.Say = update.ReflashConfirm
-	}
 	return d, nil
+}
+
+// speakCalls runs the tool calls and returns the words to speak. An exec
+// error is spoken as its redacted text. A call with exact or end stops the
+// list. The audio model is not asked to paraphrase the result.
+func (rt *Runtime) speakCalls(ctx context.Context, cfg opendotcfg.File, calls []llm.Call, secrets []string) (string, bool) {
+	var texts []string
+	for _, call := range calls {
+		out, err := rt.exec(ctx, cfg, call)
+		if err != nil {
+			safe := redact.Apply(err.Error(), secrets)
+			rt.logTool(call.Name, safe, false)
+			return safe, false
+		}
+		rt.logTool(call.Name, out.log, out.ok)
+		if out.exact != "" {
+			return out.exact, out.end
+		}
+		if out.end {
+			return out.text, true
+		}
+		if strings.TrimSpace(out.text) != "" {
+			texts = append(texts, out.text)
+		}
+	}
+	return strings.Join(texts, "\n"), false
+}
+
+func speakable(s string, secrets []string) string {
+	return stripSpokenURLs(redact.Apply(strings.TrimSpace(s), secrets))
+}
+
+func stripSpokenURLs(s string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(s, "\n") {
+		var keep []string
+		for _, w := range strings.Fields(line) {
+			if strings.HasPrefix(w, "http://") || strings.HasPrefix(w, "https://") {
+				continue
+			}
+			keep = append(keep, w)
+		}
+		if len(keep) == 0 {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strings.Join(keep, " "))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func splitHeardAnswer(content string) (heard, answer string, ok bool) {
+	raw := strings.TrimSpace(content)
+	raw = strings.TrimPrefix(raw, "```json")
+	raw = strings.TrimPrefix(raw, "```")
+	raw = strings.TrimSuffix(raw, "```")
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return "", "", false
+	}
+	var p struct {
+		Heard  string `json:"heard"`
+		Answer string `json:"answer"`
+	}
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return "", "", false
+	}
+	if strings.TrimSpace(p.Heard) == "" && strings.TrimSpace(p.Answer) == "" {
+		return "", "", false
+	}
+	return strings.TrimSpace(p.Heard), strings.TrimSpace(p.Answer), true
 }
 
 type outcome struct {
@@ -247,23 +278,62 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 }
 
 func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
-	names := []string{"confirm_action", "end_session", "self_update", "update_settings", "undo_settings", "memory_search", "memory_write", "web_search", "read_email", "search_email", "send_email", "search_contacts", "get_contact", "add_contact", "update_contact", "list_events", "create_event", "update_event", "delete_event", "set_reminder", "list_reminders", "cancel_reminder"}
+	out := []llm.Tool{
+		{Name: "confirm_action", Description: "Answer the pending yes or no. Do not call this in the same turn as the action.", Parameters: toolParams([]string{"yes"}, []string{"yes"})},
+		{Name: "end_session", Description: "End the conversation. line is a short goodbye.", Parameters: toolParams([]string{"line"}, nil)},
+		{Name: "self_update", Description: "Check for a program update and install a daemon update.", Parameters: toolParams(nil, nil)},
+		{Name: "update_settings", Description: "Change one device setting.", Parameters: toolParams([]string{"key", "value"}, []string{"key", "value"})},
+		{Name: "undo_settings", Description: "Undo the last settings change.", Parameters: toolParams(nil, nil)},
+		{Name: "memory_search", Description: "Search notes and long-term memory.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "memory_write", Description: "Save, replace, or delete a note. op is append, replace, or delete. target names the existing note for replace or delete.", Parameters: toolParams([]string{"op", "text", "target", "until"}, []string{"op", "text"})},
+		{Name: "web_search", Description: "Look up a current fact on the web. Use this when the person asks to search, look up, or check today's information.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "read_email", Description: "Read matching email.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "search_email", Description: "Search the mailbox.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "send_email", Description: "Send an email. The send waits for a later yes.", Parameters: toolParams([]string{"to", "subject", "body"}, []string{"to", "subject", "body"})},
+		{Name: "search_contacts", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
+		{Name: "get_contact", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
+		{Name: "add_contact", Description: "Add a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
+		{Name: "update_contact", Description: "Change a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
+		{Name: "list_events", Description: "List calendar events between start and end.", Parameters: toolParams([]string{"start", "end"}, nil)},
+		{Name: "create_event", Description: "Create a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title", "start"})},
+		{Name: "update_event", Description: "Change a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title"})},
+		{Name: "delete_event", Description: "Delete a calendar event. uid or title names it. Deleting waits for a later yes.", Parameters: toolParams([]string{"uid", "title"}, nil)},
+		{Name: "set_reminder", Description: "Set a reminder. when is when it should fire.", Parameters: toolParams([]string{"text", "when"}, []string{"text", "when"})},
+		{Name: "list_reminders", Description: "List reminders.", Parameters: toolParams(nil, nil)},
+		{Name: "cancel_reminder", Description: "Cancel a reminder by its text.", Parameters: toolParams([]string{"text"}, []string{"text"})},
+	}
 	if cfg.SMSReady() {
-		names = append(names, "send_sms")
+		out = append(out, llm.Tool{Name: "send_sms", Description: "Send a text message. Sending waits for a later yes.", Parameters: toolParams([]string{"to", "body"}, []string{"to", "body"})})
 	}
 	if cfg.VoIPReady() {
-		names = append(names, "make_call")
-	}
-	var out []llm.Tool
-	for _, n := range names {
-		out = append(out, llm.Tool{Name: n, Description: n, Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"},"yes":{"type":"string"},"line":{"type":"string"},"op":{"type":"string"},"target":{"type":"string"},"until":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"name":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"title":{"type":"string"},"uid":{"type":"string"},"when":{"type":"string"},"alarm_minutes":{"type":"string"}},"additionalProperties":false}`)})
+		out = append(out, llm.Tool{Name: "make_call", Description: "Place a phone call. Calling waits for a later yes.", Parameters: toolParams([]string{"to"}, []string{"to"})})
 	}
 	return out
 }
 
-func (rt *Runtime) messages(cfg opendotcfg.File, transcript string, interrupted bool) []llm.Message {
+func toolParams(props, required []string) json.RawMessage {
+	properties := map[string]any{}
+	for _, p := range props {
+		properties[p] = map[string]string{"type": "string"}
+	}
+	body := map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"additionalProperties": false,
+	}
+	if len(required) > 0 {
+		body["required"] = required
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+	}
+	return b
+}
+
+func (rt *Runtime) hearingSystem(interrupted bool) string {
 	var b strings.Builder
-	b.WriteString("You are the tool caller for a voice assistant. Call a tool only when the transcript asks for that action. If none is needed, reply with no tool. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not speak URLs; name the site only if the person asks where something came from.")
+	b.WriteString("You hear the person and call tools. The message content is a JSON object with heard and answer. heard is what they said. answer is what to say only when you do not call a tool. Never put the reply in heard. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not put URLs in answer.")
 	if rt.Mem != nil {
 		if core := rt.Mem.CoreText(); core != "" {
 			b.WriteString("\n\nCORE:\n")
@@ -279,19 +349,7 @@ func (rt *Runtime) messages(cfg opendotcfg.File, transcript string, interrupted 
 		b.WriteString(rt.pending.readback)
 	}
 	rt.mu.Unlock()
-	msgs := []llm.Message{{Role: "system", Content: b.String()}}
-	if rt.History != nil {
-		for _, h := range rt.History() {
-			if h.Role == "user" || h.Role == "assistant" {
-				msgs = append(msgs, llm.Message{Role: h.Role, Content: h.Text})
-			}
-		}
-	}
-	if strings.TrimSpace(transcript) == "" {
-		transcript = "(no transcript)"
-	}
-	msgs = append(msgs, llm.Message{Role: "user", Content: transcript})
-	return msgs
+	return b.String()
 }
 
 func (rt *Runtime) client(cfg opendotcfg.File) *llm.Client {

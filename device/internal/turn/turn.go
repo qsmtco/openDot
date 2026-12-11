@@ -46,6 +46,10 @@ type Assembler interface {
 type Sink interface {
 	OnReplyStarted(audioWAV []byte, replyTranscript string)
 	OnReplyFinished(replyTranscript string, hadAudio bool)
+	// NoteHeard records what the person said before playback. The tool loop
+	// calls it when the audio model returns a heard line. An empty WAV passed
+	// to OnReplyStarted must not replace this with a transcription.
+	NoteHeard(text string)
 }
 
 // Config is the provider and wake settings for one turn. Empty strings and a

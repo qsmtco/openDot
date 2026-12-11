@@ -262,6 +262,24 @@ func TestSinkDoesNotWaitForSTT(t *testing.T) {
 	}
 }
 
+func TestSinkSkipsTranscribeWithoutAudio(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("empty wav was transcribed")
+	}))
+	defer srv.Close()
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings {
+		return Settings{Token: "t", MemoryOn: true, TranscribeURL: srv.URL, TranscribeModel: "whisper"}
+	})
+	sink.NoteHeard("look up the shop")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("Open at nine.", true)
+	got := s.Turns()
+	if len(got) != 1 || got[0].User != "look up the shop" || got[0].Assistant != "Open at nine." {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestFactPattern(t *testing.T) {
 	f, ok := MatchFact("My name is Micah.", time.Unix(1, 0))
 	if !ok || f.Key != "name" || f.Value != "Micah" {
