@@ -1,0 +1,338 @@
+// Package llm calls OpenRouter for tool-calling, embeddings, and web search.
+// It never writes the API token into an error or a log line.
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/wilbowes/EchoMuse/internal/v2/redact"
+)
+
+const defaultChat = "https://openrouter.ai/api/v1/chat/completions"
+
+// Client is one OpenRouter key. Endpoint defaults to the chat-completions URL.
+type Client struct {
+	Endpoint string
+	Token    string
+	HTTP     *http.Client
+}
+
+// Tool is one function the text model may call.
+type Tool struct {
+	Name        string
+	Description string
+	Parameters  json.RawMessage
+}
+
+// Call is one tool call from the model.
+type Call struct {
+	ID   string
+	Name string
+	Args string
+}
+
+// Message is a chat message. ToolID is set on a tool result.
+type Message struct {
+	Role    string
+	Content string
+	Calls   []Call
+	ToolID  string
+	Name    string
+}
+
+// Citation is a url_citation annotation.
+type Citation struct {
+	URL   string
+	Title string
+}
+
+func (c *Client) http() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+func (c *Client) endpoint() string {
+	if c.Endpoint != "" {
+		return c.Endpoint
+	}
+	return defaultChat
+}
+
+// Chat posts one non-streaming completion. An HTTP 200 body with an error
+// object is returned as an error. The token is redacted from that error.
+func (c *Client) Chat(ctx context.Context, model string, msgs []Message, tools []Tool) (Message, error) {
+	if strings.TrimSpace(c.Token) == "" {
+		return Message{}, errors.New("llm: no token")
+	}
+	if strings.TrimSpace(model) == "" {
+		return Message{}, errors.New("llm: no model")
+	}
+	if strings.Contains(model, ":online") {
+		return Message{}, errors.New("llm: the model slug must not include :online")
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": encode(msgs),
+	}
+	if len(tools) > 0 {
+		payload["tools"] = encodeTools(tools)
+	}
+	var parsed struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Choices []struct {
+			Message struct {
+				Role      string `json:"role"`
+				Content   any    `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments any    `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := c.post(ctx, c.endpoint(), payload, &parsed); err != nil {
+		return Message{}, err
+	}
+	if len(parsed.Choices) == 0 {
+		return Message{}, errors.New("llm: empty completion")
+	}
+	msg := parsed.Choices[0].Message
+	out := Message{Role: msg.Role, Content: contentString(msg.Content)}
+	for _, tc := range msg.ToolCalls {
+		args := ""
+		switch v := tc.Function.Arguments.(type) {
+		case string:
+			args = v
+		default:
+			b, _ := json.Marshal(v)
+			args = string(b)
+		}
+		if tc.Function.Name == "" {
+			return Message{}, errors.New("llm: tool call is missing a name")
+		}
+		out.Calls = append(out.Calls, Call{ID: tc.ID, Name: tc.Function.Name, Args: args})
+	}
+	return out, nil
+}
+
+// Embed requests Titan (or the given model) vectors. Failure is returned so
+// the caller can keep the keyword leg.
+func (c *Client) Embed(ctx context.Context, model, text string) ([]float32, error) {
+	if strings.TrimSpace(c.Token) == "" {
+		return nil, errors.New("llm: no token")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("llm: empty embed text")
+	}
+	if model == "" {
+		model = "amazon/titan-embed-text-v2"
+	}
+	url := strings.TrimSuffix(c.endpoint(), "/chat/completions") + "/embeddings"
+	var parsed struct {
+		Data []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := c.post(ctx, url, map[string]any{"model": model, "input": text}, &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Data) == 0 || len(parsed.Data[0].Embedding) == 0 {
+		return nil, errors.New("llm: embedding response was empty")
+	}
+	return parsed.Data[0].Embedding, nil
+}
+
+// Web runs one search through the OpenRouter web plugin. The model slug is
+// not given an :online suffix. engine is auto, native, or exa.
+func (c *Client) Web(ctx context.Context, model, query, engine string, max int) (string, []Citation, error) {
+	if strings.TrimSpace(c.Token) == "" {
+		return "", nil, errors.New("llm: no token")
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", nil, errors.New("llm: empty search")
+	}
+	if strings.Contains(model, ":online") {
+		return "", nil, errors.New("llm: web search does not use the :online suffix")
+	}
+	switch engine {
+	case "", "auto", "native", "exa":
+	default:
+		return "", nil, fmt.Errorf("llm: web engine %q is not auto, native, or exa", engine)
+	}
+	if max <= 0 {
+		max = 5
+	}
+	if max > 10 {
+		max = 10
+	}
+	plugin := map[string]any{"id": "web", "max_results": max}
+	if engine == "native" || engine == "exa" {
+		plugin["engine"] = engine
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": []map[string]string{{"role": "user", "content": query}},
+		"plugins":  []any{plugin},
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content     any `json:"content"`
+				Annotations []struct {
+					Type  string `json:"type"`
+					URL   string `json:"url"`
+					Title string `json:"title"`
+					Cite  struct {
+						URL   string `json:"url"`
+						Title string `json:"title"`
+					} `json:"url_citation"`
+				} `json:"annotations"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := c.post(ctx, c.endpoint(), payload, &parsed); err != nil {
+		return "", nil, err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", nil, errors.New("llm: search returned nothing")
+	}
+	msg := parsed.Choices[0].Message
+	var cites []Citation
+	for _, a := range msg.Annotations {
+		u, title := a.URL, a.Title
+		if a.Cite.URL != "" {
+			u, title = a.Cite.URL, a.Cite.Title
+		}
+		if u == "" {
+			continue
+		}
+		cites = append(cites, Citation{URL: u, Title: title})
+	}
+	text := strings.TrimSpace(contentString(msg.Content))
+	if text == "" {
+		return "", cites, errors.New("llm: search returned no answer")
+	}
+	return text, cites, nil
+}
+
+func (c *Client) post(ctx context.Context, url string, payload any, dest any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return errors.New("llm: " + redact.Apply(err.Error(), []string{c.Token}))
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	snippet := string(body)
+	if len(snippet) > 240 {
+		snippet = snippet[:240]
+	}
+	snippet = redact.Apply(snippet, []string{c.Token})
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return errors.New("llm: bad token")
+		}
+		return fmt.Errorf("llm: http %d: %s", resp.StatusCode, snippet)
+	}
+	if err := json.Unmarshal(body, dest); err != nil {
+		return fmt.Errorf("llm: response: %s", snippet)
+	}
+	var env struct {
+		Error *struct {
+			Message string `json:"message"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) == nil && env.Error != nil && (env.Error.Message != "" || env.Error.Code != nil) {
+		return fmt.Errorf("llm: %s", redact.Apply(env.Error.Message, []string{c.Token}))
+	}
+	return nil
+}
+
+func encode(msgs []Message) []any {
+	out := make([]any, 0, len(msgs))
+	for _, m := range msgs {
+		item := map[string]any{"role": m.Role}
+		if m.Role == "tool" {
+			item["tool_call_id"] = m.ToolID
+			item["content"] = m.Content
+			out = append(out, item)
+			continue
+		}
+		item["content"] = m.Content
+		if len(m.Calls) > 0 {
+			var calls []any
+			for _, c := range m.Calls {
+				calls = append(calls, map[string]any{
+					"id":   c.ID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      c.Name,
+						"arguments": c.Args,
+					},
+				})
+			}
+			item["tool_calls"] = calls
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func encodeTools(tools []Tool) []any {
+	out := make([]any, 0, len(tools))
+	for _, t := range tools {
+		params := t.Parameters
+		if len(params) == 0 {
+			params = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		out = append(out, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  json.RawMessage(params),
+			},
+		})
+	}
+	return out
+}
+
+func contentString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case nil:
+		return ""
+	default:
+		b, _ := json.Marshal(t)
+		return string(b)
+	}
+}

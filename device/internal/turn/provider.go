@@ -72,6 +72,42 @@ func exchange(ctx context.Context, cfg Config, cx Context, wav []byte) (*decoder
 		Messages:    messages(cx, wav),
 		Temperature: cfg.Temperature,
 	}
+	return postJSON(ctx, cfg, payload)
+}
+
+// exchangeSay asks the voice model to speak text exactly. It is how a tool
+// result is voiced. The token is redacted from any logged error, same as exchange.
+func exchangeSay(ctx context.Context, cfg Config, text string) (*decoder, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("turn: nothing to say")
+	}
+	if cfg.Token == "" {
+		return nil, errNoToken
+	}
+	voice := cfg.Voice
+	if voice == "" {
+		voice = DefaultVoice
+	}
+	payload := requestBody{
+		Model:      cfg.Model,
+		Modalities: []string{"text", "audio"},
+		Audio:      map[string]string{"voice": voice, "format": "pcm16"},
+		Stream:     true,
+		Messages: []chatMessage{
+			{Role: "system", Content: "Say the user message exactly. Add nothing."},
+			{Role: "user", Content: text},
+		},
+		Temperature: cfg.Temperature,
+	}
+	return postJSON(ctx, cfg, payload)
+}
+
+func postJSON(ctx context.Context, cfg Config, payload requestBody) (*decoder, error) {
+	if strings.HasPrefix(strings.ToLower(cfg.Endpoint), "https://") {
+		if err := clock.EnsureSynced(ctx, cfg.Endpoint); err != nil {
+			logf("turn: clock sync before tls failed: %v", err)
+		}
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err

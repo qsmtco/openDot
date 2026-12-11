@@ -1,0 +1,251 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
+	"github.com/wilbowes/EchoMuse/internal/v2/dav"
+	"github.com/wilbowes/EchoMuse/internal/v2/llm"
+	"github.com/wilbowes/EchoMuse/internal/v2/mem"
+)
+
+func TestConfirmBeforeSendAndPhoneHidden(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-runtime-token-value"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	step := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		text := string(body)
+		if strings.Contains(text, "send_sms") || strings.Contains(text, "make_call") {
+			t.Fatal("phone tools were offered")
+		}
+		if strings.Contains(text, cfg.Token) {
+			t.Fatal("token in request body")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		step++
+		if step == 1 {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"send_email","arguments":{"to":"ada@example.com","subject":"Shop","body":"Closing at six"}}}]}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ignored"}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		MailSend: func(context.Context, string, string, string) error {
+			sent++
+			return nil
+		},
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != 0 || !strings.Contains(d.Say, "ada@example.com") || !strings.Contains(d.Say, "Closing at six") {
+		t.Fatalf("sent=%d say=%q", sent, d.Say)
+	}
+	logb, _ := os.ReadFile(rt.LogPath)
+	if strings.Contains(string(logb), cfg.Token) {
+		t.Fatal("token logged")
+	}
+	rt.mu.Lock()
+	rt.thisTurn = true
+	rt.mu.Unlock()
+	if _, err := rt.confirm(context.Background(), "yes"); err == nil || sent != 0 {
+		t.Fatalf("same turn confirmed: %v sent=%d", err, sent)
+	}
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	yes, err := rt.confirm(context.Background(), "yes")
+	if err != nil || sent != 1 || yes.exact != "Sent." {
+		t.Fatalf("confirmed %+v %v sent=%d", yes, err, sent)
+	}
+	rt.CancelPending()
+	if rt.pendingReadback() != "" {
+		t.Fatal("pending remained")
+	}
+}
+
+func TestSettingsSecretsAlertsAndDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, AlertsPath: filepath.Join(dir, "alerts.json"), LogPath: filepath.Join(dir, "tool.log")}
+	if _, err := rt.updateSettings(cfg, "wifi_password", "super-secret-password"); err == nil {
+		t.Fatal("wifi")
+	}
+	if _, err := rt.updateSettings(cfg, "token", "sk-or-v1-other-value"); err == nil {
+		t.Fatal("token")
+	}
+	out, err := rt.updateSettings(cfg, "volume", "30")
+	if err != nil || !strings.Contains(out.exact, "30") {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if opendotcfg.Read(cfgPath).Volume != 30 {
+		t.Fatal("volume not saved")
+	}
+	if _, err := os.Stat(cfgPath + ".bak"); err != nil {
+		t.Fatal("no backup")
+	}
+	rt.noteAlert("lunch", "Lunch with Shawn", time.Now().Add(-time.Minute))
+	if got := rt.DueAlerts(time.Now()); len(got) != 1 || got[0] != "Lunch with Shawn" {
+		t.Fatal(got)
+	}
+	if again := rt.DueAlerts(time.Now()); len(again) != 0 {
+		t.Fatal(again)
+	}
+	rt.Contacts = func(context.Context, string) ([]dav.Person, error) {
+		return []dav.Person{{Name: "Shawn Pettigrove"}, {Name: "Shawn at the shop"}}, nil
+	}
+	amb, err := rt.searchContacts(context.Background(), "Shawn")
+	if err != nil || !strings.Contains(amb.exact, "or") {
+		t.Fatalf("%+v %v", amb, err)
+	}
+	off, err := rt.updateSettings(opendotcfg.Read(cfgPath), "auto_update", "off")
+	if err != nil || !strings.Contains(off.exact, "Turn") {
+		t.Fatal(err, off)
+	}
+	if opendotcfg.Read(cfgPath).V2.AutoUpdate {
+		// still on until confirm
+	} else {
+		t.Fatal("auto update turned off without a yes")
+	}
+}
+
+func TestRetryDelayAndSecretToolError(t *testing.T) {
+	if retryDelay(true, 6*24*time.Hour) != 15*time.Minute {
+		t.Fatal("failed check waited a week")
+	}
+	if retryDelay(false, 6*24*time.Hour) != 6*24*time.Hour {
+		t.Fatal("healthy check was shortened")
+	}
+	if retryDelay(false, 0) != time.Second {
+		t.Fatal("zero wait")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	const token = "sk-or-v1-mailbox-secret"
+	cfg := opendotcfg.Defaults()
+	cfg.Token = token
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var second string
+	step := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		step++
+		if step == 2 {
+			second = string(body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if step == 1 {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"tool_calls":[{"id":"1","type":"function","function":{"name":"search_email","arguments":{"query":"lease"}}}]}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"I couldn't reach it."}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		MailSearch: func(context.Context, string) ([]string, error) {
+			return nil, errors.New("mailbox down " + token)
+		},
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step != 1 {
+		t.Fatal("the mailbox error was sent back to the model")
+	}
+	if d.Say != "I could not reach the mailbox." || strings.Contains(d.Say, token) || strings.Contains(second, token) {
+		t.Fatal("secret reached the model or the spoken line")
+	}
+	logb, _ := os.ReadFile(rt.LogPath)
+	if strings.Contains(string(logb), token) {
+		t.Fatal("secret logged")
+	}
+}
+
+func TestToolList(t *testing.T) {
+	rt := &Runtime{}
+	cfg := opendotcfg.Defaults()
+	for _, tool := range rt.visible(cfg) {
+		if tool.Name == "send_sms" || tool.Name == "make_call" {
+			t.Fatal("hidden")
+		}
+	}
+	cfg.V2.SMSEnabled = true
+	cfg.V2.SMSTested = true
+	cfg.V2.SMSProvider = "twilio"
+	cfg.V2.SMSAccount = "AC123456"
+	cfg.V2.SMSToken = "secret-token-value"
+	cfg.V2.SMSFrom = "+15551212"
+	found := false
+	for _, tool := range rt.visible(cfg) {
+		if tool.Name == "send_sms" {
+			found = true
+		}
+		if tool.Name == "make_call" {
+			t.Fatal("voip")
+		}
+	}
+	if !found {
+		t.Fatal("sms hidden while ready")
+	}
+}
+
+func TestMemoryDeleteNeedsAYes(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{Mem: st}
+	out, err := rt.memoryWrite("delete", "", "gate", "")
+	if err != nil || !strings.Contains(out.exact, "gate code") {
+		t.Fatalf("%+v %v", out, err)
+	}
+	found, _ := st.Find("gate")
+	if len(found) != 1 {
+		t.Fatal("deleted before confirm")
+	}
+	text, err := rt.pending.run(context.Background())
+	if err != nil || text != "Forgotten." {
+		t.Fatal(text, err)
+	}
+	found, _ = st.Find("gate")
+	if len(found) != 0 {
+		t.Fatal("still there")
+	}
+}

@@ -16,6 +16,9 @@ type Settings struct {
 	TranscribeModel string
 	CleanupURL      string
 	CleanupModel    string
+	// Streamlined skips the rolling summary and the old fact extractor.
+	// Version 2 memory_write is the only write path when this is set.
+	Streamlined bool
 }
 
 // Sink implements turn.Sink. OnReplyStarted returns before transcription finishes.
@@ -89,7 +92,7 @@ func (s *Sink) finishUser(text string, q Quality, cfg Settings, viaWorker bool) 
 	if viaWorker && q == QualityRaw && cfg.CleanupOn && text != "" {
 		text, q = Clean(context.Background(), text, cfg.CleanupURL, cfg.CleanupModel, cfg.Token)
 	}
-	if q == QualityClean {
+	if q == QualityClean && !cfg.Streamlined {
 		if f, ok := MatchFact(text, time.Now()); ok {
 			s.st.mu.Lock()
 			s.st.putFact(f)
@@ -172,7 +175,7 @@ func (s *Sink) write(user string, uq Quality, assistant string, had bool) {
 		log.Printf("[memory] append: %v", err)
 		return
 	}
-	if s.st.SummaryDue() {
+	if s.cfg != nil && !s.cfg().Streamlined && s.st.SummaryDue() {
 		select {
 		case s.sumCh <- struct{}{}:
 		default:

@@ -548,6 +548,16 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 			a.SetVolume(n)
 		}
 	}
+	if f.Get("v2") == "1" {
+		if err := applyV2(&next, f); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := testTwilio(r.Context(), &next); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	if err := opendotcfg.Save(a.Paths.Config, next); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

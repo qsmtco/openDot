@@ -44,6 +44,10 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/server"
 	"github.com/wilbowes/EchoMuse/internal/setup"
 	"github.com/wilbowes/EchoMuse/internal/turn"
+	"github.com/wilbowes/EchoMuse/internal/v2/mem"
+	"github.com/wilbowes/EchoMuse/internal/v2/remind"
+	"github.com/wilbowes/EchoMuse/internal/v2/runtime"
+	"github.com/wilbowes/EchoMuse/internal/v2/update"
 	"github.com/wilbowes/EchoMuse/internal/wakeword"
 	"github.com/wilbowes/EchoMuse/internal/wakeword/shadow"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
@@ -241,6 +245,7 @@ func main() {
 				Token: f.Token, MemoryOn: f.MemoryOn, CleanupOn: f.CleanupOn,
 				TranscribeURL: f.TranscribeURL, TranscribeModel: f.TranscribeModel,
 				CleanupURL: f.CleanupURL, CleanupModel: f.CleanupModel,
+				Streamlined: true,
 			}
 		})
 		setup.Bind(s.SetVolume, st)
@@ -303,8 +308,59 @@ func main() {
 	// device and posts to the configured endpoint. Memory and the settings
 	// page are not linked here: an empty config takes the voice defaults,
 	// and a present /data/opendot/config.json is read by opendotcfg.Current.
+	v2mem := &mem.Store{Dir: "/data/opendot/memory", CorePath: "/data/opendot/CORE.md"}
+	_ = mem.Migrate("/data/opendot/CORE.md", "/data/opendot/memory", "/data/opendot/memory.json", "/data/opendot/notes.md", "/data/opendot/memory.md", time.Now())
+	asm = v2asm{inner: asm, core: v2mem.CoreText}
+	up := &update.Client{
+		Paths:   update.DevicePaths(),
+		Current: func() string { return client.Version },
+		Restart: func(string) { _ = syscall.Kill(os.Getpid(), syscall.SIGTERM) },
+		Reboot:  func() error { return syscall.Kill(1, syscall.SIGTERM) },
+		Runner:  update.DefaultRunner,
+		Log:     func(line string) { log.Printf("%s", line) },
+	}
+	rt := &runtime.Runtime{
+		ConfigPath: opendotcfg.Path,
+		Mem:        v2mem,
+		Updates:    up,
+		Remind:     &remind.Book{Path: "/data/opendot/reminders.json"},
+		AlertsPath: "/data/opendot/dot-alerts.json",
+		LogPath:    "/data/opendot/tool.log",
+		History: func() []turn.Turn {
+			if st == nil {
+				return nil
+			}
+			var hist []turn.Turn
+			for _, ex := range st.Turns() {
+				hist = append(hist, turn.Turn{Role: "user", Text: ex.User}, turn.Turn{Role: "assistant", Text: ex.Assistant})
+			}
+			if len(hist) > 32 {
+				hist = hist[len(hist)-32:]
+			}
+			return hist
+		},
+		Volume: func(n int) { s.SetVolume(n) },
+	}
+	wireTools(rt)
 	if microphone != nil {
-		go turn.Run(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, asm, sink)
+		f := opendotcfg.Read(opendotcfg.Path)
+		go turn.RunHooks(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, asm, sink, turn.Hooks{
+			Decide: rt,
+			Follow: turn.FollowCfg{
+				Enabled:  true,
+				Timeout:  f.FollowTimeout(),
+				MaxAge:   f.SessionMaxAge(),
+				MaxTurns: f.SessionTurnCap(),
+				Live: func() (time.Duration, time.Duration, int) {
+					cur := opendotcfg.Read(opendotcfg.Path)
+					return cur.FollowTimeout(), cur.SessionMaxAge(), cur.SessionTurnCap()
+				},
+			},
+			Announce: func() string { return up.TakeAnnounce() },
+			OnClose:  func(string) { rt.CancelPending() },
+			OnBarge:  rt.MarkInterrupted,
+		})
+		rt.Start(ctx, func() bool { return true }, stationIPv4)
 	} else {
 		go func() {
 			t := time.NewTicker(200 * time.Millisecond)
@@ -336,7 +392,7 @@ func main() {
 			announcer.Trigger("action-button-hold")
 		case announce.DotActionStartTurn:
 			s.CancelVolumeDisplay()
-			turn.Trigger(ctx)
+			turn.Action(ctx)
 		}
 	})
 	if err != nil {
