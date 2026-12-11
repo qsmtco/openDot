@@ -46,7 +46,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/v2/mem"
 	"github.com/wilbowes/EchoMuse/internal/v2/remind"
-	"github.com/wilbowes/EchoMuse/internal/v2/runtime"
+	v2runtime "github.com/wilbowes/EchoMuse/internal/v2/runtime"
 	"github.com/wilbowes/EchoMuse/internal/v2/update"
 	"github.com/wilbowes/EchoMuse/internal/wakeword"
 	"github.com/wilbowes/EchoMuse/internal/wakeword/shadow"
@@ -319,7 +319,7 @@ func main() {
 		Runner:  update.DefaultRunner,
 		Log:     func(line string) { log.Printf("%s", line) },
 	}
-	rt := &runtime.Runtime{
+	rt := &v2runtime.Runtime{
 		ConfigPath: opendotcfg.Path,
 		Mem:        v2mem,
 		Updates:    up,

@@ -180,7 +180,7 @@ func deleteEvent(ctx context.Context, uid string) error {
 	if err != nil {
 		return err
 	}
-	return c.DelEvent(ctx, uid)
+	return c.DeleteEvent(ctx, uid)
 }
 
 func writeJSON(path string, v any) error {
