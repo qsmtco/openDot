@@ -505,19 +505,16 @@ footer{
 <form method="post" action="/settings">
   <section class="card">
     <h2>Provider &amp; Voice</h2>
-    <p>Configure your OpenRouter (or compatible) audio model and voice persona.</p>
+    <p>The speech model speaks finished text. The audio tool model, which hears you and calls tools, is in the Version 2 card.</p>
     {{if .ModelWarn}}<p class="warn">{{.ModelWarn}}</p>{{end}}
-    {{if .TranscribeWarn}}<p class="warn">{{.TranscribeWarn}}</p>{{end}}
     <label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
-    <label>Model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
+    <label>Speech model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
     <datalist id="models">{{range .Models}}<option value="{{.}}">{{end}}</datalist>
     <label>API token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{else}}sk-or-v1-...{{end}}" autocomplete="off"></label>
     <div class="grid-2">
       <label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
       <label>Temperature<input name="temperature" value="{{.Temp}}" placeholder="Default"></label>
     </div>
-    <label>System prompt<textarea name="system">{{.Cfg.System}}</textarea></label>
-    <button class="btn-secondary" type="submit" name="reset_system" value="1">Reset default prompt</button>
   </section>
 
   <section class="card">
@@ -537,15 +534,7 @@ footer{
     <div class="stats">{{.MemBytes}} bytes · {{.MemTurns}} turns stored</div>
 
     <details>
-      <summary>Advanced transcription &amp; memory tuning</summary>
-      <label>Transcribe URL<input name="transcribeUrl" value="{{.Cfg.TranscribeURL}}"></label>
-      <label>Transcribe model<input name="transcribeModel" value="{{.Cfg.TranscribeModel}}"></label>
-      <label>Cleanup URL<input name="cleanupUrl" value="{{.Cfg.CleanupURL}}"></label>
-      <label>Cleanup model<input name="cleanupModel" value="{{.Cfg.CleanupModel}}"></label>
-      <label class="check">
-        <input type="checkbox" name="cleanupOn" value="1" {{if .Cfg.CleanupOn}}checked{{end}}>
-        <span>Clean up filler words in transcripts</span>
-      </label>
+      <summary>Memory tuning</summary>
       <div class="grid-2">
         <label>Recent turns (10–20)<input name="recentTurns" type="number" min="10" max="20" value="{{.Cfg.RecentTurns}}"></label>
         <label>Summary every (5–30)<input name="summaryEvery" type="number" min="5" max="30" value="{{.Cfg.SummaryEvery}}"></label>
@@ -561,7 +550,10 @@ footer{
     <p>Program updates install on their own. A system reflash still waits for a spoken yes.</p>
     <label class="check"><input type="checkbox" name="autoUpdate" value="1" {{if .Cfg.V2.AutoUpdate}}checked{{end}}><span>Automatic program updates</span></label>
     <div class="grid-2">
-      <label>Text model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
+      <label>Audio tool model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
+    </div>
+    <p class="hint">Default when unset: google/gemini-3.7-flash. Second trial: meta/muse-ember-1.1:free.</p>
+    <div class="grid-2">
       <label>Timezone<input name="timezone" value="{{.Cfg.V2.Timezone}}" placeholder="Local"></label>
     </div>
     <div class="grid-2">

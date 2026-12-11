@@ -11,6 +11,9 @@ import (
 // respond plays either the voice model's audio or the tool loop's text.
 // A nil Decider is the original one-request path.
 func (s *session) respond(cfg Config, wav []byte) bool {
+	// Drop a heard line that never reached playback, so the next reply
+	// cannot store the previous person's words.
+	s.noteHeard("")
 	if s.hooks.Announce != nil {
 		if ann := s.hooks.Announce(); ann != "" {
 			_ = s.playText(cfg, ann)
@@ -31,71 +34,43 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 		}
 		return false
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	s.playCancel.Store(&cancel)
-	defer func() {
-		cancel()
-		s.playCancel.Store(nil)
-	}()
-	type voice struct {
-		src *decoder
-		err error
-	}
-	ch := make(chan voice, 1)
-	go func() {
-		src, err := exchange(ctx, cfg, contextFor(cfg, s.asm), wav)
-		ch <- voice{src, err}
-	}()
-	d, err := s.hooks.Decide.Decide(ctx, wav)
+	d, err := s.hooks.Decide.Decide(s.ctx, wav)
 	if s.endReq.Load() {
-		cancel()
-		vr := <-ch
-		if vr.src != nil {
-			vr.src.Close()
-		}
 		return true
 	}
 	if err != nil {
 		logf("turn: tools: %v", err)
-		d = Decision{}
-	}
-	if d.Say != "" || d.End {
-		cancel()
-		vr := <-ch
-		if vr.src != nil {
-			vr.src.Close()
-		}
+		s.errorLED()
 		s.markSpeaking()
-		spoke := d.Say == ""
-		if d.Say != "" {
-			if err := s.playText(cfg, d.Say); err != nil && !s.endReq.Load() {
-				logf("turn: say: %v", err)
-				s.errorLED()
-			} else if err == nil {
-				spoke = true
-			}
-		}
-		if d.After != nil && spoke && !s.endReq.Load() {
-			d.After()
-		}
-		return d.End
-	}
-	s.markSpeaking()
-	vr := <-ch
-	if vr.err != nil || vr.src == nil {
-		if vr.err != nil && !errors.Is(vr.err, errBadToken) && !s.endReq.Load() {
-			logf("turn: %v", vr.err)
-		}
-		if !s.endReq.Load() {
-			s.errorLED()
-		}
 		return false
 	}
-	if _, err := Play(s.spk, s.sink, s.ring, &s.playing, wav, vr.src); err != nil && !s.endReq.Load() {
-		logf("turn: playback: %v", err)
-		s.errorLED()
+	if d.Heard != "" {
+		s.noteHeard(d.Heard)
 	}
-	return false
+	s.markSpeaking()
+	if s.endReq.Load() {
+		return true
+	}
+	spoke := false
+	if d.Say != "" {
+		if err := s.playText(cfg, d.Say); err != nil && !s.endReq.Load() {
+			logf("turn: say: %v", err)
+			s.errorLED()
+		} else if err == nil {
+			spoke = true
+		}
+	}
+	if d.After != nil && spoke && !s.endReq.Load() {
+		d.After()
+	}
+	return d.End
+}
+
+func (s *session) noteHeard(text string) {
+	if s.sink == nil {
+		return
+	}
+	s.sink.NoteHeard(text)
 }
 
 func (s *session) markSpeaking() {

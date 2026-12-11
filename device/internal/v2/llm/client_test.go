@@ -108,6 +108,42 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (r roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
 
+func TestHearSendsAudioAndTools(t *testing.T) {
+	const token = "sk-or-v1-hear-token-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), token) {
+			t.Fatal("token in body")
+		}
+		if strings.Contains(string(body), ":online") || strings.Contains(string(body), "modalities") {
+			t.Fatalf("old voice fields in %s", body)
+		}
+		var req map[string]any
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
+		}
+		tools, _ := req["tools"].([]any)
+		if len(tools) != 1 {
+			t.Fatalf("tools %#v", req["tools"])
+		}
+		raw, _ := json.Marshal(req["messages"])
+		if !strings.Contains(string(raw), `"format":"wav"`) || !strings.Contains(string(raw), "input_audio") {
+			t.Fatalf("audio %s", raw)
+		}
+		if !strings.Contains(string(raw), "heard") || !strings.Contains(string(raw), "answer") {
+			t.Fatal("heard/answer prompt missing")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":{"message":"bad `+token+`"}}`)
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, Token: token, HTTP: srv.Client()}
+	_, err := c.Hear(context.Background(), "google/gemini-3.7-flash", "sys", nil, []byte("RIFFwav"), []Tool{{Name: "web_search", Description: "search", Parameters: []byte(`{"type":"object"}`)}})
+	if err == nil || strings.Contains(err.Error(), token) {
+		t.Fatal(err)
+	}
+}
+
 func TestEmbed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/embeddings") && !strings.Contains(r.URL.String(), "embeddings") {
