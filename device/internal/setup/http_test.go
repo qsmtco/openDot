@@ -28,7 +28,6 @@ func testApp(t *testing.T) (*App, string) {
 		MAC:            filepath.Join(dir, "address"),
 	}
 	a := New(p, nil, nil)
-	a.allowFetch = false
 	a.scanFn = func() ([]wifi.Network, error) {
 		return []wifi.Network{{SSID: "Cafe", SSIDHex: "43616665", Signal: -40}}, nil
 	}
@@ -175,7 +174,6 @@ func TestPINRoundTripAndTokenHidden(t *testing.T) {
 
 	// A second server on the same file has the hash and no session.
 	b := New(a.Paths, nil, nil)
-	b.allowFetch = false
 	b.scanFn = a.scanFn
 	s2 := httptest.NewServer(b.Handler())
 	defer s2.Close()
@@ -559,6 +557,53 @@ func TestSettingsPageReflectsMDNSClaimAndYieldAndSpeakIPAuth(t *testing.T) {
 	}
 	if strings.Contains(yieldedHTML, "opendot.local") {
 		t.Fatalf("yielded settings page must NEVER show opendot.local:\n%s", yieldedHTML)
+	}
+}
+
+func TestSpeechModelAcceptsAnyID(t *testing.T) {
+	a, _ := testApp(t)
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	res, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{
+		"pin": {"1234"}, "pin2": {"1234"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	c := res.Cookies()
+	if len(c) == 0 {
+		t.Fatal("no session")
+	}
+	const model = "fish-audio/s3-pro:free"
+	body := "endpoint=" + opendotcfg.Defaults().Endpoint + "&model=" + model + "&memoryOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_coco&v2=1&textModel=google/gemini-3.7-flash"
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(c[0])
+	res, err = noFollow().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if got := opendotcfg.Read(a.Paths.Config).Model; got != model {
+		t.Fatalf("model %q", got)
+	}
+	req, _ = http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	req.AddCookie(c[0])
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if !bytes.Contains(page, []byte("Only use text-to-speech models in this input box.")) {
+		t.Fatal("warning missing")
+	}
+	if bytes.Contains(page, []byte("not in the audio list")) {
+		t.Fatal("audio list check still shown")
+	}
+	if !bytes.Contains(page, []byte(`value="`+model+`"`)) {
+		t.Fatal("typed model was not kept")
 	}
 }
 
