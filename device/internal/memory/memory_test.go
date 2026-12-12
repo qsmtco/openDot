@@ -280,6 +280,113 @@ func TestSinkSkipsTranscribeWithoutAudio(t *testing.T) {
 	}
 }
 
+func TestAnswerTextReplacesEmptySpeechTranscript(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	sink.NoteHeard("look up the shop")
+	sink.NoteAnswer("The number is 555-0100.")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	got := s.Turns()
+	if len(got) != 1 || got[0].User != "look up the shop" || got[0].Assistant != "The number is 555-0100." {
+		t.Fatalf("%+v", got)
+	}
+	if got[0].AssistQ != QualityClean {
+		t.Fatalf("quality %s", got[0].AssistQ)
+	}
+}
+
+func TestFailedPlaybackDropsTheNotedAnswer(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	sink.NoteHeard("look up the shop")
+	sink.NoteAnswer("The number is 555-0100.")
+	sink.OnReplyFinished("", false)
+	sink.NoteHeard("next question")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	got := s.Turns()
+	if len(got) != 1 || got[0].User != "next question" || got[0].Assistant != "" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestEmptySpeechTranscriptIsNotTheAnswer(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	sink.NoteHeard("hello")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	got := s.Turns()
+	if len(got) != 1 || got[0].Assistant != "" || got[0].AssistQ != QualityMissing {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestTurnLeavingTheWindowIsNotedOnce(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	var notes []string
+	sink.OnLeave = func(user, assistant string) error {
+		notes = append(notes, TurnNote(user, assistant))
+		return nil
+	}
+	for i := 0; i < RecallTurns; i++ {
+		sink.NoteHeard("q" + string(rune('a'+i)))
+		sink.NoteAnswer("a" + string(rune('a'+i)))
+		sink.OnReplyStarted(nil, "")
+		sink.OnReplyFinished("", true)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("early notes %v", notes)
+	}
+	sink.NoteHeard("q-new")
+	sink.NoteAnswer("a-new")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	if len(notes) != 1 || !strings.Contains(notes[0], "qa") || !strings.Contains(notes[0], "aa") {
+		t.Fatalf("%v", notes)
+	}
+	if strings.Contains(notes[0], "\n") || strings.Contains(notes[0], " | ") {
+		t.Fatalf("note is not one week line: %q", notes[0])
+	}
+}
+
+func TestEmptyAnswerDoesNotLeaveANote(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	var notes int
+	sink.OnLeave = func(string, string) error {
+		notes++
+		return nil
+	}
+	for i := 0; i < RecallTurns; i++ {
+		sink.NoteHeard("only heard")
+		sink.OnReplyStarted(nil, "")
+		sink.OnReplyFinished("", true)
+	}
+	sink.NoteHeard("next")
+	sink.NoteAnswer("saved")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	if notes != 0 {
+		t.Fatalf("notes %d", notes)
+	}
+}
+
+func TestTurnNoteDropsPipesAndEmptyAnswers(t *testing.T) {
+	if TurnNote("heard", "") != "" {
+		t.Fatal("empty answer")
+	}
+	got := TurnNote("who | they", "555\n0100")
+	if strings.Contains(got, " | ") || strings.Contains(got, "\n") {
+		t.Fatalf("%q", got)
+	}
+	if !strings.Contains(got, "Heard: who / they") || !strings.Contains(got, "Answer: 555 0100") {
+		t.Fatalf("%q", got)
+	}
+}
+
 func TestFactPattern(t *testing.T) {
 	f, ok := MatchFact("My name is Micah.", time.Unix(1, 0))
 	if !ok || f.Key != "name" || f.Value != "Micah" {

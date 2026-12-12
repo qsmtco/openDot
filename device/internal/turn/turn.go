@@ -52,6 +52,9 @@ type Sink interface {
 	// calls it when the audio model returns a heard line. An empty WAV passed
 	// to OnReplyStarted must not replace this with a transcription.
 	NoteHeard(text string)
+	// NoteAnswer records the tool model's answer text. OnReplyFinished stores
+	// this text instead of the speech-audio transcript when it is set.
+	NoteAnswer(text string)
 }
 
 // Config is the provider and wake settings for one turn. Empty strings and a
