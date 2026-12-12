@@ -301,7 +301,7 @@ func main() {
 		}
 	}()
 	go clock.RunBootSync(ctx, func() string {
-		return opendotcfg.Current().Endpoint
+		return opendotcfg.Current().ToolEndpoint
 	})
 
 	// No controller and no data client. The voice loop captures on the

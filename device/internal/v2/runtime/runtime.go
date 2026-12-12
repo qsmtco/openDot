@@ -359,7 +359,7 @@ func (rt *Runtime) client(cfg opendotcfg.File) *llm.Client {
 	if cfg.Token == "" {
 		return nil
 	}
-	return &llm.Client{Token: cfg.Token, Endpoint: cfg.Endpoint}
+	return &llm.Client{Token: cfg.Token, Endpoint: strings.TrimSpace(cfg.ToolEndpoint)}
 }
 
 func (rt *Runtime) stage(readback string, run func(context.Context) (string, error), after func()) outcome {

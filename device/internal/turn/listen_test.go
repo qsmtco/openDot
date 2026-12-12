@@ -38,7 +38,7 @@ func TestNoRequestBeforeWake(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, chanMic{ch: ch}, &memSpeaker{}, nil, func() Config {
-			return Config{Token: "t", Endpoint: srv.URL, Model: "m"}
+			return Config{Token: "t", SpeechEndpoint: srv.URL, Model: "m"}
 		}, nil, nil)
 	}()
 	time.Sleep(30 * time.Millisecond)
@@ -72,7 +72,7 @@ func TestTriggerWhileMutedDoesNotPost(t *testing.T) {
 	defer cancel()
 	ch := make(chan []byte)
 	go Run(ctx, chanMic{ch: ch}, &memSpeaker{}, ring, func() Config {
-		return Config{Token: "t", Endpoint: srv.URL, Model: "m"}
+		return Config{Token: "t", SpeechEndpoint: srv.URL, Model: "m"}
 	}, nil, nil)
 	time.Sleep(20 * time.Millisecond)
 	Trigger(ctx)

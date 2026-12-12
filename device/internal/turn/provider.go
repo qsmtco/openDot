@@ -47,16 +47,17 @@ type requestBody struct {
 	Temperature *float64          `json:"temperature,omitempty"`
 }
 
-// exchange posts one streaming chat-completions request to cfg.Endpoint.
-// The caller has already applied defaults, so an empty endpoint never reaches
+// exchange posts one streaming speech request to cfg.SpeechEndpoint.
+// The caller has already applied defaults, so an empty address never reaches
 // here as a zero string unless applyDefaults was skipped. An empty token
-// returns errNoToken and does not dial.
+// returns errNoToken and does not dial. The audio tool request does not use
+// this function.
 func exchange(ctx context.Context, cfg Config, cx Context, wav []byte) (*decoder, error) {
 	if cfg.Token == "" {
 		return nil, errNoToken
 	}
-	if strings.HasPrefix(strings.ToLower(cfg.Endpoint), "https://") {
-		if err := clock.EnsureSynced(ctx, cfg.Endpoint); err != nil {
+	if strings.HasPrefix(strings.ToLower(cfg.SpeechEndpoint), "https://") {
+		if err := clock.EnsureSynced(ctx, cfg.SpeechEndpoint); err != nil {
 			logf("turn: clock sync before tls failed: %v", err)
 		}
 	}
@@ -75,8 +76,8 @@ func exchange(ctx context.Context, cfg Config, cx Context, wav []byte) (*decoder
 	return postJSON(ctx, cfg, payload)
 }
 
-// exchangeSay asks the voice model to speak text exactly. It is how a tool
-// result is voiced. The token is redacted from any logged error, same as exchange.
+// exchangeSay asks the speech model to speak text exactly. It posts only to
+// cfg.SpeechEndpoint. The token is redacted from any logged error, same as exchange.
 func exchangeSay(ctx context.Context, cfg Config, text string) (*decoder, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("turn: nothing to say")
@@ -103,8 +104,8 @@ func exchangeSay(ctx context.Context, cfg Config, text string) (*decoder, error)
 }
 
 func postJSON(ctx context.Context, cfg Config, payload requestBody) (*decoder, error) {
-	if strings.HasPrefix(strings.ToLower(cfg.Endpoint), "https://") {
-		if err := clock.EnsureSynced(ctx, cfg.Endpoint); err != nil {
+	if strings.HasPrefix(strings.ToLower(cfg.SpeechEndpoint), "https://") {
+		if err := clock.EnsureSynced(ctx, cfg.SpeechEndpoint); err != nil {
 			logf("turn: clock sync before tls failed: %v", err)
 		}
 	}
@@ -126,7 +127,7 @@ func postJSON(ctx context.Context, cfg Config, payload requestBody) (*decoder, e
 		}
 	}()
 
-	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, cfg.Endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, cfg.SpeechEndpoint, bytes.NewReader(raw))
 	if err != nil {
 		cancel()
 		return nil, err

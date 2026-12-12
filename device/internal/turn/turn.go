@@ -1,18 +1,20 @@
 // Package turn is the on-device voice loop: wake, capture, one streaming
-// audio request, and playback. OpenRouter is the default endpoint, filled in
-// when config leaves it empty. The call itself uses the endpoint from config.
+// audio request, and playback. The tool model and the speech model each
+// have an address. Empty addresses take the defaults in applyDefaults.
 package turn
 
 import "strings"
 
 const (
-	// DefaultEndpoint is the OpenRouter chat-completions URL. It is a default,
-	// not the URL the client dials when config names another host.
+	// DefaultEndpoint is the tool-model address: OpenRouter chat completions.
+	// It is a default, not the URL the client dials when config names another.
 	DefaultEndpoint = "https://openrouter.ai/api/v1/chat/completions"
-	DefaultModel    = "openai/gpt-audio"
-	DefaultVoice    = "alloy"
-	DefaultWake     = "hey_jarvis_v0.1"
-	DefaultWakeThr  = 0.5
+	// DefaultSpeechEndpoint is the speech-model address.
+	DefaultSpeechEndpoint = "https://openrouter.ai/api/v1/audio/speech"
+	DefaultModel          = "openai/gpt-audio"
+	DefaultVoice          = "alloy"
+	DefaultWake           = "hey_jarvis_v0.1"
+	DefaultWakeThr        = 0.5
 	// DefaultSystem matches the settings spec. Duplicated so this package
 	// does not import the settings HTTP server.
 	DefaultSystem = "You are a voice assistant on a small speaker. Be brief."
@@ -55,24 +57,28 @@ type Sink interface {
 // Config is the provider and wake settings for one turn. Empty strings and a
 // zero wake threshold take the defaults in applyDefaults. A nil Temperature
 // omits the field. An empty Token does not open a connection.
+// ToolEndpoint is the audio tool request. SpeechEndpoint is the speech poster.
 type Config struct {
-	Endpoint    string
-	Model       string
-	Token       string
-	Voice       string
-	System      string
-	Temperature *float64
-	WakeModel   string
-	WakeThr     float32
-	MemoryOn    bool
+	ToolEndpoint   string
+	SpeechEndpoint string
+	Model          string
+	Token          string
+	Voice          string
+	System         string
+	Temperature    *float64
+	WakeModel      string
+	WakeThr        float32
+	MemoryOn       bool
 }
 
-// applyDefaults fills empty fields. The endpoint used for the request is the
-// value returned here, which is DefaultEndpoint only when Config did not
-// name one.
+// applyDefaults fills empty fields. Each address stays as given when the
+// config named one. An empty address takes that model's default only.
 func applyDefaults(c Config) Config {
-	if c.Endpoint == "" {
-		c.Endpoint = DefaultEndpoint
+	if strings.TrimSpace(c.ToolEndpoint) == "" {
+		c.ToolEndpoint = DefaultEndpoint
+	}
+	if strings.TrimSpace(c.SpeechEndpoint) == "" {
+		c.SpeechEndpoint = DefaultSpeechEndpoint
 	}
 	if c.Model == "" {
 		c.Model = DefaultModel
