@@ -363,6 +363,50 @@ footer{
   font-size:13px;
   color:var(--muted);
 }
+.tab-pick{
+  position:absolute;
+  width:1px;
+  height:1px;
+  padding:0;
+  margin:-1px;
+  overflow:hidden;
+  clip:rect(0,0,0,0);
+  border:0;
+}
+.tabbar{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin:0 0 16px;
+}
+.tabbar label{
+  display:inline-flex;
+  align-items:center;
+  margin:0;
+  padding:8px 12px;
+  border-radius:999px;
+  border:1px solid var(--border);
+  background:var(--surface);
+  color:var(--navy);
+  font-size:13.5px;
+  font-weight:600;
+  cursor:pointer;
+}
+.tabs .tab-panel{display:none}
+#tab-address:checked ~ .tabbar label[for="tab-address"],
+#tab-voice:checked ~ .tabbar label[for="tab-voice"],
+#tab-tools:checked ~ .tabbar label[for="tab-tools"],
+#tab-accounts:checked ~ .tabbar label[for="tab-accounts"],
+#tab-system:checked ~ .tabbar label[for="tab-system"]{
+  background:var(--blue);
+  border-color:var(--blue);
+  color:#fff;
+}
+#tab-address:checked ~ .tab-panels #panel-address,
+#tab-voice:checked ~ .tab-panels #panel-voice,
+#tab-tools:checked ~ .tab-panels #panel-tools,
+#tab-accounts:checked ~ .tab-panels #panel-accounts,
+#tab-system:checked ~ .tab-panels #panel-system{display:block}
 </style>
 </head>
 <body>
@@ -472,6 +516,21 @@ footer{
 {{else}}
 {{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}
 
+<div class="tabs">
+<input class="tab-pick" type="radio" name="od-tab" id="tab-address" checked>
+<input class="tab-pick" type="radio" name="od-tab" id="tab-voice">
+<input class="tab-pick" type="radio" name="od-tab" id="tab-tools">
+<input class="tab-pick" type="radio" name="od-tab" id="tab-accounts">
+<input class="tab-pick" type="radio" name="od-tab" id="tab-system">
+<div class="tabbar" role="tablist">
+  <label for="tab-address" role="tab">Address</label>
+  <label for="tab-voice" role="tab">Voice</label>
+  <label for="tab-tools" role="tab">Tools</label>
+  <label for="tab-accounts" role="tab">Accounts</label>
+  <label for="tab-system" role="tab">System</label>
+</div>
+<div class="tab-panels">
+<div class="tab-panel" id="panel-address">
 <section class="card">
   <h2>Device Address</h2>
   <p>Reach this page from your home Wi-Fi using any address below, or have your Dot read its numeric IP out loud.</p>
@@ -501,8 +560,10 @@ footer{
   </form>
   <span class="hint">Tip: You can also hold the physical Action (•) button on top of your Dot for 2 seconds to hear its IP address.</span>
 </section>
+</div>
 
 <form method="post" action="/settings">
+<div class="tab-panel" id="panel-voice">
   <section class="card">
     <h2>Provider &amp; Voice</h2>
     <p>The speech model speaks finished text. The audio tool model, which hears you and calls tools, is in the Version 2 card.</p>
@@ -542,7 +603,9 @@ footer{
 
     <button type="submit">Save settings</button>
   </section>
+</div>
 
+<div class="tab-panel" id="panel-tools">
   <input type="hidden" name="v2" value="1">
   <section class="card">
     <h2>Version 2</h2>
@@ -580,6 +643,8 @@ footer{
     </div>
     <label>Snooze minutes<input name="reminderSnooze" type="number" min="1" max="60" value="{{.Cfg.V2.ReminderSnooze}}"></label>
   </section>
+</div>
+<div class="tab-panel" id="panel-accounts">
   <section class="card">
     <h2>Email, contacts, calendar</h2>
     <p>Use an app password. It is stored on this Dot and is not shown again.</p>
@@ -617,8 +682,10 @@ footer{
     <label>Public webhook<input name="webhookBase" value="{{.Cfg.V2.WebhookBase}}"></label>
     <button type="submit">Save settings</button>
   </section>
+</div>
 </form>
 
+<div class="tab-panel" id="panel-system">
 <section class="card">
   <h2>Wi-Fi Connection</h2>
   <p>Active address: <span class="mono">{{.IP}}</span></p>
@@ -660,6 +727,9 @@ footer{
     <button class="btn-danger" type="submit">Factory reset</button>
   </form>
 </section>
+</div>
+</div>
+</div>
 {{end}}
 </main>
 </body>

@@ -335,7 +335,13 @@ func TestLogoAndSharedThemeAcrossSetupAndSettings(t *testing.T) {
 	}
 	lanHTML, _ := io.ReadAll(lanRes.Body)
 	lanRes.Body.Close()
-	for _, want := range []string{`src="/static/logo.jpg"`, `--blue:#2a7af3`, `class="brand"`, `Provider &amp; Voice`} {
+	for _, want := range []string{
+		`src="/static/logo.jpg"`, `--blue:#2a7af3`, `class="brand"`, `Provider &amp; Voice`,
+		`for="tab-address"`, `for="tab-voice"`, `for="tab-tools"`, `for="tab-accounts"`, `for="tab-system"`,
+		`Device Address`, `Device &amp; Memory`, `Version 2`, `Email, contacts, calendar`,
+		`Texting and calling`, `Wi-Fi Connection`, `Memory Backup`, `Factory Reset`,
+		`name="model"`, `name="textModel"`, `name="webSearchEnabled"`,
+	} {
 		if !bytes.Contains(lanHTML, []byte(want)) {
 			t.Fatalf("settings page missing %q", want)
 		}
