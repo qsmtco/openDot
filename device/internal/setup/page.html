@@ -506,10 +506,9 @@ footer{
   <section class="card">
     <h2>Provider &amp; Voice</h2>
     <p>The speech model speaks finished text. The audio tool model, which hears you and calls tools, is in the Version 2 card.</p>
-    {{if .ModelWarn}}<p class="warn">{{.ModelWarn}}</p>{{end}}
     <label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
-    <label>Speech model<input name="model" list="models" value="{{.Cfg.Model}}"></label>
-    <datalist id="models">{{range .Models}}<option value="{{.}}">{{end}}</datalist>
+    <p class="hint">Only use text-to-speech models in this input box.</p>
+    <label>Speech model<input name="model" value="{{.Cfg.Model}}"></label>
     <label>API token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{else}}sk-or-v1-...{{end}}" autocomplete="off"></label>
     <div class="grid-2">
       <label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>

@@ -2,7 +2,6 @@ package setup
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/announce"
-	"github.com/wilbowes/EchoMuse/internal/clock"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
 	"golang.org/x/crypto/bcrypt"
@@ -81,12 +79,7 @@ var wakeModels = []string{
 	"hey_coco",
 }
 
-var fallbackModels = []string{"openai/gpt-audio", "openai/gpt-audio-mini"}
-
-const (
-	modelWarn      = "This model is not in the audio list. A text-only model will not speak."
-	transcribeWarn = "Transcription is sent to a different host. That host's terms apply to the audio."
-)
+const transcribeWarn = "Transcription is sent to a different host. That host's terms apply to the audio."
 
 // App is the settings and setup HTTP API.
 type App struct {
@@ -96,20 +89,16 @@ type App struct {
 	MDNS      func() MDNSInfo
 	SpeakIP   func() bool
 
-	mu        sync.Mutex
-	sessions  map[string]struct{}
-	scanAt    time.Time
-	scan      []wifi.Network
-	scanErr   string
-	models    []string
-	modelsAt  time.Time
-	modelWarn string
+	mu       sync.Mutex
+	sessions map[string]struct{}
+	scanAt   time.Time
+	scan     []wifi.Network
+	scanErr  string
 
 	writeStation func([]byte, string) error
 	scanFn       func() ([]wifi.Network, error)
 	now          func() time.Time
 	client       *http.Client
-	allowFetch   bool
 	handoffPause time.Duration
 	page         *template.Template
 }
@@ -127,12 +116,10 @@ func New(p Paths, mem Memory, vol func(int)) *App {
 		Mem:          mem,
 		SetVolume:    vol,
 		sessions:     map[string]struct{}{},
-		models:       append([]string(nil), fallbackModels...),
 		writeStation: wifi.WriteStationConf,
 		scanFn:       wifi.Scan,
 		now:          time.Now,
 		client:       http.DefaultClient,
-		allowFetch:   true,
 		page:         t,
 	}
 }
@@ -172,11 +159,9 @@ func (a *App) captive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
-	a.maybeRefreshModels()
 	cfg := opendotcfg.Read(a.Paths.Config)
 	view := a.baseView()
 	view.Cfg = cfg
-	view.Models = a.modelList()
 	view.Wake = a.wakeOptions(cfg.WakeModel)
 	if cfg.Temperature != nil {
 		view.Temp = strconv.FormatFloat(*cfg.Temperature, 'f', -1, 64)
@@ -209,7 +194,6 @@ func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
 		view.TranscribeWarn = transcribeWarn
 	}
 	a.mu.Lock()
-	view.ModelWarn = a.modelWarn
 	a.mu.Unlock()
 	if a.Mem != nil {
 		view.MemBytes, view.MemTurns = a.Mem.Stats()
@@ -573,13 +557,6 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("settings saved %s", strings.Join(changedFields(prev, next), " "))
-	a.mu.Lock()
-	if !contains(a.models, next.Model) {
-		a.modelWarn = modelWarn
-	} else {
-		a.modelWarn = ""
-	}
-	a.mu.Unlock()
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -758,69 +735,6 @@ func (a *App) setSession(w http.ResponseWriter) {
 	})
 }
 
-func (a *App) maybeRefreshModels() {
-	a.mu.Lock()
-	stale := a.now().Sub(a.modelsAt) > time.Hour
-	a.mu.Unlock()
-	if !a.allowFetch || (!stale && !a.modelsAt.IsZero()) {
-		return
-	}
-	go a.fetchModels()
-}
-
-func (a *App) fetchModels() {
-	_ = clock.EnsureSynced(context.Background(), opendotcfg.Read(a.Paths.Config).Endpoint)
-	req, err := http.NewRequest(http.MethodGet, "https://openrouter.ai/api/v1/models?output_modalities=audio", nil)
-	if err != nil {
-		return
-	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		log.Printf("[setup] models: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		log.Printf("[setup] models: http %d", resp.StatusCode)
-		return
-	}
-	var body struct {
-		Data []struct {
-			ID   string `json:"id"`
-			Arch struct {
-				In  []string `json:"input_modalities"`
-				Out []string `json:"output_modalities"`
-			} `json:"architecture"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		log.Printf("[setup] models: %v", err)
-		return
-	}
-	var ids []string
-	for _, m := range body.Data {
-		if has(m.Arch.In, "text") && has(m.Arch.In, "audio") && has(m.Arch.Out, "audio") {
-			ids = append(ids, m.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	a.mu.Lock()
-	a.models = ids
-	a.modelsAt = a.now()
-	a.mu.Unlock()
-}
-
-func (a *App) modelList() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.models) == 0 {
-		return append([]string(nil), fallbackModels...)
-	}
-	return append([]string(nil), a.models...)
-}
-
 func (a *App) wakeOptions(cur string) []wakeOpt {
 	seen := map[string]bool{}
 	var out []wakeOpt
@@ -849,9 +763,7 @@ type pageView struct {
 	Cfg               opendotcfg.File
 	TokenSet          bool
 	Temp              string
-	Models            []string
 	Wake              []wakeOpt
-	ModelWarn         string
 	TranscribeWarn    string
 	IP                string
 	UniqueHost        string
@@ -901,24 +813,6 @@ func lanIP() string {
 		}
 	}
 	return "Not on the home network"
-}
-
-func contains(ss []string, s string) bool {
-	for _, x := range ss {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
-func has(ss []string, s string) bool {
-	for _, x := range ss {
-		if strings.EqualFold(x, s) {
-			return true
-		}
-	}
-	return false
 }
 
 type errString string
