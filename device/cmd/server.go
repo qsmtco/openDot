@@ -234,12 +234,13 @@ func main() {
 	}
 	var asm turn.Assembler
 	var sink turn.Sink
+	var memSink *memory.Sink
 	if st != nil {
 		asm = memory.Assembler{Store: st, Cfg: func() (string, bool, int) {
 			f := opendotcfg.Read(opendotcfg.Path)
 			return f.System, f.MemoryOn, f.RecentTurns
 		}}
-		sink = memory.NewSink(st, func() memory.Settings {
+		memSink = memory.NewSink(st, func() memory.Settings {
 			f := opendotcfg.Read(opendotcfg.Path)
 			return memory.Settings{
 				Token: f.Token, MemoryOn: f.MemoryOn, CleanupOn: f.CleanupOn,
@@ -248,6 +249,7 @@ func main() {
 				Streamlined: true,
 			}
 		})
+		sink = memSink
 		setup.Bind(s.SetVolume, st)
 	} else {
 		setup.Bind(s.SetVolume, nil)
@@ -310,6 +312,16 @@ func main() {
 	// and a present /data/opendot/config.json is read by opendotcfg.Current.
 	v2mem := &mem.Store{Dir: "/data/opendot/memory", CorePath: "/data/opendot/CORE.md"}
 	_ = mem.Migrate("/data/opendot/CORE.md", "/data/opendot/memory", "/data/opendot/memory.json", "/data/opendot/notes.md", "/data/opendot/memory.md", time.Now())
+	if memSink != nil {
+		memSink.OnLeave = func(user, assistant string) error {
+			line := memory.TurnNote(user, assistant)
+			if line == "" {
+				return nil
+			}
+			_, err := v2mem.Append(line, time.Time{})
+			return err
+		}
+	}
 	asm = v2asm{inner: asm, core: v2mem.CoreText}
 	up := &update.Client{
 		Paths:   update.DevicePaths(),
@@ -334,8 +346,8 @@ func main() {
 			for _, ex := range st.Turns() {
 				hist = append(hist, turn.Turn{Role: "user", Text: ex.User}, turn.Turn{Role: "assistant", Text: ex.Assistant})
 			}
-			if len(hist) > 32 {
-				hist = hist[len(hist)-32:]
+			if n := memory.RecallTurns * 2; len(hist) > n {
+				hist = hist[len(hist)-n:]
 			}
 			return hist
 		},

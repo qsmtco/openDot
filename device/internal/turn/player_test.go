@@ -313,7 +313,8 @@ type blockSink struct {
 	once    atomic.Bool
 }
 
-func (b *blockSink) NoteHeard(string) {}
+func (b *blockSink) NoteHeard(string)  {}
+func (b *blockSink) NoteAnswer(string) {}
 
 func (b *blockSink) OnReplyStarted([]byte, string) {
 	if b.once.CompareAndSwap(false, true) {

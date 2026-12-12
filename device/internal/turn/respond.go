@@ -11,9 +11,10 @@ import (
 // respond plays either the voice model's audio or the tool loop's text.
 // A nil Decider is the original one-request path.
 func (s *session) respond(cfg Config, wav []byte) bool {
-	// Drop a heard line that never reached playback, so the next reply
-	// cannot store the previous person's words.
+	// Drop a heard line and an answer that never reached playback, so the
+	// next reply cannot store the previous turn.
 	s.noteHeard("")
+	s.noteAnswer("")
 	if s.hooks.Announce != nil {
 		if ann := s.hooks.Announce(); ann != "" {
 			_ = s.playText(cfg, ann)
@@ -53,7 +54,9 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 	}
 	spoke := false
 	if d.Say != "" {
+		s.noteAnswer(d.Say)
 		if err := s.playText(cfg, d.Say); err != nil && !s.endReq.Load() {
+			s.noteAnswer("")
 			logf("turn: say: %v", err)
 			s.errorLED()
 		} else if err == nil {
@@ -71,6 +74,13 @@ func (s *session) noteHeard(text string) {
 		return
 	}
 	s.sink.NoteHeard(text)
+}
+
+func (s *session) noteAnswer(text string) {
+	if s.sink == nil {
+		return
+	}
+	s.sink.NoteAnswer(text)
 }
 
 func (s *session) markSpeaking() {

@@ -35,10 +35,16 @@ type Sink struct {
 	userNoted   bool
 	userText    string
 	userQ       Quality
+	answerText  string
 	assistReady bool
 	assistText  string
 	hadAudio    bool
 	written     bool
+
+	// OnLeave is called with a turn that just fell outside the last
+	// RecallTurns. The assistant text is the tool-model answer. A nil hook
+	// skips the week-file note.
+	OnLeave func(user, assistant string) error
 }
 
 // NewSink starts the single cleanup worker and the single summary worker.
@@ -71,6 +77,42 @@ func (s *Sink) NoteHeard(text string) {
 	}
 	s.userReady = true
 	s.userNoted = true
+	s.mu.Unlock()
+}
+
+// TurnNote is one week-file line for a turn that left the short store.
+// An empty answer is not a note. The line has no newline and no " | ",
+// so the week-file parser keeps it as one entry.
+func TurnNote(user, assistant string) string {
+	user = oneLine(user)
+	assistant = oneLine(assistant)
+	if assistant == "" {
+		return ""
+	}
+	note := "Answer: " + assistant
+	if user != "" {
+		note = "Heard: " + user + ". " + note
+	}
+	return trimRunes(note, 500)
+}
+
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, " | ", " / ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// NoteAnswer stores the tool model's answer text for the turn that is about
+// to play. OnReplyFinished writes this text into memory.json. The speech
+// audio has no transcript, so that transcript must not become the answer.
+func (s *Sink) NoteAnswer(text string) {
+	if s.cfg != nil && !s.cfg().MemoryOn {
+		return
+	}
+	s.mu.Lock()
+	s.answerText = strings.TrimSpace(text)
 	s.mu.Unlock()
 }
 
@@ -175,14 +217,22 @@ func (s *Sink) sumLoop() {
 	}
 }
 
-// OnReplyFinished stores the assistant transcript once both sides are known.
-// hadAudio false writes nothing.
+// OnReplyFinished stores the turn once both sides are known.
+// A tool-model answer noted before playback replaces the speech transcript.
+// hadAudio false writes nothing and drops the noted answer.
 func (s *Sink) OnReplyFinished(replyTranscript string, hadAudio bool) {
+	s.mu.Lock()
+	answer := s.answerText
+	s.answerText = ""
+	s.mu.Unlock()
 	if s.cfg != nil && !s.cfg().MemoryOn {
 		return
 	}
 	if !hadAudio {
 		return
+	}
+	if answer != "" {
+		replyTranscript = answer
 	}
 	s.mu.Lock()
 	s.assistText = replyTranscript
@@ -213,6 +263,13 @@ func (s *Sink) write(user string, uq Quality, assistant string, had bool) {
 	}); err != nil {
 		log.Printf("[memory] append: %v", err)
 		return
+	}
+	if s.OnLeave != nil {
+		if ex, ok := s.st.LeftRecall(); ok && strings.TrimSpace(ex.Assistant) != "" {
+			if err := s.OnLeave(ex.User, ex.Assistant); err != nil {
+				log.Printf("[memory] week note: %v", err)
+			}
+		}
 	}
 	if s.cfg != nil && !s.cfg().Streamlined && s.st.SummaryDue() {
 		select {

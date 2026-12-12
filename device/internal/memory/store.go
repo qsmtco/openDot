@@ -19,6 +19,9 @@ const (
 	summaryCap     = 1200
 	assembleBudget = 12000
 	defaultWindow  = 16
+	// RecallTurns is how many exchanges the next tool request keeps.
+	// A newer exchange pushes the oldest of these into the week file.
+	RecallTurns = 16
 )
 
 // Quality is how a stored side was produced.
@@ -269,6 +272,17 @@ func (s *Store) Turns() []Exchange {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]Exchange(nil), s.file.Turns...)
+}
+
+// LeftRecall is the exchange that just fell outside the last RecallTurns.
+// Fewer than RecallTurns+1 exchanges means none have left.
+func (s *Store) LeftRecall() (Exchange, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.file.Turns) <= RecallTurns {
+		return Exchange{}, false
+	}
+	return s.file.Turns[len(s.file.Turns)-1-RecallTurns], true
 }
 
 func (s *Store) prune() {
