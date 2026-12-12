@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -76,31 +78,30 @@ func exchange(ctx context.Context, cfg Config, cx Context, wav []byte) (*decoder
 	return postJSON(ctx, cfg, payload)
 }
 
+// speechRequest is the body /api/v1/audio/speech accepts. input is the tool
+// model's text. model is the speech model. voice is the configured voice.
+// Nothing else is sent: the speech URL rejects a chat-completions body.
+type speechRequest struct {
+	Input string `json:"input"`
+	Model string `json:"model"`
+	Voice string `json:"voice"`
+}
+
 // exchangeSay asks the speech model to speak text exactly. It posts only to
 // cfg.SpeechEndpoint. The token is redacted from any logged error, same as exchange.
 func exchangeSay(ctx context.Context, cfg Config, text string) (*decoder, error) {
-	if strings.TrimSpace(text) == "" {
+	text = strings.TrimSpace(text)
+	if text == "" {
 		return nil, errors.New("turn: nothing to say")
 	}
 	if cfg.Token == "" {
 		return nil, errNoToken
 	}
-	voice := cfg.Voice
+	voice := strings.TrimSpace(cfg.Voice)
 	if voice == "" {
 		voice = DefaultVoice
 	}
-	payload := requestBody{
-		Model:      cfg.Model,
-		Modalities: []string{"text", "audio"},
-		Audio:      map[string]string{"voice": voice, "format": "pcm16"},
-		Stream:     true,
-		Messages: []chatMessage{
-			{Role: "system", Content: "Say the user message exactly. Add nothing."},
-			{Role: "user", Content: text},
-		},
-		Temperature: cfg.Temperature,
-	}
-	return postJSON(ctx, cfg, payload)
+	return postSpeech(ctx, cfg, speechRequest{Input: text, Model: cfg.Model, Voice: voice})
 }
 
 func postJSON(ctx context.Context, cfg Config, payload requestBody) (*decoder, error) {
@@ -161,6 +162,91 @@ func postJSON(ctx context.Context, cfg Config, payload requestBody) (*decoder, e
 	return &decoder{body: resp.Body, cancel: cancel, br: bufio.NewReaderSize(resp.Body, 64*1024), kind: kind}, nil
 }
 
+// postSpeech posts the speech body to cfg.SpeechEndpoint and returns the raw
+// pcm16 the endpoint sends back. A JSON body is an error, not audio.
+func postSpeech(ctx context.Context, cfg Config, payload speechRequest) (*decoder, error) {
+	if strings.HasPrefix(strings.ToLower(cfg.SpeechEndpoint), "https://") {
+		if err := clock.EnsureSynced(ctx, cfg.SpeechEndpoint); err != nil {
+			logf("turn: clock sync before tls failed: %v", err)
+		}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	streamCtx, cancel := context.WithTimeout(ctx, streamDeadline)
+	headers := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(firstByteTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-headers:
+		case <-streamCtx.Done():
+		}
+	}()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, cfg.SpeechEndpoint, bytes.NewReader(raw))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	resp, err := httpClient.Do(req)
+	close(headers)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		cancel()
+		redacted := redact(string(snippet), cfg.Token)
+		if len(redacted) > 200 {
+			redacted = redacted[:200]
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			logf("turn: bad token (http %d) %s", resp.StatusCode, redacted)
+			return nil, errBadToken
+		}
+		logf("turn: http %d: %s", resp.StatusCode, redacted)
+		return nil, fmt.Errorf("turn: http %d", resp.StatusCode)
+	}
+	if speechJSON(resp.Header.Get("Content-Type")) {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		cancel()
+		redacted := redact(string(snippet), cfg.Token)
+		if len(redacted) > 200 {
+			redacted = redacted[:200]
+		}
+		logf("turn: speech json: %s", redacted)
+		return nil, errors.New("turn: speech response was not audio")
+	}
+	return &decoder{
+		body: resp.Body, cancel: cancel,
+		br: bufio.NewReaderSize(resp.Body, 64*1024), kind: kindPCM,
+		pcmRate: speechRateHz(payload.Model),
+	}, nil
+}
+
+func speechJSON(ctype string) bool {
+	c := strings.ToLower(ctype)
+	return strings.Contains(c, "application/json") || strings.Contains(c, "text/")
+}
+
+// speechRateHz is the pcm rate /api/v1/audio/speech returns for this model.
+// HeyGen Voice is 44.1 kHz mono. Everything else we play is the 24 kHz pcm
+// the speaker path already resamples to 48 kHz.
+func speechRateHz(model string) int {
+	if strings.Contains(strings.ToLower(model), "heygen/") {
+		return 44100
+	}
+	return pcm16RateHz
+}
+
 func redact(s, token string) string {
 	if token == "" {
 		return s
@@ -172,6 +258,7 @@ const (
 	kindUnknown = 0
 	kindSSE     = 1
 	kindJSON    = 2
+	kindPCM     = 3
 )
 
 func bodyKind(ctype string) int {
@@ -191,6 +278,7 @@ type decoder struct {
 	cancel   context.CancelFunc
 	br       *bufio.Reader
 	kind     int
+	pcmRate  int
 	prefetch string
 	done     bool
 	sawAudio bool
@@ -221,10 +309,94 @@ func (d *decoder) Next() ([]byte, string, error) {
 			return nil, "", err
 		}
 	}
+	if d.kind == kindPCM {
+		return d.readPCM()
+	}
 	if d.kind == kindJSON {
 		return d.readJSON()
 	}
 	return d.readSSE()
+}
+
+func (d *decoder) readPCM() ([]byte, string, error) {
+	if d.pcmRate != 0 && d.pcmRate != pcm16RateHz {
+		return d.readResampled()
+	}
+	buf := make([]byte, 32*1024)
+	n, err := d.br.Read(buf)
+	if n > 0 {
+		d.sawAudio = true
+		if err == io.EOF {
+			d.done = true
+		}
+		return buf[:n], "", nil
+	}
+	return d.finish(err)
+}
+
+func (d *decoder) readResampled() ([]byte, string, error) {
+	d.done = true
+	limit := maxDecodedPCM()
+	if d.pcmRate > pcm16RateHz && limit > 0 {
+		scaled := int(int64(limit) * int64(d.pcmRate) / int64(pcm16RateHz))
+		if scaled > limit {
+			limit = scaled
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(d.br, int64(limit)))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(raw)%2 == 1 {
+		raw = raw[:len(raw)-1]
+	}
+	if len(raw) == 0 {
+		return nil, "", errNoAudio
+	}
+	pcm := resampleLE16(raw, d.pcmRate, pcm16RateHz)
+	if len(pcm) == 0 {
+		return nil, "", errNoAudio
+	}
+	d.sawAudio = true
+	return pcm, "", nil
+}
+
+// resampleLE16 converts little-endian pcm16 from one rate to another.
+// A matching rate is returned unchanged. The player then upsamples 24 kHz to 48 kHz.
+func resampleLE16(pcm []byte, from, to int) []byte {
+	if from <= 0 || to <= 0 || from == to || len(pcm) < 2 {
+		return pcm
+	}
+	n := len(pcm) / 2
+	outN := int(int64(n) * int64(to) / int64(from))
+	if outN < 1 {
+		outN = 1
+	}
+	out := make([]byte, outN*2)
+	for i := 0; i < outN; i++ {
+		pos := float64(i) * float64(from) / float64(to)
+		j := int(pos)
+		if j >= n-1 {
+			copy(out[i*2:(i+1)*2], pcm[(n-1)*2:(n)*2])
+			continue
+		}
+		frac := pos - float64(j)
+		a := int16(binary.LittleEndian.Uint16(pcm[j*2:]))
+		b := int16(binary.LittleEndian.Uint16(pcm[(j+1)*2:]))
+		v := float64(a) + (float64(b)-float64(a))*frac
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(clampI16(v)))
+	}
+	return out
+}
+
+func clampI16(v float64) int16 {
+	if v > math.MaxInt16 {
+		return math.MaxInt16
+	}
+	if v < math.MinInt16 {
+		return math.MinInt16
+	}
+	return int16(math.Round(v))
 }
 
 func (d *decoder) detect() error {

@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -242,18 +243,26 @@ func TestDefaultsFillEndpoint(t *testing.T) {
 }
 
 func TestSpeechPosterPostsOnlyToSpeechAddress(t *testing.T) {
-	var toolHits, speechHits atomic.Int32
+	var toolHits atomic.Int32
 	tool := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		toolHits.Add(1)
 	}))
 	defer tool.Close()
+	pcm := []byte{1, 0, 2, 0, 3, 0, 4, 0}
 	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		speechHits.Add(1)
 		if r.URL.Path != "/api/v1/audio/speech" {
 			t.Errorf("path %s", r.URL.Path)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"content":"hello"}}]}`)
+		body, _ := io.ReadAll(r.Body)
+		var sent map[string]any
+		if err := json.Unmarshal(body, &sent); err != nil {
+			t.Fatal(err)
+		}
+		if len(sent) != 3 || sent["input"] != "hello" || sent["model"] != "m" || sent["voice"] != "coral" {
+			t.Fatalf("body %s", body)
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(pcm)
 	}))
 	defer speech.Close()
 	cfg := Config{
@@ -261,19 +270,83 @@ func TestSpeechPosterPostsOnlyToSpeechAddress(t *testing.T) {
 		SpeechEndpoint: speech.URL + "/api/v1/audio/speech",
 		Model:          "m",
 		Token:          "t",
+		Voice:          "coral",
 	}
 	src, err := exchangeSay(context.Background(), cfg, "hello")
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.Close()
-	src, err = exchange(context.Background(), cfg, Context{}, WAV(nil))
+	playing := atomic.Bool{}
+	had, err := Play(&memSpeaker{}, nil, nil, &playing, nil, src)
+	if err != nil || !had {
+		t.Fatalf("play had %v err %v", had, err)
+	}
+	if toolHits.Load() != 0 {
+		t.Fatal("speech poster hit the tool address")
+	}
+}
+
+func TestSpeechPosterHTTP400(t *testing.T) {
+	const token = "super-secret-speech-token"
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"success":false,"error":{"name":"ZodError","message":"expected string `+token+`"}}`)
+	}))
+	defer speech.Close()
+	var buf strings.Builder
+	prev := logf
+	logf = func(format string, args ...any) { buf.WriteString(sprintf(format, args...)) }
+	defer func() { logf = prev }()
+	_, err := exchangeSay(context.Background(), Config{
+		SpeechEndpoint: speech.URL + "/api/v1/audio/speech",
+		Model:          "m", Token: token, Voice: "coral",
+	}, "hello")
+	if err == nil || !strings.Contains(err.Error(), "http 400") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(buf.String(), token) {
+		t.Fatal("token leaked")
+	}
+	if !strings.Contains(buf.String(), "ZodError") {
+		t.Fatalf("log %q", buf.String())
+	}
+}
+
+func TestHeyGenPCMPlaysAtThePlayerRate(t *testing.T) {
+	const n = 147
+	pcm := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
+	}
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(pcm)
+	}))
+	defer speech.Close()
+	src, err := exchangeSay(context.Background(), Config{
+		SpeechEndpoint: speech.URL,
+		Model:          "heygen/heygen-voice-1-turbo:free",
+		Token:          "t",
+		Voice:          "coral",
+	}, "hello")
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.Close()
-	if toolHits.Load() != 0 || speechHits.Load() != 2 {
-		t.Fatalf("tool hits %d speech hits %d", toolHits.Load(), speechHits.Load())
+	defer src.Close()
+	got, _, err := src.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 80*2 {
+		t.Fatalf("samples %d", len(got)/2)
+	}
+	sample := int16(binary.LittleEndian.Uint16(got[:2]))
+	if sample < 900 || sample > 1100 {
+		t.Fatalf("sample %d", sample)
+	}
+	_, _, err = src.Next()
+	if err != io.EOF {
+		t.Fatalf("second %v", err)
 	}
 }
 
