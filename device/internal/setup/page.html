@@ -566,10 +566,17 @@ footer{
 <div class="tab-panel" id="panel-voice">
   <section class="card">
     <h2>Provider &amp; Voice</h2>
-    <p>The speech model speaks finished text. The audio tool model, which hears you and calls tools, is in the Version 2 card.</p>
-    <label>Endpoint<input name="endpoint" value="{{.Cfg.Endpoint}}"></label>
+    <p>The tool model hears you and calls tools. The speech model speaks finished text.</p>
+    <div class="grid-2">
+      <label>Tool model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
+      <label>Address<input name="toolEndpoint" value="{{.Cfg.ToolEndpoint}}"></label>
+    </div>
+    <p class="hint">Default when unset: google/gemini-3.7-flash. Second trial: meta/muse-ember-1.1:free.</p>
     <p class="hint">Only use text-to-speech models in this input box.</p>
-    <label>Speech model<input name="model" value="{{.Cfg.Model}}"></label>
+    <div class="grid-2">
+      <label>Speech model<input name="model" value="{{.Cfg.Model}}"></label>
+      <label>Address<input name="speechEndpoint" value="{{.Cfg.SpeechEndpoint}}"></label>
+    </div>
     <label>API token<input name="token" type="password" placeholder="{{if .TokenSet}}Saved{{else}}sk-or-v1-...{{end}}" autocomplete="off"></label>
     <div class="grid-2">
       <label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
@@ -611,10 +618,6 @@ footer{
     <h2>Version 2</h2>
     <p>Program updates install on their own. A system reflash still waits for a spoken yes.</p>
     <label class="check"><input type="checkbox" name="autoUpdate" value="1" {{if .Cfg.V2.AutoUpdate}}checked{{end}}><span>Automatic program updates</span></label>
-    <div class="grid-2">
-      <label>Audio tool model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
-    </div>
-    <p class="hint">Default when unset: google/gemini-3.7-flash. Second trial: meta/muse-ember-1.1:free.</p>
     <div class="grid-2">
       <label>Timezone<input name="timezone" value="{{.Cfg.V2.Timezone}}" placeholder="Local"></label>
     </div>

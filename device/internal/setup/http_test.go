@@ -145,7 +145,7 @@ func TestPINRoundTripAndTokenHidden(t *testing.T) {
 		t.Fatalf("unauth %d", unauth.StatusCode)
 	}
 
-	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader("endpoint="+opendotcfg.Defaults().Endpoint+"&model=openai/gpt-audio&token="+token+"&memoryOn=1&cleanupOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."))
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader("toolEndpoint="+opendotcfg.Defaults().ToolEndpoint+"&speechEndpoint="+opendotcfg.Defaults().SpeechEndpoint+"&model=openai/gpt-audio&token="+token+"&memoryOn=1&cleanupOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(c[0])
 	res, err = http.DefaultClient.Do(req)
@@ -340,11 +340,15 @@ func TestLogoAndSharedThemeAcrossSetupAndSettings(t *testing.T) {
 		`for="tab-address"`, `for="tab-voice"`, `for="tab-tools"`, `for="tab-accounts"`, `for="tab-system"`,
 		`Device Address`, `Device &amp; Memory`, `Version 2`, `Email, contacts, calendar`,
 		`Texting and calling`, `Wi-Fi Connection`, `Memory Backup`, `Factory Reset`,
-		`name="model"`, `name="textModel"`, `name="webSearchEnabled"`,
+		`name="model"`, `name="textModel"`, `name="toolEndpoint"`, `name="speechEndpoint"`, `name="webSearchEnabled"`,
+		`Only use text-to-speech models in this input box.`,
 	} {
 		if !bytes.Contains(lanHTML, []byte(want)) {
 			t.Fatalf("settings page missing %q", want)
 		}
+	}
+	if bytes.Contains(lanHTML, []byte(`name="endpoint"`)) {
+		t.Fatal("shared endpoint field is still on the page")
 	}
 
 	// Logo still serves on LAN without cookies (needed on AskPIN / SetPIN screens).
@@ -582,7 +586,7 @@ func TestSpeechModelAcceptsAnyID(t *testing.T) {
 		t.Fatal("no session")
 	}
 	const model = "fish-audio/s3-pro:free"
-	body := "endpoint=" + opendotcfg.Defaults().Endpoint + "&model=" + model + "&memoryOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_coco&v2=1&textModel=google/gemini-3.7-flash"
+	body := "toolEndpoint=" + opendotcfg.Defaults().ToolEndpoint + "&speechEndpoint=" + opendotcfg.Defaults().SpeechEndpoint + "&model=" + model + "&memoryOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_coco&v2=1&textModel=google/gemini-3.7-flash"
 	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(c[0])

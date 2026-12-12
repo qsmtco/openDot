@@ -301,3 +301,33 @@ func TestMemoryDeleteNeedsAYes(t *testing.T) {
 		t.Fatal("still there")
 	}
 }
+
+func TestDecidePostsOnlyToToolAddress(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	var toolHits, speechHits int
+	tool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		toolHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"heard\":\"hi\",\"answer\":\"ok\"}"}}]}`)
+	}))
+	defer tool.Close()
+	speech := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		speechHits++
+	}))
+	defer speech.Close()
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-split-address-token"
+	cfg.ToolEndpoint = tool.URL + "/api/v1/chat/completions"
+	cfg.SpeechEndpoint = speech.URL + "/api/v1/audio/speech"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, LogPath: filepath.Join(dir, "tool.log")}
+	if _, err := rt.Decide(context.Background(), []byte("RIFFwav")); err != nil {
+		t.Fatal(err)
+	}
+	if toolHits != 1 || speechHits != 0 {
+		t.Fatalf("tool hits %d speech hits %d", toolHits, speechHits)
+	}
+}

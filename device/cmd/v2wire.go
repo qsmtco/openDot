@@ -210,5 +210,5 @@ func (titanEmbed) Embed(ctx context.Context, text string) ([]float32, error) {
 	if model == "" {
 		model = opendotcfg.DefaultEmbedModel
 	}
-	return (&llm.Client{Token: f.Token, Endpoint: f.Endpoint}).Embed(ctx, model, text)
+	return (&llm.Client{Token: f.Token, Endpoint: strings.TrimSpace(f.ToolEndpoint)}).Embed(ctx, model, text)
 }

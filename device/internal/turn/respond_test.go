@@ -24,7 +24,7 @@ func TestSpeechFailureDoesNotRunAfter(t *testing.T) {
 		ctx: context.Background(),
 		spk: &memSpeaker{},
 		cfg: func() Config {
-			return Config{Endpoint: srv.URL, Token: "tok", Model: "m"}
+			return Config{SpeechEndpoint: srv.URL, Token: "tok", Model: "m"}
 		},
 		hooks: Hooks{Decide: fixedDecider{Decision{
 			Say:   "I am about to reflash, I will go quiet for a minute.",

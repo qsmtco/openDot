@@ -3,6 +3,7 @@ package opendotcfg
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/wilbowes/EchoMuse/internal/turn"
@@ -19,7 +20,7 @@ func TestMissingFileUsesDefaults(t *testing.T) {
 		// endpoint is what Run fills. This test only checks the file seam.
 		return got
 	}()
-	if filled.Endpoint != turn.DefaultEndpoint || filled.Model != turn.DefaultModel {
+	if filled.ToolEndpoint != turn.DefaultEndpoint || filled.SpeechEndpoint != turn.DefaultSpeechEndpoint || filled.Model != turn.DefaultModel {
 		t.Fatalf("missing file defaults: %+v", filled)
 	}
 	if filled.System != DefaultSystem {
@@ -34,15 +35,57 @@ func TestLoadToken(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	const token = "file-token-not-for-logs"
-	body := []byte(`{"endpoint":"https://example.test/v1/chat/completions","model":"openai/gpt-audio","token":"` + token + `","voice":"coral","system":"Be brief.","memoryOn":false,"volume":40}`)
+	body := []byte(`{"endpoint":"https://openrouter.ai/api/v1/audio/speech","toolEndpoint":"https://tool.example/v1/chat/completions","speechEndpoint":"https://speech.example/v1/audio/speech","model":"openai/gpt-audio","token":"` + token + `","voice":"coral","system":"Be brief.","memoryOn":false,"volume":40}`)
 	if err := os.WriteFile(path, body, 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Load(path)
-	if cfg.Token != token || cfg.Endpoint != "https://example.test/v1/chat/completions" || cfg.Voice != "coral" || cfg.MemoryOn {
+	if cfg.Token != token || cfg.ToolEndpoint != "https://tool.example/v1/chat/completions" || cfg.SpeechEndpoint != "https://speech.example/v1/audio/speech" || cfg.Voice != "coral" || cfg.MemoryOn {
 		t.Fatalf("%+v", cfg)
 	}
 	if VolumeAt(path) != 40 {
 		t.Fatalf("volume %d", VolumeAt(path))
+	}
+}
+
+func TestOldSharedEndpointStaysOffTheToolRequest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := []byte(`{"endpoint":"https://openrouter.ai/api/v1/audio/speech","model":"heygen/heygen-voice-1-turbo:free"}`)
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Read(path)
+	if cfg.ToolEndpoint != turn.DefaultEndpoint {
+		t.Fatalf("tool address %q", cfg.ToolEndpoint)
+	}
+	if cfg.ToolEndpoint == "https://openrouter.ai/api/v1/audio/speech" {
+		t.Fatal("tool request took the speech URL")
+	}
+	if cfg.SpeechEndpoint != turn.DefaultSpeechEndpoint {
+		t.Fatalf("speech address %q", cfg.SpeechEndpoint)
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), `"endpoint"`) {
+		t.Fatalf("old endpoint key was written back: %s", saved)
+	}
+}
+
+func TestEmptyAddressesKeepDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := []byte(`{"toolEndpoint":"  ","speechEndpoint":""}`)
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Read(path)
+	if cfg.ToolEndpoint != turn.DefaultEndpoint || cfg.SpeechEndpoint != turn.DefaultSpeechEndpoint {
+		t.Fatalf("%+v", cfg)
 	}
 }

@@ -64,10 +64,10 @@ func TestExchangeSSEChunks(t *testing.T) {
 	defer srv.Close()
 
 	src, err := exchange(context.Background(), Config{
-		Endpoint: srv.URL + "/v1/chat/completions",
-		Model:    "openai/gpt-audio",
-		Token:    "tok",
-		Voice:    "",
+		SpeechEndpoint: srv.URL + "/v1/chat/completions",
+		Model:          "openai/gpt-audio",
+		Token:          "tok",
+		Voice:          "",
 	}, Context{System: DefaultSystem}, WAV([]byte{1, 2}))
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestExchangePerChunkBase64(t *testing.T) {
 		io.WriteString(w, "data: [DONE]\n")
 	}))
 	defer srv.Close()
-	src, err := exchange(context.Background(), Config{Endpoint: srv.URL, Model: "m", Token: "t"}, Context{}, WAV(nil))
+	src, err := exchange(context.Background(), Config{SpeechEndpoint: srv.URL, Model: "m", Token: "t"}, Context{}, WAV(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestExchangeJSONAudio(t *testing.T) {
 		io.WriteString(w, `{"choices":[{"message":{"audio":{"data":"`+data+`","transcript":"Hi"}}}]}`)
 	}))
 	defer srv.Close()
-	src, err := exchange(context.Background(), Config{Endpoint: srv.URL, Model: "m", Token: "t"}, Context{}, WAV([]byte{1, 0}))
+	src, err := exchange(context.Background(), Config{SpeechEndpoint: srv.URL, Model: "m", Token: "t"}, Context{}, WAV([]byte{1, 0}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestExchange401OmitsToken(t *testing.T) {
 	}
 	defer func() { logf = prev }()
 
-	_, err := exchange(context.Background(), Config{Endpoint: srv.URL, Model: "m", Token: token}, Context{}, WAV(nil))
+	_, err := exchange(context.Background(), Config{SpeechEndpoint: srv.URL, Model: "m", Token: token}, Context{}, WAV(nil))
 	if err != errBadToken {
 		t.Fatalf("err %v", err)
 	}
@@ -188,7 +188,7 @@ func TestExchangeTextOnlyIsOneRequest(t *testing.T) {
 		io.WriteString(w, `{"choices":[{"message":{"content":"hello"}}]}`)
 	}))
 	defer srv.Close()
-	src, err := exchange(context.Background(), Config{Endpoint: srv.URL, Model: "text", Token: "t"}, Context{}, WAV([]byte{1, 0}))
+	src, err := exchange(context.Background(), Config{SpeechEndpoint: srv.URL, Model: "text", Token: "t"}, Context{}, WAV([]byte{1, 0}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestEmptyTokenDoesNotDial(t *testing.T) {
 		hits.Add(1)
 	}))
 	defer srv.Close()
-	_, err := exchange(context.Background(), Config{Endpoint: srv.URL, Model: "m"}, Context{}, WAV(nil))
+	_, err := exchange(context.Background(), Config{SpeechEndpoint: srv.URL, Model: "m"}, Context{}, WAV(nil))
 	if err != errNoToken {
 		t.Fatalf("err %v", err)
 	}
@@ -218,7 +218,7 @@ func TestEmptyTokenDoesNotDial(t *testing.T) {
 }
 
 func TestBadURLDoesNotPanic(t *testing.T) {
-	_, err := exchange(context.Background(), Config{Endpoint: "://not a url", Model: "m", Token: "t"}, Context{}, WAV(nil))
+	_, err := exchange(context.Background(), Config{SpeechEndpoint: "://not a url", Model: "m", Token: "t"}, Context{}, WAV(nil))
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -226,15 +226,54 @@ func TestBadURLDoesNotPanic(t *testing.T) {
 
 func TestDefaultsFillEndpoint(t *testing.T) {
 	got := applyDefaults(Config{})
-	if got.Endpoint != DefaultEndpoint || got.Model != DefaultModel || got.System != DefaultSystem {
+	if got.ToolEndpoint != DefaultEndpoint || got.SpeechEndpoint != DefaultSpeechEndpoint || got.Model != DefaultModel || got.System != DefaultSystem {
 		t.Fatalf("%+v", got)
 	}
 	if got.WakeModel != DefaultWake || got.WakeThr != DefaultWakeThr {
 		t.Fatalf("wake %+v", got)
 	}
-	custom := applyDefaults(Config{Endpoint: "https://example.test/v1/chat/completions"})
-	if custom.Endpoint != "https://example.test/v1/chat/completions" {
-		t.Fatalf("custom endpoint was replaced: %s", custom.Endpoint)
+	custom := applyDefaults(Config{
+		ToolEndpoint:   "https://tool.example/v1/chat/completions",
+		SpeechEndpoint: "https://speech.example/v1/audio/speech",
+	})
+	if custom.ToolEndpoint != "https://tool.example/v1/chat/completions" || custom.SpeechEndpoint != "https://speech.example/v1/audio/speech" {
+		t.Fatalf("custom addresses were replaced: %+v", custom)
+	}
+}
+
+func TestSpeechPosterPostsOnlyToSpeechAddress(t *testing.T) {
+	var toolHits, speechHits atomic.Int32
+	tool := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		toolHits.Add(1)
+	}))
+	defer tool.Close()
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		speechHits.Add(1)
+		if r.URL.Path != "/api/v1/audio/speech" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"hello"}}]}`)
+	}))
+	defer speech.Close()
+	cfg := Config{
+		ToolEndpoint:   tool.URL + "/api/v1/chat/completions",
+		SpeechEndpoint: speech.URL + "/api/v1/audio/speech",
+		Model:          "m",
+		Token:          "t",
+	}
+	src, err := exchangeSay(context.Background(), cfg, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	src, err = exchange(context.Background(), cfg, Context{}, WAV(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	if toolHits.Load() != 0 || speechHits.Load() != 2 {
+		t.Fatalf("tool hits %d speech hits %d", toolHits.Load(), speechHits.Load())
 	}
 }
 

@@ -190,7 +190,7 @@ func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
 		a.render(w, view)
 		return
 	}
-	if hostsDiffer(cfg.TranscribeURL, cfg.Endpoint) {
+	if hostsDiffer(cfg.TranscribeURL, cfg.ToolEndpoint) {
 		view.TranscribeWarn = transcribeWarn
 	}
 	a.mu.Lock()
@@ -479,7 +479,14 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 	prev := opendotcfg.Read(a.Paths.Config)
 	next := prev
 	f := r.Form
-	next.Endpoint = f.Get("endpoint")
+	next.ToolEndpoint = strings.TrimSpace(f.Get("toolEndpoint"))
+	if next.ToolEndpoint == "" {
+		next.ToolEndpoint = opendotcfg.Defaults().ToolEndpoint
+	}
+	next.SpeechEndpoint = strings.TrimSpace(f.Get("speechEndpoint"))
+	if next.SpeechEndpoint == "" {
+		next.SpeechEndpoint = opendotcfg.Defaults().SpeechEndpoint
+	}
 	next.Model = f.Get("model")
 	if tok := strings.TrimSpace(f.Get("token")); tok != "" {
 		next.Token = tok
@@ -567,7 +574,8 @@ func changedFields(a, b opendotcfg.File) []string {
 			out = append(out, name)
 		}
 	}
-	add("endpoint", a.Endpoint != b.Endpoint)
+	add("toolEndpoint", a.ToolEndpoint != b.ToolEndpoint)
+	add("speechEndpoint", a.SpeechEndpoint != b.SpeechEndpoint)
 	add("model", a.Model != b.Model)
 	add("token", a.Token != b.Token)
 	add("voice", a.Voice != b.Voice)

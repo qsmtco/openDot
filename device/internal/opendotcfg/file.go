@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 
 	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/turn"
@@ -22,7 +23,8 @@ const DefaultSystem = "You are a voice assistant on a small speaker. Be brief."
 type File struct {
 	Version         int      `json:"version"`
 	PinHash         string   `json:"pinHash,omitempty"`
-	Endpoint        string   `json:"endpoint"`
+	ToolEndpoint    string   `json:"toolEndpoint"`
+	SpeechEndpoint  string   `json:"speechEndpoint"`
 	Model           string   `json:"model"`
 	Token           string   `json:"token,omitempty"`
 	Voice           string   `json:"voice"`
@@ -47,7 +49,8 @@ type File struct {
 func Defaults() File {
 	return File{
 		Version:         1,
-		Endpoint:        turn.DefaultEndpoint,
+		ToolEndpoint:    turn.DefaultEndpoint,
+		SpeechEndpoint:  turn.DefaultSpeechEndpoint,
 		Model:           turn.DefaultModel,
 		System:          DefaultSystem,
 		WakeModel:       turn.DefaultWake,
@@ -67,7 +70,8 @@ func Defaults() File {
 type overlay struct {
 	Version         *int     `json:"version"`
 	PinHash         *string  `json:"pinHash"`
-	Endpoint        *string  `json:"endpoint"`
+	ToolEndpoint    *string  `json:"toolEndpoint"`
+	SpeechEndpoint  *string  `json:"speechEndpoint"`
 	Model           *string  `json:"model"`
 	Token           *string  `json:"token"`
 	Voice           *string  `json:"voice"`
@@ -101,6 +105,13 @@ func Read(path string) File {
 	return f
 }
 
+func trimmed(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
+
 func apply(f *File, o overlay) {
 	if o.Version != nil {
 		f.Version = *o.Version
@@ -108,8 +119,14 @@ func apply(f *File, o overlay) {
 	if o.PinHash != nil {
 		f.PinHash = *o.PinHash
 	}
-	if o.Endpoint != nil {
-		f.Endpoint = *o.Endpoint
+	// A saved file that only has the old "endpoint" key leaves both addresses
+	// at their defaults. The tool request stays on chat completions, so a
+	// speech URL stored in that old field is not where the chat body is posted.
+	if v := trimmed(o.ToolEndpoint); v != "" {
+		f.ToolEndpoint = v
+	}
+	if v := trimmed(o.SpeechEndpoint); v != "" {
+		f.SpeechEndpoint = v
 	}
 	if o.Model != nil {
 		f.Model = *o.Model
@@ -186,14 +203,15 @@ func Load(path string) turn.Config {
 // AsTurn is the subset the turn loop reads.
 func (f File) AsTurn() turn.Config {
 	return turn.Config{
-		Endpoint:    f.Endpoint,
-		Model:       f.Model,
-		Token:       f.Token,
-		Voice:       f.Voice,
-		System:      f.System,
-		Temperature: f.Temperature,
-		WakeModel:   f.WakeModel,
-		MemoryOn:    f.MemoryOn,
+		ToolEndpoint:   f.ToolEndpoint,
+		SpeechEndpoint: f.SpeechEndpoint,
+		Model:          f.Model,
+		Token:          f.Token,
+		Voice:          f.Voice,
+		System:         f.System,
+		Temperature:    f.Temperature,
+		WakeModel:      f.WakeModel,
+		MemoryOn:       f.MemoryOn,
 	}
 }
 
