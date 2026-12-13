@@ -504,6 +504,14 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 	if _, ok := f["instructions"]; ok {
 		next.Instructions = opendotcfg.InstructionText(f.Get("instructions"))
 	}
+	if _, ok := f["assistantName"]; ok {
+		name, tooLong := opendotcfg.AssistantNameText(f.Get("assistantName"))
+		if tooLong {
+			http.Error(w, "assistant name is too long", http.StatusBadRequest)
+			return
+		}
+		next.AssistantName = name
+	}
 	if f.Get("reset_system") == "1" {
 		next.System = opendotcfg.DefaultSystem
 	} else if _, ok := f["system"]; ok {
@@ -606,6 +614,7 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("ackTask", a.AckTask != b.AckTask)
 	add("ackLookup", a.AckLookup != b.AckLookup)
 	add("instructions", a.Instructions != b.Instructions)
+	add("assistantName", a.AssistantName != b.AssistantName)
 	add("system", a.System != b.System)
 	add("wakeModel", a.WakeModel != b.WakeModel)
 	add("transcribeUrl", a.TranscribeURL != b.TranscribeURL)

@@ -57,6 +57,25 @@ func TestAllowlist(t *testing.T) {
 	if _, err := Plan(f, "web_search_engine", "google"); err == nil {
 		t.Fatal("engine")
 	}
+	named, err := Plan(f, "assistant_name", "  Ada  ")
+	if err != nil || named.Confirm || named.Value != "Ada" || named.Readback != "Name is now Ada." {
+		t.Fatal(err, named)
+	}
+	f, err = Commit(f, named)
+	if err != nil || f.AssistantName != "Ada" {
+		t.Fatal(err, f.AssistantName)
+	}
+	cleared, err := Plan(f, "assistant_name", " ")
+	if err != nil || cleared.Value != "" || cleared.Readback != "Name cleared." {
+		t.Fatal(err, cleared)
+	}
+	flat, err := Plan(f, "assistant_name", "Ada\nLovelace")
+	if err != nil || flat.Value != "Ada Lovelace" {
+		t.Fatal(err, flat)
+	}
+	if _, err := Plan(f, "assistant_name", strings.Repeat("a", 81)); err == nil {
+		t.Fatal("long name")
+	}
 	line := Audit("2026-12-10", "volume", "100", "40")
 	if strings.Contains(line, "sk-or") || !strings.Contains(line, "volume") {
 		t.Fatal(line)

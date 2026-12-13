@@ -17,9 +17,8 @@ import (
 )
 
 const (
-	decisionURLDefault    = "https://openrouter.ai/api/alpha/decisions"
-	ackTurboMinConfidence = 0.5
-	ackDirDefault         = "/data/opendot/ack"
+	decisionURLDefault = "https://openrouter.ai/api/alpha/decisions"
+	ackDirDefault      = "/data/opendot/ack"
 )
 
 // decisionURL is the alpha decisions endpoint. Tests point it at a local server.
@@ -62,15 +61,9 @@ func decisionModel(cfg Config) string {
 	return id
 }
 
-// ackConfidence is (p - 1/N) / (1 - 1/N) with N = 3.
-// It is not the chance that the label is correct.
-func ackConfidence(p float64) float64 {
-	return (p - 1.0/3.0) / (2.0 / 3.0)
-}
-
 // ackClipLabel is the clip to play, or "" to say nothing.
-// 0.5 applies only to heygen/heygen-decision-1-turbo.
-func ackClipLabel(model, choice string, p float64, tie bool) string {
+// A unique task or lookup winner plays. There is no confidence floor.
+func ackClipLabel(model, choice string, tie bool) string {
 	if tie || choice == "" || choice == "none" {
 		return ""
 	}
@@ -78,9 +71,6 @@ func ackClipLabel(model, choice string, p float64, tie bool) string {
 		return ""
 	}
 	if choice != "task" && choice != "lookup" {
-		return ""
-	}
-	if ackConfidence(p) < ackTurboMinConfidence {
 		return ""
 	}
 	return choice
@@ -93,35 +83,41 @@ type ackChoice struct {
 	Confidence    *float64           `json:"confidence,omitempty"`
 }
 
-func parseAckChoice(body []byte) (choice string, p float64, tie bool, err error) {
+type ackProbs struct {
+	task   float64
+	lookup float64
+	none   float64
+}
+
+func parseAckChoice(body []byte) (choice string, probs ackProbs, tie bool, err error) {
 	var env struct {
 		Answers struct {
 			Ack *ackChoice `json:"ack"`
 		} `json:"answers"`
 	}
 	if json.Unmarshal(body, &env) != nil || env.Answers.Ack == nil {
-		return "", 0, false, errors.New("turn: ack response shape")
+		return "", ackProbs{}, false, errors.New("turn: ack response shape")
 	}
 	ack := env.Answers.Ack
 	if ack.Type != "choice" {
-		return "", 0, false, errors.New("turn: ack response shape")
+		return "", ackProbs{}, false, errors.New("turn: ack response shape")
 	}
 	switch ack.Choice {
 	case "task", "lookup", "none":
 	default:
-		return "", 0, false, errors.New("turn: ack response shape")
+		return "", ackProbs{}, false, errors.New("turn: ack response shape")
 	}
 	keys := []string{"task", "lookup", "none"}
 	var sum float64
 	for _, k := range keys {
 		v, ok := ack.Probabilities[k]
 		if !ok || math.IsNaN(v) || v < 0 {
-			return "", 0, false, errors.New("turn: ack response shape")
+			return "", ackProbs{}, false, errors.New("turn: ack response shape")
 		}
 		sum += v
 	}
 	if sum < 0.99 || sum > 1.01 {
-		return "", 0, false, errors.New("turn: ack response shape")
+		return "", ackProbs{}, false, errors.New("turn: ack response shape")
 	}
 	best, bestP := "", -1.0
 	for _, k := range keys {
@@ -133,13 +129,14 @@ func parseAckChoice(body []byte) (choice string, p float64, tie bool, err error)
 			tie = true
 		}
 	}
+	probs = ackProbs{task: ack.Probabilities["task"], lookup: ack.Probabilities["lookup"], none: ack.Probabilities["none"]}
 	if tie {
-		return "", bestP, true, nil
+		return "", probs, true, nil
 	}
 	if ack.Choice != best {
-		return "", 0, false, errors.New("turn: ack response shape")
+		return "", ackProbs{}, false, errors.New("turn: ack response shape")
 	}
-	return ack.Choice, bestP, false, nil
+	return ack.Choice, probs, false, nil
 }
 
 func postDecision(ctx context.Context, cfg Config, wav []byte) (string, error) {
@@ -201,11 +198,16 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (string, error) {
 		logf("turn: ack http %d: %s", resp.StatusCode, snippet)
 		return "", errors.New("turn: ack http")
 	}
-	choice, p, tie, err := parseAckChoice(body)
+	choice, probs, tie, err := parseAckChoice(body)
 	if err != nil {
 		return "", err
 	}
-	return ackClipLabel(decisionModel(cfg), choice, p, tie), nil
+	logged := choice
+	if tie {
+		logged = "tie"
+	}
+	logf("turn: ack decision choice=%s task=%g lookup=%g none=%g", logged, probs.task, probs.lookup, probs.none)
+	return ackClipLabel(decisionModel(cfg), choice, tie), nil
 }
 
 type ackGate struct {

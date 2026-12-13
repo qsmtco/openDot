@@ -135,6 +135,40 @@ func TestEmptyInstructionsStayEmpty(t *testing.T) {
 	}
 }
 
+func TestMissingAssistantNameStaysEmpty(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"model":"heygen/heygen-voice-1-turbo:free"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := Read(path).AssistantName; got != "" {
+		t.Fatalf("missing name %q", got)
+	}
+	cfg := Read(path)
+	cfg.AssistantName = "  Ada  "
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := Read(path).AssistantName; got != "Ada" {
+		t.Fatalf("trimmed name %q", got)
+	}
+	cfg = Read(path)
+	cfg.AssistantName = ""
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), `"assistantName": ""`) {
+		t.Fatalf("empty name was dropped: %s", saved)
+	}
+	if got := Read(path).AssistantName; got != "" {
+		t.Fatalf("cleared name %q", got)
+	}
+}
+
 func TestEmptyAddressesKeepDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

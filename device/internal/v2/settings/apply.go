@@ -81,9 +81,27 @@ func Plan(f opendotcfg.File, key, value string) (Change, error) {
 			return Change{}, fmt.Errorf("settings: model %q is not in the configured list", value)
 		}
 		return Change{Key: key, Value: value, Confirm: true, Readback: fmt.Sprintf("Change %s to %s?", strings.ReplaceAll(key, "_", " "), value)}, nil
+	case "assistant_name":
+		name, err := cleanAssistantName(value)
+		if err != nil {
+			return Change{}, err
+		}
+		read := "Name cleared."
+		if name != "" {
+			read = "Name is now " + name + "."
+		}
+		return Change{Key: key, Value: name, Readback: read}, nil
 	default:
 		return Change{}, fmt.Errorf("settings: %s can only be changed on the settings page", key)
 	}
+}
+
+func cleanAssistantName(value string) (string, error) {
+	name, tooLong := opendotcfg.AssistantNameText(value)
+	if tooLong {
+		return "", fmt.Errorf("settings: assistant_name is too long")
+	}
+	return name, nil
 }
 
 func refused(key string) bool {
@@ -162,6 +180,8 @@ func Commit(f opendotcfg.File, ch Change) (opendotcfg.File, error) {
 		f.V2.WebSearchEngine = ch.Value
 	case "voice":
 		f.Voice = ch.Value
+	case "assistant_name":
+		f.AssistantName = ch.Value
 	case "model":
 		f.Model = ch.Value
 	case "text_model":
