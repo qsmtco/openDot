@@ -10,6 +10,38 @@ import (
 	"time"
 )
 
+func TestPromoteReplacesFactAndIgnoresWeekMarker(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	s := &Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	marker := s.WeekFile(now) + ".consolidated"
+	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Promote(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.corePath()); !os.IsNotExist(err) {
+		t.Fatal("empty promote created CORE.md")
+	}
+	if err := s.Promote([]Entry{{Date: now, Text: "name: Jason", Core: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Promote([]Entry{{Date: now, Text: "name: Micah", Core: true}, {Date: now, Text: "preference: tea", Core: true}}); err != nil {
+		t.Fatal(err)
+	}
+	core := s.CoreText()
+	if !strings.Contains(core, "name: Micah") || strings.Contains(core, "name: Jason") || !strings.Contains(core, "preference: tea") {
+		t.Fatalf("core %q", core)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAppendSearchAndCap(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
