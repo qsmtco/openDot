@@ -501,6 +501,9 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 	if _, ok := f["ackLookup"]; ok {
 		next.AckLookup = strings.TrimSpace(f.Get("ackLookup"))
 	}
+	if _, ok := f["instructions"]; ok {
+		next.Instructions = opendotcfg.InstructionText(f.Get("instructions"))
+	}
 	if f.Get("reset_system") == "1" {
 		next.System = opendotcfg.DefaultSystem
 	} else if _, ok := f["system"]; ok {
@@ -602,6 +605,7 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("decisionModel", a.DecisionModel != b.DecisionModel)
 	add("ackTask", a.AckTask != b.AckTask)
 	add("ackLookup", a.AckLookup != b.AckLookup)
+	add("instructions", a.Instructions != b.Instructions)
 	add("system", a.System != b.System)
 	add("wakeModel", a.WakeModel != b.WakeModel)
 	add("transcribeUrl", a.TranscribeURL != b.TranscribeURL)

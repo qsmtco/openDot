@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -331,3 +332,153 @@ func TestDecidePostsOnlyToToolAddress(t *testing.T) {
 		t.Fatalf("tool hits %d speech hits %d", toolHits, speechHits)
 	}
 }
+
+func TestInstructionsJoinCoreOnTheToolRequest(t *testing.T) {
+	const coreLine = "Micah likes tea"
+	cases := []struct {
+		name         string
+		instructions *string
+		want         string
+		absent       string
+		prefix       string
+	}{
+		{
+			name:   "missing key",
+			want:   opendotcfg.DefaultInstructions,
+			prefix: opendotcfg.DefaultInstructions + "\n\n",
+		},
+		{
+			name:         "empty",
+			instructions: strPtr(""),
+			absent:       opendotcfg.DefaultInstructions,
+			prefix:       "You hear the person",
+		},
+		{
+			name:         "blank",
+			instructions: strPtr("  \n\t"),
+			absent:       opendotcfg.DefaultInstructions,
+			prefix:       "You hear the person",
+		},
+		{
+			name:         "custom",
+			instructions: strPtr(`Say "hi" & <stop>.`),
+			want:         `Say "hi" & <stop>.`,
+			absent:       opendotcfg.DefaultInstructions,
+			prefix:       "Say \"hi\" & <stop>.\n\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "config.json")
+			corePath := filepath.Join(dir, "CORE.md")
+			if err := os.WriteFile(corePath, []byte(coreLine+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var speechBody string
+			var toolBody []byte
+			tool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				toolBody, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"heard\":\"hi\",\"answer\":\"ok\"}"}}]}`)
+			}))
+			defer tool.Close()
+			speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				speechBody = string(b)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer speech.Close()
+			doc := map[string]any{
+				"token":          "sk-or-v1-instruction-token",
+				"toolEndpoint":   tool.URL + "/api/v1/chat/completions",
+				"speechEndpoint": speech.URL + "/api/v1/audio/speech",
+			}
+			if tc.instructions != nil {
+				doc["instructions"] = *tc.instructions
+			}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.instructions == nil && strings.Contains(string(raw), `"instructions"`) {
+				t.Fatal("missing-key fixture wrote the key")
+			}
+			rt := &Runtime{
+				ConfigPath: cfgPath,
+				LogPath:    filepath.Join(dir, "tool.log"),
+				Mem:        &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: corePath},
+			}
+			if _, err := rt.Decide(context.Background(), []byte("RIFFwav")); err != nil {
+				t.Fatal(err)
+			}
+			if speechBody != "" {
+				t.Fatalf("speech request carried %q", speechBody)
+			}
+			sys := postedSystem(t, toolBody)
+			if tc.want != "" && !strings.Contains(sys, tc.want) {
+				t.Fatalf("system missing %q: %s", tc.want, sys)
+			}
+			if tc.absent != "" && strings.Contains(sys, tc.absent) {
+				t.Fatalf("system included %q: %s", tc.absent, sys)
+			}
+			if !strings.HasPrefix(sys, tc.prefix) {
+				t.Fatalf("system prefix %q", sys)
+			}
+			coreAt := strings.Index(sys, "CORE:\n"+coreLine)
+			if coreAt < 0 {
+				t.Fatalf("core missing: %s", sys)
+			}
+			if tc.want != "" && strings.Index(sys, tc.want) > coreAt {
+				t.Fatal("instructions followed CORE")
+			}
+			if strings.Contains(sys, "sk-or-v1-instruction-token") {
+				t.Fatal("token landed in the system text")
+			}
+		})
+	}
+}
+
+func TestInstructionCarriageReturnsDoNotReachTheModel(t *testing.T) {
+	sys := (&Runtime{}).hearingSystem(opendotcfg.File{Instructions: "A\r\nB\r\n"}, false)
+	if strings.Contains(sys, "\r") || !strings.HasPrefix(sys, "A\nB\n\nYou hear the person") {
+		t.Fatalf("%q", sys)
+	}
+	blank := (&Runtime{}).hearingSystem(opendotcfg.File{Instructions: "\r\n"}, false)
+	if strings.Contains(blank, "\r") || !strings.HasPrefix(blank, "You hear the person") {
+		t.Fatalf("%q", blank)
+	}
+	if strings.Contains(blank, opendotcfg.DefaultInstructions) {
+		t.Fatal("blank instructions sent the default")
+	}
+}
+
+func postedSystem(t *testing.T, body []byte) string {
+	t.Helper()
+	var env struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		t.Fatalf("body %s", body)
+	}
+	for _, m := range env.Messages {
+		if m.Role != "system" {
+			continue
+		}
+		var text string
+		if json.Unmarshal(m.Content, &text) != nil {
+			t.Fatalf("system content %s", m.Content)
+		}
+		return text
+	}
+	t.Fatal("no system message")
+	return ""
+}
+
+func strPtr(s string) *string { return &s }
