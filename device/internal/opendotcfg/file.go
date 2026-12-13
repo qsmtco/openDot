@@ -19,6 +19,10 @@ const Path = "/data/opendot/config.json"
 // DefaultSystem is the settings-page system prompt.
 const DefaultSystem = "You are a voice assistant on a small speaker. Be brief."
 
+// DefaultInstructions is the tool-model answer text used when the
+// instructions key is missing. An empty saved value sends nothing extra.
+const DefaultInstructions = "You are a voice assistant. There is no screen. Keep answers short. Do not speak web addresses."
+
 // File is the on-disk settings document.
 type File struct {
 	Version         int      `json:"version"`
@@ -31,6 +35,7 @@ type File struct {
 	DecisionModel   string   `json:"decisionModel,omitempty"`
 	AckTask         string   `json:"ackTask"`
 	AckLookup       string   `json:"ackLookup"`
+	Instructions    string   `json:"instructions"`
 	System          string   `json:"system"`
 	Temperature     *float64 `json:"temperature,omitempty"`
 	WakeModel       string   `json:"wakeModel"`
@@ -58,6 +63,7 @@ func Defaults() File {
 		DecisionModel:   turn.AckTurboModel,
 		AckTask:         turn.AckTaskPhrase,
 		AckLookup:       turn.AckLookupPhrase,
+		Instructions:    DefaultInstructions,
 		System:          DefaultSystem,
 		WakeModel:       turn.DefaultWake,
 		TranscribeURL:   "https://openrouter.ai/api/v1/audio/transcriptions",
@@ -84,6 +90,7 @@ type overlay struct {
 	DecisionModel   *string  `json:"decisionModel"`
 	AckTask         *string  `json:"ackTask"`
 	AckLookup       *string  `json:"ackLookup"`
+	Instructions    *string  `json:"instructions"`
 	System          *string  `json:"system"`
 	Temperature     *float64 `json:"temperature"`
 	WakeModel       *string  `json:"wakeModel"`
@@ -112,6 +119,14 @@ func Read(path string) File {
 	}
 	apply(&f, o)
 	return f
+}
+
+// InstructionText is the answer text for one tool-model turn. A browser
+// textarea posts CRLF. Blank, after trimming, sends nothing extra.
+func InstructionText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
 }
 
 func trimmed(p *string) string {
@@ -154,6 +169,9 @@ func apply(f *File, o overlay) {
 	}
 	if o.AckLookup != nil {
 		f.AckLookup = strings.TrimSpace(*o.AckLookup)
+	}
+	if o.Instructions != nil {
+		f.Instructions = InstructionText(*o.Instructions)
 	}
 	if o.System != nil {
 		f.System = *o.System

@@ -108,7 +108,7 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 			}
 		}
 	}
-	msg, err := client.Hear(ctx, model, rt.hearingSystem(interrupted), hist, wav, rt.visible(cfg))
+	msg, err := client.Hear(ctx, model, rt.hearingSystem(cfg, interrupted), hist, wav, rt.visible(cfg))
 	if err != nil {
 		return turn.Decision{}, err
 	}
@@ -331,8 +331,12 @@ func toolParams(props, required []string) json.RawMessage {
 	return b
 }
 
-func (rt *Runtime) hearingSystem(interrupted bool) string {
+func (rt *Runtime) hearingSystem(cfg opendotcfg.File, interrupted bool) string {
 	var b strings.Builder
+	if text := opendotcfg.InstructionText(cfg.Instructions); text != "" {
+		b.WriteString(text)
+		b.WriteString("\n\n")
+	}
 	b.WriteString("You hear the person and call tools. The message content is a JSON object with heard and answer. heard is what they said. answer is what to say only when you do not call a tool. Never put the reply in heard. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not put URLs in answer.")
 	if rt.Mem != nil {
 		if core := rt.Mem.CoreText(); core != "" {

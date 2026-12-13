@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -614,6 +615,122 @@ func TestSpeechModelAcceptsAnyID(t *testing.T) {
 	}
 	if !bytes.Contains(page, []byte(`value="`+model+`"`)) {
 		t.Fatal("typed model was not kept")
+	}
+}
+
+func TestAnswerInstructionsBox(t *testing.T) {
+	a, _ := testApp(t)
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	pinSet, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinSet.Body.Close()
+	cookie := pinSet.Cookies()[0]
+
+	req, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	req.AddCookie(cookie)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	voiceStart := bytes.Index(page, []byte(`id="panel-voice"`))
+	voiceEnd := bytes.Index(page, []byte(`id="panel-tools"`))
+	if voiceStart < 0 || voiceEnd < voiceStart {
+		t.Fatal("voice tab missing")
+	}
+	voice := page[voiceStart:voiceEnd]
+	for _, want := range []string{
+		`name="instructions"`,
+		opendotcfg.DefaultInstructions,
+		`name="model"`,
+		`name="voice"`,
+		`name="textModel"`,
+		`name="toolEndpoint"`,
+		`name="speechEndpoint"`,
+		`name="ackTask"`,
+		`name="ackLookup"`,
+	} {
+		if !bytes.Contains(voice, []byte(want)) {
+			t.Fatalf("voice tab missing %q", want)
+		}
+	}
+	if !bytes.Contains(page, []byte(`for="tab-address"`)) || !bytes.Contains(page, []byte(`for="tab-system"`)) {
+		t.Fatal("tabs removed")
+	}
+	if bytes.Count(page, []byte(`name="instructions"`)) != 1 {
+		t.Fatal("instruction box was not a single voice-tab field")
+	}
+
+	post := func(instructions string, include bool) {
+		t.Helper()
+		form := url.Values{
+			"toolEndpoint":   {opendotcfg.Defaults().ToolEndpoint},
+			"speechEndpoint": {opendotcfg.Defaults().SpeechEndpoint},
+			"model":          {"heygen/heygen-voice-1-turbo:free"},
+			"voice":          {"nadine"},
+			"textModel":      {"google/gemini-3.7-flash"},
+		}
+		if include {
+			form.Set("instructions", instructions)
+		}
+		req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		res, err := noFollow().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 303 {
+			t.Fatalf("save status %d", res.StatusCode)
+		}
+	}
+	post("Say the word biscuit.", true)
+	if got := opendotcfg.Read(a.Paths.Config).Instructions; got != "Say the word biscuit." {
+		t.Fatalf("saved %q", got)
+	}
+	if opendotcfg.Read(a.Paths.Config).Model != "heygen/heygen-voice-1-turbo:free" {
+		t.Fatal("speech model changed")
+	}
+	post("", false)
+	if got := opendotcfg.Read(a.Paths.Config).Instructions; got != "Say the word biscuit." {
+		t.Fatalf("omitted field changed %q", got)
+	}
+	post("Keep it short.\r\nNo links.\r\n", true)
+	if got := opendotcfg.Read(a.Paths.Config).Instructions; got != "Keep it short.\nNo links." {
+		t.Fatalf("crlf saved %q", got)
+	}
+	post(" \r\n ", true)
+	if got := opendotcfg.Read(a.Paths.Config).Instructions; got != "" {
+		t.Fatalf("blank saved %q", got)
+	}
+	post("", false)
+	if got := opendotcfg.Read(a.Paths.Config).Instructions; got != "" {
+		t.Fatalf("omitted field restored %q", got)
+	}
+
+	marked := opendotcfg.Read(a.Paths.Config)
+	marked.Instructions = `</textarea><script>alert(1)</script>`
+	if err := opendotcfg.Save(a.Paths.Config, marked); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	req.AddCookie(cookie)
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if bytes.Contains(page, []byte(`<script>alert(1)</script>`)) {
+		t.Fatal("instruction markup was not escaped")
+	}
+	if !bytes.Contains(page, []byte(`&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;`)) {
+		t.Fatal("escaped instruction text missing")
 	}
 }
 

@@ -588,6 +588,8 @@ footer{
       <label>Task phrase<input name="ackTask" value="{{.Cfg.AckTask}}"></label>
       <label>Lookup phrase<input name="ackLookup" value="{{.Cfg.AckLookup}}"></label>
     </div>
+    <label>Answer instructions<textarea name="instructions">{{.Cfg.Instructions}}</textarea></label>
+    <p class="hint">Sent to the tool model with CORE. An empty box sends nothing extra.</p>
   </section>
 
   <section class="card">

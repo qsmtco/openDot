@@ -77,6 +77,64 @@ func TestOldSharedEndpointStaysOffTheToolRequest(t *testing.T) {
 	}
 }
 
+func TestMissingInstructionsKeyUsesTheDefault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := []byte(`{"system":"Be brief.","model":"heygen/heygen-voice-1-turbo:free"}`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Read(path)
+	if cfg.Instructions != DefaultInstructions {
+		t.Fatalf("instructions %q", cfg.Instructions)
+	}
+	if cfg.System != "Be brief." {
+		t.Fatalf("system %q", cfg.System)
+	}
+}
+
+func TestEmptyInstructionsStayEmpty(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := []byte(`{"instructions":"   \n\t"}`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Read(path)
+	if cfg.Instructions != "" {
+		t.Fatalf("blank instructions %q", cfg.Instructions)
+	}
+	cfg.Instructions = "  \n Say \"hi\". \n "
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := Read(path)
+	if got.Instructions != `Say "hi".` {
+		t.Fatalf("trimmed %q", got.Instructions)
+	}
+	got.Instructions = ""
+	if err := Save(path, got); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), `"instructions": ""`) {
+		t.Fatalf("empty key was dropped: %s", saved)
+	}
+	if Read(path).Instructions != "" {
+		t.Fatal("empty instructions came back as the default")
+	}
+	crlf := []byte("{\"instructions\":\"Keep it short.\\r\\nNo links.\\r\\n\"}")
+	if err := os.WriteFile(path, crlf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := Read(path).Instructions; got != "Keep it short.\nNo links." {
+		t.Fatalf("crlf %q", got)
+	}
+}
+
 func TestEmptyAddressesKeepDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
