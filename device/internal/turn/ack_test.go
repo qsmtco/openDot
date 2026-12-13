@@ -65,35 +65,77 @@ func TestDecisionBodyUsesTheSameWav(t *testing.T) {
 	}
 }
 
-func TestTurboThresholdIsNotShared(t *testing.T) {
-	p := 2.0 / 3.0
-	rest := (1 - p) / 2
-	if ackClipLabel(AckTurboModel, "task", p, false) != "task" {
-		t.Fatal("exact 2/3 must play")
+func TestUniqueWinnerPlaysTurboClip(t *testing.T) {
+	if ackClipLabel(AckTurboModel, "task", false) != "task" {
+		t.Fatal("unique task did not play")
 	}
-	if ackConfidence(p) != 0.5 && ackConfidence(p) < 0.5 {
-		t.Fatal(ackConfidence(p))
+	if ackClipLabel(AckTurboModel, "lookup", false) != "lookup" {
+		t.Fatal("unique lookup did not play")
 	}
-	low := 2.0/3.0 - 0.01
-	if ackClipLabel(AckTurboModel, "task", low, false) != "" {
-		t.Fatal("below 2/3 played")
-	}
-	if ackClipLabel("google/gemini-decision-1", "task", 1, false) != "" {
+	if ackClipLabel("google/gemini-decision-1", "task", false) != "" {
 		t.Fatal("other model played")
 	}
-	if ackClipLabel(AckTurboModel, "none", 1, false) != "" {
+	if ackClipLabel(AckTurboModel, "none", false) != "" {
 		t.Fatal("none played")
 	}
-	if ackClipLabel(AckTurboModel, "lookup", 0.5, true) != "" {
+	if ackClipLabel(AckTurboModel, "lookup", true) != "" {
 		t.Fatal("tie played")
 	}
-	_ = rest
-	choice, gotP, tie, err := parseAckChoice([]byte(`{"id":"x","answers":{"ack":{"type":"choice","choice":"lookup","confidence":0.99,"probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`))
-	if err != nil || tie || choice != "lookup" || gotP != 0.8 {
-		t.Fatalf("%s %v %v %v", choice, gotP, tie, err)
+	choice, probs, tie, err := parseAckChoice([]byte(`{"id":"x","answers":{"ack":{"type":"choice","choice":"lookup","confidence":0.99,"probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`))
+	if err != nil || tie || choice != "lookup" || probs.lookup != 0.8 || probs.task != 0.1 || probs.none != 0.1 {
+		t.Fatalf("%s %#v %v %v", choice, probs, tie, err)
 	}
 	if _, _, _, err := parseAckChoice([]byte(`{"answers":{"ack":{"type":"choice","choice":"task","confidence":1}}}`)); err == nil {
 		t.Fatal("missing probabilities accepted")
+	}
+}
+
+func TestLowUniqueWinnerIsLoggedAndPlays(t *testing.T) {
+	var lines []string
+	prev := logf
+	logf = func(format string, args ...any) {
+		lines = append(lines, sprintf(format, args...))
+	}
+	defer func() { logf = prev }()
+	body := `{"answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.4,"lookup":0.3,"none":0.3}}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			t.Error("missing auth")
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	prevURL := decisionURL
+	decisionURL = srv.URL
+	defer func() { decisionURL = prevURL }()
+	label, err := postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
+	if err != nil || label != "task" {
+		t.Fatalf("label %q err %v", label, err)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("logs %v", lines)
+	}
+	line := lines[0]
+	for _, want := range []string{"choice=task", "task=0.4", "lookup=0.3", "none=0.3"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("log %q missing %s", line, want)
+		}
+	}
+	if strings.Contains(line, "sk-or") || strings.Contains(line, "RIFF") || strings.Contains(line, "Bearer") {
+		t.Fatalf("secret in log %q", line)
+	}
+	silent := `{"answers":{"ack":{"type":"choice","choice":"none","probabilities":{"task":0.2,"lookup":0.2,"none":0.6}}}}`
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, silent)
+	}))
+	defer srv2.Close()
+	decisionURL = srv2.URL
+	label, err = postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
+	if err != nil || label != "" {
+		t.Fatalf("silence label %q err %v", label, err)
+	}
+	if !strings.Contains(lines[1], "choice=none") || !strings.Contains(lines[1], "none=0.6") {
+		t.Fatalf("silence log %q", lines[1])
 	}
 }
 

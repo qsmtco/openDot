@@ -653,6 +653,7 @@ func TestAnswerInstructionsBox(t *testing.T) {
 		`name="speechEndpoint"`,
 		`name="ackTask"`,
 		`name="ackLookup"`,
+		`name="assistantName"`,
 	} {
 		if !bytes.Contains(voice, []byte(want)) {
 			t.Fatalf("voice tab missing %q", want)
@@ -731,6 +732,89 @@ func TestAnswerInstructionsBox(t *testing.T) {
 	}
 	if !bytes.Contains(page, []byte(`&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;`)) {
 		t.Fatal("escaped instruction text missing")
+	}
+}
+
+func TestAssistantNameSave(t *testing.T) {
+	a, _ := testApp(t)
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	pinSet, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinSet.Body.Close()
+	cookie := pinSet.Cookies()[0]
+	post := func(name string, include bool) {
+		t.Helper()
+		form := url.Values{
+			"toolEndpoint":   {opendotcfg.Defaults().ToolEndpoint},
+			"speechEndpoint": {opendotcfg.Defaults().SpeechEndpoint},
+			"model":          {"heygen/heygen-voice-1-turbo:free"},
+			"voice":          {"nadine"},
+		}
+		if include {
+			form.Set("assistantName", name)
+		}
+		req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		res, err := noFollow().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 303 {
+			t.Fatalf("save status %d", res.StatusCode)
+		}
+	}
+	post("Ada", true)
+	if got := opendotcfg.Read(a.Paths.Config).AssistantName; got != "Ada" {
+		t.Fatalf("saved %q", got)
+	}
+	long := url.Values{
+		"toolEndpoint":   {opendotcfg.Defaults().ToolEndpoint},
+		"speechEndpoint": {opendotcfg.Defaults().SpeechEndpoint},
+		"model":          {"heygen/heygen-voice-1-turbo:free"},
+		"assistantName":  {strings.Repeat("a", 81)},
+	}
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(long.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	res, err := noFollow().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Fatalf("long name status %d", res.StatusCode)
+	}
+	if got := opendotcfg.Read(a.Paths.Config).AssistantName; got != "Ada" {
+		t.Fatalf("long name overwrote %q", got)
+	}
+	post("", false)
+	if got := opendotcfg.Read(a.Paths.Config).AssistantName; got != "Ada" {
+		t.Fatalf("omitted field cleared %q", got)
+	}
+	post("  ", true)
+	if got := opendotcfg.Read(a.Paths.Config).AssistantName; got != "" {
+		t.Fatalf("blank name %q", got)
+	}
+	marked := opendotcfg.Read(a.Paths.Config)
+	marked.AssistantName = `"><script>alert(1)</script>`
+	if err := opendotcfg.Save(a.Paths.Config, marked); err != nil {
+		t.Fatal(err)
+	}
+	req, err = http.NewRequest(http.MethodGet, s.URL+"/", nil)
+	req.AddCookie(cookie)
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if bytes.Contains(page, []byte(`<script>alert(1)</script>`)) {
+		t.Fatal("name markup was not escaped")
 	}
 }
 

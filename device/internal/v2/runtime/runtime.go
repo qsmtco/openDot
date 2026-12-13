@@ -338,6 +338,11 @@ func (rt *Runtime) hearingSystem(cfg opendotcfg.File, interrupted bool) string {
 		b.WriteString("\n\n")
 	}
 	b.WriteString("You hear the person and call tools. The message content is a JSON object with heard and answer. heard is what they said. answer is what to say only when you do not call a tool. Never put the reply in heard. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not put URLs in answer.")
+	if name, _ := opendotcfg.AssistantNameText(cfg.AssistantName); name != "" {
+		b.WriteString("\n\nYour name is ")
+		b.WriteString(name)
+		b.WriteString(".")
+	}
 	if rt.Mem != nil {
 		if core := rt.Mem.CoreText(); core != "" {
 			b.WriteString("\n\nCORE:\n")
@@ -1006,6 +1011,8 @@ func currentValue(f opendotcfg.File, key string) string {
 		return f.V2.TextModel
 	case "voice":
 		return f.Voice
+	case "assistant_name":
+		return f.AssistantName
 	default:
 		return ""
 	}

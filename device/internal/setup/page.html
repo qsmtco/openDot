@@ -567,6 +567,8 @@ footer{
   <section class="card">
     <h2>Provider &amp; Voice</h2>
     <p>The tool model hears you and calls tools. The speech model speaks finished text.</p>
+    <label>Assistant name<input name="assistantName" value="{{.Cfg.AssistantName}}" maxlength="80" placeholder="Optional"></label>
+    <p class="hint">Sent to the tool model with CORE. An empty name adds no name line.</p>
     <div class="grid-2">
       <label>Tool model<input name="textModel" value="{{.Cfg.V2.TextModel}}"></label>
       <label>Address<input name="toolEndpoint" value="{{.Cfg.ToolEndpoint}}"></label>

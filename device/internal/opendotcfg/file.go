@@ -36,6 +36,7 @@ type File struct {
 	AckTask         string   `json:"ackTask"`
 	AckLookup       string   `json:"ackLookup"`
 	Instructions    string   `json:"instructions"`
+	AssistantName   string   `json:"assistantName"`
 	System          string   `json:"system"`
 	Temperature     *float64 `json:"temperature,omitempty"`
 	WakeModel       string   `json:"wakeModel"`
@@ -91,6 +92,7 @@ type overlay struct {
 	AckTask         *string  `json:"ackTask"`
 	AckLookup       *string  `json:"ackLookup"`
 	Instructions    *string  `json:"instructions"`
+	AssistantName   *string  `json:"assistantName"`
 	System          *string  `json:"system"`
 	Temperature     *float64 `json:"temperature"`
 	WakeModel       *string  `json:"wakeModel"`
@@ -119,6 +121,19 @@ func Read(path string) File {
 	}
 	apply(&f, o)
 	return f
+}
+
+// AssistantNameText is the name sent with CORE. A blank name adds no line.
+// tooLong is true when the name was longer than 80 runes. The returned name
+// is one line and at most 80 runes.
+func AssistantNameText(s string) (name string, tooLong bool) {
+	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > 80 {
+		return string(r[:80]), true
+	}
+	return s, false
 }
 
 // InstructionText is the answer text for one tool-model turn. A browser
@@ -172,6 +187,9 @@ func apply(f *File, o overlay) {
 	}
 	if o.Instructions != nil {
 		f.Instructions = InstructionText(*o.Instructions)
+	}
+	if o.AssistantName != nil {
+		f.AssistantName, _ = AssistantNameText(*o.AssistantName)
 	}
 	if o.System != nil {
 		f.System = *o.System
