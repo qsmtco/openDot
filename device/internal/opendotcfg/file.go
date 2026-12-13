@@ -28,6 +28,9 @@ type File struct {
 	Model           string   `json:"model"`
 	Token           string   `json:"token,omitempty"`
 	Voice           string   `json:"voice"`
+	DecisionModel   string   `json:"decisionModel,omitempty"`
+	AckTask         string   `json:"ackTask"`
+	AckLookup       string   `json:"ackLookup"`
 	System          string   `json:"system"`
 	Temperature     *float64 `json:"temperature,omitempty"`
 	WakeModel       string   `json:"wakeModel"`
@@ -52,6 +55,9 @@ func Defaults() File {
 		ToolEndpoint:    turn.DefaultEndpoint,
 		SpeechEndpoint:  turn.DefaultSpeechEndpoint,
 		Model:           turn.DefaultModel,
+		DecisionModel:   turn.AckTurboModel,
+		AckTask:         turn.AckTaskPhrase,
+		AckLookup:       turn.AckLookupPhrase,
 		System:          DefaultSystem,
 		WakeModel:       turn.DefaultWake,
 		TranscribeURL:   "https://openrouter.ai/api/v1/audio/transcriptions",
@@ -75,6 +81,9 @@ type overlay struct {
 	Model           *string  `json:"model"`
 	Token           *string  `json:"token"`
 	Voice           *string  `json:"voice"`
+	DecisionModel   *string  `json:"decisionModel"`
+	AckTask         *string  `json:"ackTask"`
+	AckLookup       *string  `json:"ackLookup"`
 	System          *string  `json:"system"`
 	Temperature     *float64 `json:"temperature"`
 	WakeModel       *string  `json:"wakeModel"`
@@ -136,6 +145,15 @@ func apply(f *File, o overlay) {
 	}
 	if o.Voice != nil {
 		f.Voice = *o.Voice
+	}
+	if o.DecisionModel != nil {
+		f.DecisionModel = strings.TrimSpace(*o.DecisionModel)
+	}
+	if o.AckTask != nil {
+		f.AckTask = strings.TrimSpace(*o.AckTask)
+	}
+	if o.AckLookup != nil {
+		f.AckLookup = strings.TrimSpace(*o.AckLookup)
 	}
 	if o.System != nil {
 		f.System = *o.System
@@ -208,6 +226,9 @@ func (f File) AsTurn() turn.Config {
 		Model:          f.Model,
 		Token:          f.Token,
 		Voice:          f.Voice,
+		DecisionModel:  f.DecisionModel,
+		AckTask:        f.AckTask,
+		AckLookup:      f.AckLookup,
 		System:         f.System,
 		Temperature:    f.Temperature,
 		WakeModel:      f.WakeModel,

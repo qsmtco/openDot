@@ -356,6 +356,10 @@ func main() {
 	wireTools(rt)
 	if microphone != nil {
 		f := opendotcfg.Read(opendotcfg.Path)
+		turn.InstallDefaultAck(opendotcfg.Current())
+		setup.RebuildAck = func(f opendotcfg.File) {
+			go turn.RebuildAck(f.AsTurn())
+		}
 		go turn.RunHooks(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, asm, sink, turn.Hooks{
 			Decide: rt,
 			Follow: turn.FollowCfg{
