@@ -492,6 +492,15 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 		next.Token = tok
 	}
 	next.Voice = f.Get("voice")
+	if _, ok := f["decisionModel"]; ok {
+		next.DecisionModel = strings.TrimSpace(f.Get("decisionModel"))
+	}
+	if _, ok := f["ackTask"]; ok {
+		next.AckTask = strings.TrimSpace(f.Get("ackTask"))
+	}
+	if _, ok := f["ackLookup"]; ok {
+		next.AckLookup = strings.TrimSpace(f.Get("ackLookup"))
+	}
 	if f.Get("reset_system") == "1" {
 		next.System = opendotcfg.DefaultSystem
 	} else if _, ok := f["system"]; ok {
@@ -564,7 +573,18 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("settings saved %s", strings.Join(changedFields(prev, next), " "))
+	if RebuildAck != nil && ackIdentityChanged(prev, next) {
+		go RebuildAck(next)
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// RebuildAck builds the acknowledgement clips again after a Save.
+// It must not play them. A nil hook means this process has no speaker path.
+var RebuildAck func(opendotcfg.File)
+
+func ackIdentityChanged(a, b opendotcfg.File) bool {
+	return a.Model != b.Model || a.Voice != b.Voice || a.AckTask != b.AckTask || a.AckLookup != b.AckLookup
 }
 
 func changedFields(a, b opendotcfg.File) []string {
@@ -579,6 +599,9 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("model", a.Model != b.Model)
 	add("token", a.Token != b.Token)
 	add("voice", a.Voice != b.Voice)
+	add("decisionModel", a.DecisionModel != b.DecisionModel)
+	add("ackTask", a.AckTask != b.AckTask)
+	add("ackLookup", a.AckLookup != b.AckLookup)
 	add("system", a.System != b.System)
 	add("wakeModel", a.WakeModel != b.WakeModel)
 	add("transcribeUrl", a.TranscribeURL != b.TranscribeURL)

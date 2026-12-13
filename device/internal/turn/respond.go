@@ -35,7 +35,22 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 		}
 		return false
 	}
-	d, err := s.hooks.Decide.Decide(s.ctx, wav)
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	turnCtx, cancelTurn := context.WithCancel(parent)
+	s.playCancel.Store(&cancelTurn)
+	defer func() {
+		cancelTurn()
+		s.playCancel.Store(nil)
+	}()
+	decisionCtx, cancelDecision := context.WithCancel(turnCtx)
+	defer cancelDecision()
+	gate := newAckGate()
+	go s.runAck(decisionCtx, cfg, wav, gate)
+
+	d, err := s.hooks.Decide.Decide(turnCtx, wav)
 	if s.endReq.Load() {
 		return true
 	}
@@ -53,9 +68,30 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 		return true
 	}
 	spoke := false
-	if d.Say != "" {
+	if d.Say == "" {
+		cancelDecision()
+		gate.skipAndWait(turnCtx)
+	} else {
+		src, err := exchangeSay(turnCtx, cfg, d.Say)
+		if err != nil {
+			cancelTurn()
+			s.noteAnswer("")
+			if !s.endReq.Load() {
+				logf("turn: say: %v", err)
+				s.errorLED()
+			}
+			s.markSpeaking()
+			return false
+		}
+		cancelDecision()
+		gate.skipAndWait(turnCtx)
+		if s.endReq.Load() || turnCtx.Err() != nil {
+			src.Close()
+			return true
+		}
 		s.noteAnswer(d.Say)
-		if err := s.playText(cfg, d.Say); err != nil && !s.endReq.Load() {
+		if _, err := Play(s.spk, s.sink, s.ring, &s.playing, nil, src); err != nil && !s.endReq.Load() {
+			cancelTurn()
 			s.noteAnswer("")
 			logf("turn: say: %v", err)
 			s.errorLED()
@@ -90,7 +126,11 @@ func (s *session) markSpeaking() {
 }
 
 func (s *session) playText(cfg Config, text string) error {
-	ctx, cancel := context.WithCancel(s.ctx)
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	s.playCancel.Store(&cancel)
 	defer func() {
 		cancel()

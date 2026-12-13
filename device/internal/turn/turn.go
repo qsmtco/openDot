@@ -13,6 +13,9 @@ const (
 	DefaultSpeechEndpoint = "https://openrouter.ai/api/v1/audio/speech"
 	DefaultModel          = "openai/gpt-audio"
 	DefaultVoice          = "alloy"
+	AckTurboModel         = "heygen/heygen-decision-1-turbo"
+	AckTaskPhrase         = "I'm on it."
+	AckLookupPhrase       = "Let me check."
 	DefaultWake           = "hey_jarvis_v0.1"
 	DefaultWakeThr        = 0.5
 	// DefaultSystem matches the settings spec. Duplicated so this package
@@ -67,6 +70,9 @@ type Config struct {
 	Model          string
 	Token          string
 	Voice          string
+	DecisionModel  string
+	AckTask        string
+	AckLookup      string
 	System         string
 	Temperature    *float64
 	WakeModel      string

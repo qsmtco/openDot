@@ -582,6 +582,12 @@ footer{
       <label>Voice<input name="voice" value="{{.Cfg.Voice}}"></label>
       <label>Temperature<input name="temperature" value="{{.Temp}}" placeholder="Default"></label>
     </div>
+    <label>Decision model<input name="decisionModel" value="{{.Cfg.DecisionModel}}"></label>
+    <p class="hint">heygen/heygen-decision-1-turbo, google/gemini-decision-1, heygen/heygen-decision-1, cloudflare/clef-omni</p>
+    <div class="grid-2">
+      <label>Task phrase<input name="ackTask" value="{{.Cfg.AckTask}}"></label>
+      <label>Lookup phrase<input name="ackLookup" value="{{.Cfg.AckLookup}}"></label>
+    </div>
   </section>
 
   <section class="card">

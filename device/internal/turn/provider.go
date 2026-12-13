@@ -229,6 +229,7 @@ func postSpeech(ctx context.Context, cfg Config, payload speechRequest) (*decode
 		body: resp.Body, cancel: cancel,
 		br: bufio.NewReaderSize(resp.Body, 64*1024), kind: kindPCM,
 		pcmRate: speechRateHz(payload.Model),
+		ctype:   resp.Header.Get("Content-Type"),
 	}, nil
 }
 
@@ -279,6 +280,7 @@ type decoder struct {
 	br       *bufio.Reader
 	kind     int
 	pcmRate  int
+	ctype    string
 	prefetch string
 	done     bool
 	sawAudio bool
