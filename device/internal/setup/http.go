@@ -684,6 +684,7 @@ func (a *App) postClear(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "confirm=clear required", http.StatusBadRequest)
 		return
 	}
+	_ = osRemove(filepath.Join(filepath.Dir(a.Paths.Config), "memory.json"))
 	if err := a.Mem.Clear(); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -175,6 +175,16 @@ func speakable(s string, secrets []string) string {
 	return stripSpokenURLs(redact.Apply(strings.TrimSpace(s), secrets))
 }
 
+// withFullStop returns s trimmed, with a "." appended only when it does
+// not already end in sentence-final punctuation.
+func withFullStop(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasSuffix(s, ".") || strings.HasSuffix(s, "!") || strings.HasSuffix(s, "?") {
+		return s
+	}
+	return s + "."
+}
+
 func stripSpokenURLs(s string) string {
 	var b strings.Builder
 	for _, line := range strings.Split(s, "\n") {
@@ -315,7 +325,7 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		out = append(out, llm.Tool{Name: "memory_search", Description: "Search notes and long-term memory.", Parameters: toolParams([]string{"query"}, []string{"query"})})
 	}
 	if cfg.MemoryOn {
-		out = append(out, llm.Tool{Name: "memory_write", Description: "Save, replace, or delete a note. op is append, replace, or delete. target names the existing note for replace or delete.", Parameters: toolParams([]string{"op", "text", "target", "until", "ordinal"}, []string{"op", "text"})})
+		out = append(out, llm.Tool{Name: "memory_write", Description: "Save, pin, replace, or delete a note. op is append, core, replace, or delete. core pins a durable note into long-term memory and asks for a yes first. target names the existing note for replace or delete.", Parameters: toolParams([]string{"op", "text", "target", "until", "ordinal"}, []string{"op", "text"})})
 	}
 	if cfg.SMSReady() {
 		out = append(out, llm.Tool{Name: "send_sms", Description: "Send a text message. Sending waits for a later yes.", Parameters: toolParams([]string{"to", "body"}, []string{"to", "body"})})
@@ -352,7 +362,7 @@ func (rt *Runtime) hearingSystem(cfg opendotcfg.File, interrupted bool) string {
 		b.WriteString(text)
 		b.WriteString("\n\n")
 	}
-	b.WriteString("You hear the person and call tools. The message content is a JSON object with heard and answer. heard is what they said. answer is what to say only when you do not call a tool. Never put the reply in heard. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not put URLs in answer.")
+	b.WriteString("You hear the person and call tools. The message content is a JSON object with heard and answer. heard is always what they said, in their words, even when you call a tool. answer is what to say only when you do not call a tool. Never put the reply in heard. Never claim an action happened unless a tool result says it did. Confirmations are a later turn: do not call confirm_action in the same breath as the action. To end the session, call end_session. Do not put URLs in answer.")
 	if name, _ := opendotcfg.AssistantNameText(cfg.AssistantName); name != "" {
 		b.WriteString("\n\nYour name is ")
 		b.WriteString(name)
@@ -542,7 +552,7 @@ func (rt *Runtime) memorySearch(ctx context.Context, q string) (outcome, error) 
 	}
 	var b strings.Builder
 	for _, h := range hits {
-		fmt.Fprintf(&b, "%s (%s): %s\n", h.Date.Format("2006-01-02"), h.File, h.Text)
+		fmt.Fprintf(&b, "%s\n", h.Text)
 	}
 	return outcome{text: b.String(), log: "hits", ok: true}, nil
 }
@@ -614,7 +624,37 @@ func (rt *Runtime) memoryWrite(op, text, target, until string, ordinal int, ordi
 		if err != nil {
 			return outcome{}, err
 		}
-		return outcome{text: "Saved: " + e.Text, exact: "Got it. I'll remember " + e.Text + ".", log: "append", ok: true}, nil
+		return outcome{text: "Saved: " + e.Text, exact: "Got it. I'll remember " + withFullStop(e.Text), log: "append", ok: true}, nil
+	case "core":
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return outcome{}, errors.New("mem: empty entry")
+		}
+		if strings.ContainsAny(text, "\n\r") {
+			return outcome{}, errors.New("mem: an entry is one line")
+		}
+		read := "Pin this as a core memory: \"" + text + "\"?"
+		run := func(context.Context) (string, error) {
+			if !rt.cfg().MemoryOn {
+				return "Memory is off.", errors.New("memory is off")
+			}
+			loc := rt.Mem.Loc
+			if loc == nil {
+				loc = time.Local
+			}
+			now := rt.now().In(loc)
+			entry := mem.Entry{
+				Date:  time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc),
+				Until: u,
+				Text:  text,
+				Core:  true,
+			}
+			if err := rt.Mem.Promote([]mem.Entry{entry}); err != nil {
+				return "I could not pin that.", err
+			}
+			return "Pinned.", nil
+		}
+		return rt.stage(read, run, nil), nil
 	case "replace", "delete":
 		if target == "" {
 			return outcome{}, errors.New("which entry should change")
@@ -694,7 +734,7 @@ func (rt *Runtime) memoryWrite(op, text, target, until string, ordinal int, ordi
 		}
 		return rt.stage(read, run, nil), nil
 	default:
-		return outcome{}, errors.New("memory op must be append, replace, or delete")
+		return outcome{}, errors.New("memory op must be append, core, replace, or delete")
 	}
 }
 
@@ -920,7 +960,7 @@ func (rt *Runtime) setReminder(cfg opendotcfg.File, text, when string) (outcome,
 	if err != nil {
 		return outcome{}, err
 	}
-	return outcome{text: "Reminder set: " + item.Text, exact: "I'll remind you: " + item.Text + ".", log: "set", ok: true}, nil
+	return outcome{text: "Reminder set: " + item.Text, exact: "I'll remind you: " + withFullStop(item.Text), log: "set", ok: true}, nil
 }
 
 func (rt *Runtime) listReminders() (outcome, error) {
@@ -949,7 +989,7 @@ func (rt *Runtime) cancelReminder(text string) (outcome, error) {
 	if err != nil {
 		return outcome{text: err.Error(), log: "failed", ok: false}, err
 	}
-	return outcome{text: "Cancelled " + it.Text, exact: "Cancelled " + it.Text + ".", log: "cancel", ok: true}, nil
+	return outcome{text: "Cancelled " + it.Text, exact: "Cancelled " + withFullStop(it.Text), log: "cancel", ok: true}, nil
 }
 
 func (rt *Runtime) sendSMS(to, body string) (outcome, error) {
