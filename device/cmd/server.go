@@ -24,7 +24,6 @@ import (
 
 	"github.com/wilbowes/EchoMuse/internal/aec"
 	"github.com/wilbowes/EchoMuse/internal/announce"
-	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/bindings/als"
 	internalbuttons "github.com/wilbowes/EchoMuse/internal/bindings/buttons"
 	"github.com/wilbowes/EchoMuse/internal/bindings/jack"
@@ -38,7 +37,6 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/cue"
 	"github.com/wilbowes/EchoMuse/internal/listen"
 	"github.com/wilbowes/EchoMuse/internal/mdns"
-	"github.com/wilbowes/EchoMuse/internal/memory"
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/platform"
 	"github.com/wilbowes/EchoMuse/internal/server"
@@ -220,40 +218,16 @@ func main() {
 	// the file has no level.
 	s.SetVolumeApply(pcmSpeaker.SetVolume)
 	s.SeedVolume(opendotcfg.Volume())
-	memPath := "/data/opendot/memory.json"
-	st, err := memory.Open(memPath)
-	if err != nil {
-		log.Printf("[memory] %v", err)
-		if renErr := atomicfile.Move(memPath, memPath+".bad"); renErr != nil {
-			log.Printf("[memory] rename: %v", renErr)
-			st = nil
-		} else if st, err = memory.Open(memPath); err != nil {
-			log.Printf("[memory] reopen: %v", err)
-			st = nil
-		}
-	}
+	// One store (§4.3/§4.5): the v2 Markdown store is the only memory.
+	// A corrupt legacy memory.json no longer disables half of memory —
+	// Migrate below reads it best-effort and the v2 store is unaffected.
+	v2mem := &mem.Store{Dir: "/data/opendot/memory", CorePath: "/data/opendot/CORE.md"}
 	var asm turn.Assembler
 	var sink turn.Sink
-	var memSink *memory.Sink
-	if st != nil {
-		asm = memory.Assembler{Store: st, Cfg: func() (string, bool, int) {
-			f := opendotcfg.Read(opendotcfg.Path)
-			return f.System, f.MemoryOn, f.RecentTurns
-		}}
-		memSink = memory.NewSink(st, func() memory.Settings {
-			f := opendotcfg.Read(opendotcfg.Path)
-			return memory.Settings{
-				Token: f.Token, MemoryOn: f.MemoryOn, CleanupOn: f.CleanupOn,
-				TranscribeURL: f.TranscribeURL, TranscribeModel: f.TranscribeModel,
-				CleanupURL: f.CleanupURL, CleanupModel: f.CleanupModel,
-				Streamlined: false,
-			}
-		})
-		sink = memSink
-		setup.Bind(s.SetVolume, st)
-	} else {
-		setup.Bind(s.SetVolume, nil)
-	}
+	memSink := mem.NewSink(v2mem,
+		func() bool { return opendotcfg.Read(opendotcfg.Path).MemoryOn },
+		func() int { return opendotcfg.Read(opendotcfg.Path).RecentTurns })
+	sink = memSink
 
 	setupPaths := setup.DefaultPaths()
 	announcer := announce.New(announce.Config{
@@ -310,39 +284,14 @@ func main() {
 	// device and posts to the configured endpoint. Memory and the settings
 	// page are not linked here: an empty config takes the voice defaults,
 	// and a present /data/opendot/config.json is read by opendotcfg.Current.
-	v2mem := &mem.Store{Dir: "/data/opendot/memory", CorePath: "/data/opendot/CORE.md"}
-	_ = mem.Migrate("/data/opendot/CORE.md", "/data/opendot/memory", "/data/opendot/memory.json", "/data/opendot/notes.md", "/data/opendot/memory.md", time.Now())
-	if memSink != nil {
-		memSink.OnLeave = func(user, assistant string) error {
-			line := memory.TurnNote(user, assistant)
-			if line == "" {
-				return nil
-			}
-			_, err := v2mem.Append(line, time.Time{})
-			return err
-		}
-		memSink.OnFacts = func(facts []memory.Fact) {
-			var entries []mem.Entry
-			for _, f := range facts {
-				key := strings.TrimSpace(strings.ReplaceAll(f.Key, "\n", " "))
-				val := strings.TrimSpace(strings.ReplaceAll(f.Value, "\n", " "))
-				val = strings.ReplaceAll(val, " | ", " / ")
-				key = strings.ReplaceAll(key, " | ", " / ")
-				if key == "" || val == "" {
-					continue
-				}
-				when := f.Updated
-				if when.IsZero() {
-					when = time.Now()
-				}
-				entries = append(entries, mem.Entry{Date: when, Text: key + ": " + val, Core: true})
-			}
-			if err := v2mem.Promote(entries); err != nil {
-				log.Printf("[memory] promote: %v", err)
-			}
-		}
+	// The page's memory controls bind to the v2 store the assistant actually
+	// uses (§4.4). The week-note bridge is inside the v2 Sink adapter's
+	// gated Append — there is no OnLeave hook any more.
+	setup.Bind(s.SetVolume, v2mem)
+	if dropped, err := mem.Migrate("/data/opendot/CORE.md", "/data/opendot/memory", "/data/opendot/memory.json", "/data/opendot/notes.md", "/data/opendot/memory.md", opendotcfg.Read(opendotcfg.Path).RecentTurns, time.Now()); err != nil || dropped > 0 {
+		log.Printf("[mem] migrate: dropped %d unreadable line(s), err=%v", dropped, err)
 	}
-	asm = v2asm{inner: asm, core: v2mem.CoreText}
+	asm = v2asm{core: v2mem.CoreText}
 	up := &update.Client{
 		Paths:   update.DevicePaths(),
 		Current: func() string { return client.Version },
@@ -359,15 +308,15 @@ func main() {
 		AlertsPath: "/data/opendot/dot-alerts.json",
 		LogPath:    "/data/opendot/tool.log",
 		History: func() []turn.Turn {
-			if st == nil {
-				return nil
+			// One store (§4.3): the recall window comes from the v2
+			// transcript, sized by the live RecentTurns setting.
+			n := opendotcfg.Read(opendotcfg.Path).RecentTurns
+			if n <= 0 {
+				n = mem.DefaultRecentTurns
 			}
 			var hist []turn.Turn
-			for _, ex := range st.Turns() {
+			for _, ex := range v2mem.Recent(n) {
 				hist = append(hist, turn.Turn{Role: "user", Text: ex.User}, turn.Turn{Role: "assistant", Text: ex.Assistant})
-			}
-			if n := memory.RecallTurns * 2; len(hist) > n {
-				hist = hist[len(hist)-n:]
 			}
 			return hist
 		},

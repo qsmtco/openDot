@@ -1102,3 +1102,41 @@ it still asks GitHub when you press it.
   file is your decision. They deliberately exclude speech, transcripts,
   network names and account names — see
   [support-bundle.md](support-bundle.md).
+
+---
+
+## Memory (on-device)
+
+The Dot remembers in one on-device store: `CORE.md`, weekly Markdown
+files, the 16-exchange transcript (`turns.json`), and a rebuildable
+search index. Three settings govern it:
+
+| Setting | Effect |
+|---|---|
+| **Keep local conversation memory** (`memoryOn`) | A hard kill switch. **Off:** the Dot reads nothing (no CORE, no history), saves nothing, and cannot search memory. Nothing is deleted — turn it back on and everything returns exactly as it was. **On:** full memory. |
+| **Memory search** | A sub-feature under `memoryOn`. Only applies when conversation memory is on; when it is off, the search tool is not offered at all. |
+| **Sunday memory consolidation** | Gates only the model rewrite of CORE. Expiry of dated lines and week creation always run when memory is on. |
+
+Truth table (`M` = conversation memory, `S` = memory search,
+`C` = consolidation):
+
+| M | S | C | CORE injected | History injected | `memory_search` advertised | `memory_write` advertised | Writes | Expire runs | Model rewrite |
+|---|---|---|---|---|---|---|---|---|---|
+| off | any | any | no | no | no | no | no | no | no |
+| on | off | any | yes | yes | **no** | yes | yes | yes | per C |
+| on | on | off | yes | yes | yes | yes | yes | yes | no |
+| on | on | on | yes | yes | yes | yes | yes | yes | yes |
+
+Notes:
+
+- Turning memory off **forgets nothing it already stored** — it is a
+  read/write gate, not an erase. Turn it off before handing the Dot to
+  someone else.
+- **Boot-time index rebuild** is exempt from the gate: the search index
+  is a derived cache rebuilt from the Markdown at boot regardless.
+  Nothing is read into a turn while memory is off.
+- **Export covers everything the Dot remembers** — CORE, every week
+  file, and `turns.json` (the search index is excluded; it is rebuilt
+  on the next search after an import). **Clear memory** empties all of
+  it, index included. **Factory reset** removes CORE, week files,
+  index, `turns.json`, and the legacy `memory.json`.

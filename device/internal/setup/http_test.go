@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
+	v2mem "github.com/wilbowes/EchoMuse/internal/v2/mem"
 	"github.com/wilbowes/EchoMuse/internal/wifi"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -146,7 +148,7 @@ func TestPINRoundTripAndTokenHidden(t *testing.T) {
 		t.Fatalf("unauth %d", unauth.StatusCode)
 	}
 
-	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader("toolEndpoint="+opendotcfg.Defaults().ToolEndpoint+"&speechEndpoint="+opendotcfg.Defaults().SpeechEndpoint+"&model=openai/gpt-audio&token="+token+"&memoryOn=1&cleanupOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."))
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader("toolEndpoint="+opendotcfg.Defaults().ToolEndpoint+"&speechEndpoint="+opendotcfg.Defaults().SpeechEndpoint+"&model=openai/gpt-audio&token="+token+"&memoryOn=1&recentTurns=16&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(c[0])
 	res, err = http.DefaultClient.Do(req)
@@ -587,7 +589,7 @@ func TestSpeechModelAcceptsAnyID(t *testing.T) {
 		t.Fatal("no session")
 	}
 	const model = "fish-audio/s3-pro:free"
-	body := "toolEndpoint=" + opendotcfg.Defaults().ToolEndpoint + "&speechEndpoint=" + opendotcfg.Defaults().SpeechEndpoint + "&model=" + model + "&memoryOn=1&recentTurns=16&summaryEvery=10&volume=40&wakeModel=hey_coco&v2=1&textModel=google/gemini-3.7-flash"
+	body := "toolEndpoint=" + opendotcfg.Defaults().ToolEndpoint + "&speechEndpoint=" + opendotcfg.Defaults().SpeechEndpoint + "&model=" + model + "&memoryOn=1&recentTurns=16&volume=40&wakeModel=hey_coco&v2=1&textModel=google/gemini-3.7-flash"
 	req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(c[0])
@@ -827,3 +829,60 @@ func (m *memFake) Stats() (int, int)       { return 10, m.turns }
 func (m *memFake) Export() ([]byte, error) { return []byte(`{"version":1}`), nil }
 func (m *memFake) Import([]byte) error     { return nil }
 func (m *memFake) Clear() error            { m.cleared = true; return nil }
+func (m *memFake) CoreTokens() int         { return 0 }
+
+// R-9: /reset leaves no CORE.md, week files, index, or memory.json. Uses the
+// real v2 store bound as Mem, driven through the HTTP routes.
+func TestResetClearsV2Memory(t *testing.T) {
+	a, _ := testApp(t)
+	dir := t.TempDir()
+	st := &v2mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC) }, Loc: time.UTC}
+	if _, err := st.Append("gate code is 44", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Promote([]v2mem.Entry{{Date: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), Text: "core fact", Core: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(filepath.Dir(a.Paths.Config), "memory.json")
+	if err := os.WriteFile(legacy, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.Mem = st
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	res, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := res.Cookies()[0]
+	res.Body.Close()
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/reset", strings.NewReader("confirm=factory"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	res, err = noFollow().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("reset status %d", res.StatusCode)
+	}
+	if _, err := os.Stat(st.CorePath); !os.IsNotExist(err) {
+		t.Fatal("CORE.md survived reset")
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatal("memory.json survived reset")
+	}
+	for _, p := range []string{filepath.Join(dir, "memory", "index.bm25.json")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s survived reset", p)
+		}
+	}
+	weeks, _ := filepath.Glob(filepath.Join(dir, "memory", "*.md"))
+	if len(weeks) != 0 {
+		t.Fatalf("week files survived reset: %v", weeks)
+	}
+}
