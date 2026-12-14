@@ -246,7 +246,7 @@ func main() {
 				Token: f.Token, MemoryOn: f.MemoryOn, CleanupOn: f.CleanupOn,
 				TranscribeURL: f.TranscribeURL, TranscribeModel: f.TranscribeModel,
 				CleanupURL: f.CleanupURL, CleanupModel: f.CleanupModel,
-				Streamlined: true,
+				Streamlined: false,
 			}
 		})
 		sink = memSink
@@ -320,6 +320,26 @@ func main() {
 			}
 			_, err := v2mem.Append(line, time.Time{})
 			return err
+		}
+		memSink.OnFacts = func(facts []memory.Fact) {
+			var entries []mem.Entry
+			for _, f := range facts {
+				key := strings.TrimSpace(strings.ReplaceAll(f.Key, "\n", " "))
+				val := strings.TrimSpace(strings.ReplaceAll(f.Value, "\n", " "))
+				val = strings.ReplaceAll(val, " | ", " / ")
+				key = strings.ReplaceAll(key, " | ", " / ")
+				if key == "" || val == "" {
+					continue
+				}
+				when := f.Updated
+				if when.IsZero() {
+					when = time.Now()
+				}
+				entries = append(entries, mem.Entry{Date: when, Text: key + ": " + val, Core: true})
+			}
+			if err := v2mem.Promote(entries); err != nil {
+				log.Printf("[memory] promote: %v", err)
+			}
 		}
 	}
 	asm = v2asm{inner: asm, core: v2mem.CoreText}

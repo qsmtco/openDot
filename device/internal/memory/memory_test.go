@@ -323,6 +323,107 @@ func TestEmptySpeechTranscriptIsNotTheAnswer(t *testing.T) {
 	}
 }
 
+func stored(t *testing.T, s *Store) File {
+	t.Helper()
+	b, err := s.Export()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f File
+	if json.Unmarshal(b, &f) != nil {
+		t.Fatal("export")
+	}
+	return f
+}
+
+func TestHeardNameIsStoredAndPromoted(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })
+	var got []Fact
+	sink.OnFacts = func(facts []Fact) {
+		got = append(got, facts...)
+	}
+	sink.NoteHeard("My name is Micah.")
+	sink.NoteAnswer("Hello Micah.")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	facts := stored(t, s).Facts
+	if len(facts) != 1 || facts[0].Key != "name" || facts[0].Value != "Micah" {
+		t.Fatalf("facts %+v", facts)
+	}
+	if len(got) != 1 || got[0].Value != "Micah" {
+		t.Fatalf("promoted %+v", got)
+	}
+	if stored(t, s).Summary != "" {
+		t.Fatal("one turn summarized")
+	}
+}
+
+func TestStreamlinedSkipsFacts(t *testing.T) {
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true, Streamlined: true} })
+	var n int
+	sink.OnFacts = func([]Fact) { n++ }
+	sink.NoteHeard("My name is Micah.")
+	sink.NoteAnswer("Hello.")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	if facts := stored(t, s).Facts; len(facts) != 0 || n != 0 {
+		t.Fatalf("facts %v calls %d", facts, n)
+	}
+}
+
+func TestSummaryWritesFactsWhenNotStreamlined(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer t" {
+			t.Errorf("auth")
+		}
+		w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"Talked.\",\"facts\":[{\"key\":\"name\",\"value\":\"Micah\"}]}"}}]}`))
+	}))
+	defer srv.Close()
+	old := httpClient
+	httpClient = srv.Client()
+	defer func() { httpClient = old }()
+
+	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
+	for i := 0; i < 9; i++ {
+		if err := s.Append(Exchange{User: "hello", UserQ: QualityClean, Assistant: "hi", AssistQ: QualityClean}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sink := NewSink(s, func() Settings {
+		return Settings{MemoryOn: true, CleanupURL: srv.URL, CleanupModel: "m", Token: "t"}
+	})
+	promoted := make(chan []Fact, 1)
+	sink.OnFacts = func(facts []Fact) {
+		select {
+		case promoted <- append([]Fact(nil), facts...):
+		default:
+		}
+	}
+	sink.NoteHeard("tenth")
+	sink.NoteAnswer("yes")
+	sink.OnReplyStarted(nil, "")
+	sink.OnReplyFinished("", true)
+	var got []Fact
+	select {
+	case got = <-promoted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("summary did not promote facts")
+	}
+	doc := stored(t, s)
+	if doc.Summary != "Talked." || s.Since() != 0 {
+		t.Fatalf("summary %q since %d", doc.Summary, s.Since())
+	}
+	facts := doc.Facts
+	if len(facts) != 1 || facts[0].Key != "name" || facts[0].Value != "Micah" {
+		t.Fatalf("facts %+v", facts)
+	}
+	if len(got) != 1 || got[0].Value != "Micah" {
+		t.Fatalf("promoted %+v", got)
+	}
+}
+
 func TestTurnLeavingTheWindowIsNotedOnce(t *testing.T) {
 	s, _ := Open(filepath.Join(t.TempDir(), "m.json"))
 	sink := NewSink(s, func() Settings { return Settings{MemoryOn: true} })

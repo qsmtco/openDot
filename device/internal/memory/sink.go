@@ -45,6 +45,9 @@ type Sink struct {
 	// RecallTurns. The assistant text is the tool-model answer. A nil hook
 	// skips the week-file note.
 	OnLeave func(user, assistant string) error
+	// OnFacts is called after accepted facts are stored. The server promotes
+	// them into CORE.md. A nil hook leaves CORE.md unchanged.
+	OnFacts func(facts []Fact)
 }
 
 // NewSink starts the single cleanup worker and the single summary worker.
@@ -213,6 +216,10 @@ func (s *Sink) sumLoop() {
 		}
 		if err := s.st.PutSummary(sum, facts); err != nil {
 			log.Printf("[memory] summary write: %v", err)
+			continue
+		}
+		if s.OnFacts != nil && len(facts) > 0 {
+			s.OnFacts(append([]Fact(nil), facts...))
 		}
 	}
 }
@@ -253,16 +260,29 @@ func (s *Sink) write(user string, uq Quality, assistant string, had bool) {
 		return
 	}
 	s.written = true
+	streamlined := s.cfg != nil && s.cfg().Streamlined
 	s.mu.Unlock()
 	aq := QualityMissing
 	if assistant != "" {
 		aq = QualityClean
+	}
+	var matched []Fact
+	if !streamlined && uq == QualityClean {
+		if f, ok := MatchFact(user, time.Now()); ok {
+			s.st.mu.Lock()
+			s.st.putFact(f)
+			s.st.mu.Unlock()
+			matched = []Fact{f}
+		}
 	}
 	if err := s.st.Append(Exchange{
 		At: time.Now(), User: user, UserQ: uq, Assistant: assistant, AssistQ: aq,
 	}); err != nil {
 		log.Printf("[memory] append: %v", err)
 		return
+	}
+	if len(matched) > 0 && s.OnFacts != nil {
+		s.OnFacts(matched)
 	}
 	if s.OnLeave != nil {
 		if ex, ok := s.st.LeftRecall(); ok && strings.TrimSpace(ex.Assistant) != "" {

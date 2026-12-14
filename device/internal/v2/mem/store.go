@@ -564,19 +564,58 @@ func oneLine(s string) string {
 }
 
 // Promote writes entries into CORE.md, dropping the oldest until the cap holds.
+// A fact line "key: value" replaces an older core line with the same key.
+// An empty list does not rewrite the file. Weekly consolidation is not consulted.
 func (s *Store) Promote(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, err := readFileEntries(s.corePath(), true)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	cur = append(cur, entries...)
+	cur = mergeCore(cur, entries)
 	if err := s.writeCore(cur); err != nil {
 		return err
 	}
 	s.gen++
 	return nil
+}
+
+func mergeCore(cur, add []Entry) []Entry {
+	for _, n := range add {
+		text := strings.TrimSpace(n.Text)
+		if text == "" {
+			continue
+		}
+		n.Text = text
+		if key, ok := factKey(text); ok {
+			kept := make([]Entry, 0, len(cur))
+			for _, e := range cur {
+				if k, yes := factKey(e.Text); yes && k == key {
+					continue
+				}
+				kept = append(kept, e)
+			}
+			cur = kept
+		}
+		cur = append(cur, n)
+	}
+	return cur
+}
+
+func factKey(text string) (string, bool) {
+	i := strings.Index(text, ": ")
+	if i <= 0 {
+		return "", false
+	}
+	key := strings.ToLower(strings.TrimSpace(text[:i]))
+	if key == "" || strings.ContainsAny(key, "\r\n") {
+		return "", false
+	}
+	return key, true
 }
 
 // Expire removes core and log lines whose until date is before now.
