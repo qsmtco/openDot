@@ -25,7 +25,9 @@ func (rt *Runtime) Start(ctx context.Context, audioOK, networkOK func() bool) {
 		if rt.Mem == nil {
 			return
 		}
-		_ = rt.Mem.Rebuild(ctx)
+		if err := rt.Mem.Rebuild(ctx); err != nil {
+			log.Printf("[mem] rebuild index: %v", err)
+		}
 	}()
 }
 
