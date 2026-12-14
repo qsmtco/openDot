@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -766,26 +767,70 @@ func oneLine(s string) string {
 }
 
 // Promote writes entries into CORE.md, dropping the oldest until the cap holds.
+// A fact line "key: value" replaces an older core line with the same key.
+// An empty list does not rewrite the file. Weekly consolidation is not consulted.
 func (s *Store) Promote(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, err := readFileEntries(s.corePath(), true)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	cur = append(cur, entries...)
 	// New target entries hard-fail here, before any file is touched;
-	// writeCore then only quarantines pre-existing bad lines.
+	// writeCore then only quarantines pre-existing bad lines. A promoted
+	// "key: value" fact replaces an older core line with the same key
+	// (mergeCore, salvaged from PR #40); the quarantine count is logged
+	// since Promote's only production caller is gone with the v1 sink.
 	for _, e := range entries {
 		if _, err := format(e); err != nil {
 			return err
 		}
 	}
-	if _, err := s.writeCore(cur); err != nil {
+	cur = mergeCore(cur, entries)
+	if dropped, err := s.writeCore(cur); err != nil {
 		return err
+	} else if dropped > 0 {
+		log.Printf("[mem] promote quarantined %d unreadable core line(s)", dropped)
 	}
 	s.gen++
 	return nil
+}
+
+func mergeCore(cur, add []Entry) []Entry {
+	for _, n := range add {
+		text := strings.TrimSpace(n.Text)
+		if text == "" {
+			continue
+		}
+		n.Text = text
+		if key, ok := factKey(text); ok {
+			kept := make([]Entry, 0, len(cur))
+			for _, e := range cur {
+				if k, yes := factKey(e.Text); yes && k == key {
+					continue
+				}
+				kept = append(kept, e)
+			}
+			cur = kept
+		}
+		cur = append(cur, n)
+	}
+	return cur
+}
+
+func factKey(text string) (string, bool) {
+	i := strings.Index(text, ": ")
+	if i <= 0 {
+		return "", false
+	}
+	key := strings.ToLower(strings.TrimSpace(text[:i]))
+	if key == "" || strings.ContainsAny(key, "\r\n") {
+		return "", false
+	}
+	return key, true
 }
 
 // Expire removes core and log lines whose until date is before now.
