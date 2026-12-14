@@ -28,13 +28,15 @@ import (
 //go:embed page.html static/logo.jpg
 var pageFS embed.FS
 
-// Memory is the settings page's view of the store. Nil means the memory
-// package is not linked: those four routes answer 503.
+// Memory is the settings page's view of the store (SPEC §4.4): the v2
+// Markdown store. Nil means the memory package is not linked: those four
+// routes answer 503.
 type Memory interface {
-	Stats() (bytes int, turns int)
+	Stats() (bytes int, entries int)
 	Export() ([]byte, error)
 	Import(data []byte) error
 	Clear() error
+	CoreTokens() int
 }
 
 // Paths are the files the daemon and init share. Tests point them at a temp dir.
@@ -78,8 +80,6 @@ var wakeModels = []string{
 	"hey_rhasspy_v0.1",
 	"hey_coco",
 }
-
-const transcribeWarn = "Transcription is sent to a different host. That host's terms apply to the audio."
 
 // App is the settings and setup HTTP API.
 type App struct {
@@ -190,13 +190,11 @@ func (a *App) getRoot(w http.ResponseWriter, r *http.Request) {
 		a.render(w, view)
 		return
 	}
-	if hostsDiffer(cfg.TranscribeURL, cfg.ToolEndpoint) {
-		view.TranscribeWarn = transcribeWarn
-	}
 	a.mu.Lock()
 	a.mu.Unlock()
 	if a.Mem != nil {
-		view.MemBytes, view.MemTurns = a.Mem.Stats()
+		view.MemBytes, view.MemEntries = a.Mem.Stats()
+		view.MemCoreTokens = a.Mem.CoreTokens()
 	}
 	a.render(w, view)
 }
@@ -523,21 +521,6 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 		next.Temperature = &n
 	}
 	next.WakeModel = f.Get("wakeModel")
-	if _, ok := f["transcribeUrl"]; ok {
-		next.TranscribeURL = f.Get("transcribeUrl")
-	}
-	if _, ok := f["transcribeModel"]; ok {
-		next.TranscribeModel = f.Get("transcribeModel")
-	}
-	if _, ok := f["cleanupUrl"]; ok {
-		next.CleanupURL = f.Get("cleanupUrl")
-	}
-	if _, ok := f["cleanupModel"]; ok {
-		next.CleanupModel = f.Get("cleanupModel")
-	}
-	if _, ok := f["cleanupOn"]; ok {
-		next.CleanupOn = f.Get("cleanupOn") == "1"
-	}
 	next.MemoryOn = f.Get("memoryOn") == "1"
 	if n, err := strconv.Atoi(f.Get("recentTurns")); err == nil {
 		if n < 10 {
@@ -547,15 +530,6 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 			n = 20
 		}
 		next.RecentTurns = n
-	}
-	if n, err := strconv.Atoi(f.Get("summaryEvery")); err == nil {
-		if n < 5 {
-			n = 5
-		}
-		if n > 30 {
-			n = 30
-		}
-		next.SummaryEvery = n
 	}
 	if n, err := strconv.Atoi(f.Get("volume")); err == nil {
 		if n < 0 {
@@ -617,14 +591,8 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("assistantName", a.AssistantName != b.AssistantName)
 	add("system", a.System != b.System)
 	add("wakeModel", a.WakeModel != b.WakeModel)
-	add("transcribeUrl", a.TranscribeURL != b.TranscribeURL)
-	add("transcribeModel", a.TranscribeModel != b.TranscribeModel)
-	add("cleanupUrl", a.CleanupURL != b.CleanupURL)
-	add("cleanupModel", a.CleanupModel != b.CleanupModel)
-	add("cleanupOn", a.CleanupOn != b.CleanupOn)
 	add("memoryOn", a.MemoryOn != b.MemoryOn)
 	add("recentTurns", a.RecentTurns != b.RecentTurns)
-	add("summaryEvery", a.SummaryEvery != b.SummaryEvery)
 	add("volume", a.Volume != b.Volume)
 	return out
 }
@@ -651,7 +619,7 @@ func (a *App) getMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	b, n := a.Mem.Stats()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]int{"bytes": b, "turns": n})
+	_ = json.NewEncoder(w).Encode(map[string]int{"bytes": b, "entries": n})
 }
 
 func (a *App) getExport(w http.ResponseWriter, r *http.Request) {
@@ -667,8 +635,8 @@ func (a *App) getExport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", `attachment; filename="opendot-memory.json"`)
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="opendot-memory.zip"`)
 	_, _ = w.Write(b)
 }
 
@@ -734,7 +702,10 @@ func (a *App) postReset(w http.ResponseWriter, r *http.Request) {
 	_ = osRemove(a.Paths.Config)
 	_ = osRemove(a.Paths.WpaConf)
 	_ = osRemove(a.Paths.AnnouncePending)
+	_ = osRemove(filepath.Join(filepath.Dir(a.Paths.Config), "memory.json"))
 	if a.Mem != nil {
+		// v2 store (§4.4): Clear removes CORE.md, every week file, and the
+		// index — not just the legacy memory.json above.
 		_ = a.Mem.Clear()
 	}
 	if err := writeEmpty(a.Paths.SetupRequested); err != nil {
@@ -808,28 +779,19 @@ type pageView struct {
 	TokenSet          bool
 	Temp              string
 	Wake              []wakeOpt
-	TranscribeWarn    string
 	IP                string
 	UniqueHost        string
 	ShortHost         string
 	PrimaryHost       string
 	ShowShortHost     bool
 	MemBytes          int
-	MemTurns          int
+	MemEntries        int
+	MemCoreTokens     int
 }
 
 type wakeOpt struct {
 	ID       string
 	Selected bool
-}
-
-func hostsDiffer(a, b string) bool {
-	ua, err1 := url.Parse(a)
-	ub, err2 := url.Parse(b)
-	if err1 != nil || err2 != nil || ua.Host == "" || ub.Host == "" {
-		return false
-	}
-	return !strings.EqualFold(ua.Host, ub.Host)
 }
 
 func lanIP() string {

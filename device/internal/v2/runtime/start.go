@@ -2,10 +2,12 @@ package runtime
 
 import (
 	"context"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/v2/llm"
 	"github.com/wilbowes/EchoMuse/internal/v2/update"
@@ -99,18 +101,40 @@ func (rt *Runtime) maybeRollover() {
 	if rt.Mem == nil {
 		return
 	}
+	// Memory off means no week creation, no Expire, no model rewrite
+	// (§3 truth table) — the gate is on the effective config, and it
+	// runs before the cap push so an off device is completely dormant.
+	if !rt.cfg().MemoryOn {
+		return
+	}
+	// One cap read per rollover, not per fit under the store lock; only a
+	// successfully-read config pushes (last-good otherwise).
+	if cfgOK, ok := opendotcfg.ReadOK(rt.ConfigPath); ok {
+		rt.Mem.SetMaxTok(cfgOK.V2.CoreMaxTokens)
+	}
 	now := rt.now()
 	if err := rt.Mem.EnsureWeek(now); err != nil {
 		return
 	}
-	marker := rt.Mem.WeekFile(now) + ".consolidated"
-	if _, err := os.Stat(marker); err == nil {
+	// Catch-up (§4.5): ConsolidateBatch iterates unprocessed PAST week
+	// files oldest-first with a marker per week file, capped at 8 per
+	// run — a boot on Wednesday consolidates the missed Sunday's week,
+	// not the current one. The skip/reject reason is logged here at
+	// log.Printf level (Consolidate reporting), not only in an audit line.
+	res, err := rt.Mem.ConsolidateBatch(now, 8, rt.consolidate)
+	if err != nil {
+		log.Printf("[mem] consolidation: %v", err)
 		return
 	}
-	if _, err := rt.Mem.Consolidate(now, rt.consolidate); err != nil {
-		return
+	if res.SkipReason != "" {
+		log.Printf("[mem] consolidation: %s", res.SkipReason)
 	}
-	_ = os.WriteFile(marker, []byte("ok\n"), 0o600)
+	if res.Quarantined > 0 {
+		log.Printf("[mem] consolidation: quarantined %d unreadable line(s)", res.Quarantined)
+	}
+	if res.WeeksSkipped > 0 {
+		log.Printf("[mem] consolidation: %d week(s) deferred to next run (batch cap)", res.WeeksSkipped)
+	}
 }
 
 func (rt *Runtime) consolidate(core, week string) (string, error) {

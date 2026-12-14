@@ -608,13 +608,13 @@ footer{
       <input type="checkbox" name="memoryOn" value="1" {{if .Cfg.MemoryOn}}checked{{end}}>
       <span>Keep local conversation memory</span>
     </label>
-    <div class="stats">{{.MemBytes}} bytes · {{.MemTurns}} turns stored</div>
+    <p>When off, the Dot forgets nothing it already stored, but reads nothing, saves nothing, and cannot search memory. Turn it off before handing the Dot to someone else.</p>
+    <div class="stats">{{.MemBytes}} bytes · {{.MemEntries}} entries · {{.MemCoreTokens}} / {{.Cfg.V2.CoreMaxTokens}} CORE tokens</div>
 
     <details>
       <summary>Memory tuning</summary>
       <div class="grid-2">
         <label>Recent turns (10–20)<input name="recentTurns" type="number" min="10" max="20" value="{{.Cfg.RecentTurns}}"></label>
-        <label>Summary every (5–30)<input name="summaryEvery" type="number" min="5" max="30" value="{{.Cfg.SummaryEvery}}"></label>
       </div>
     </details>
 
@@ -648,6 +648,7 @@ footer{
       <label>Max results<input name="webSearchMaxResults" type="number" min="1" max="10" value="{{.Cfg.V2.WebSearchMaxResults}}"></label>
     </div>
     <label class="check"><input type="checkbox" name="memorySearch" value="1" {{if .Cfg.V2.MemorySearch}}checked{{end}}><span>Memory search</span></label>
+    <p>Memory search only applies when conversation memory is on.</p>
     <label class="check"><input type="checkbox" name="memoryConsolidation" value="1" {{if .Cfg.V2.MemoryConsolidation}}checked{{end}}><span>Sunday memory consolidation</span></label>
     <label>Core cap<input name="coreMaxTokens" type="number" min="1500" max="2000" value="{{.Cfg.V2.CoreMaxTokens}}"></label>
     <div class="grid-2">
@@ -717,12 +718,12 @@ footer{
 
 <section class="card">
   <h2>Memory Backup</h2>
-  <p>Download, restore, or clear the on-device conversation memory JSON file.</p>
+  <p>Export covers everything the Dot remembers. Download, restore, or clear the on-device memory.</p>
   <form method="get" action="/memory/export">
     <button class="btn-secondary" type="submit">Export memory</button>
   </form>
   <form method="post" action="/memory/import" enctype="multipart/form-data">
-    <label>Import memory JSON<input type="file" name="file" accept=".json,application/json"></label>
+    <label>Import memory<input type="file" name="file" accept=".zip,application/zip"></label>
     <button class="btn-secondary" type="submit">Import memory</button>
   </form>
   <div class="divider"></div>

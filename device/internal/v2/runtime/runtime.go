@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -100,8 +101,16 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	if model == "" {
 		model = opendotcfg.DefaultTextModel
 	}
+	// The CORE cap is read once per turn, not per fit under the store
+	// lock. Only a successfully-read config pushes: Read falls back to
+	// defaults on failure, which must not silently reset a custom cap.
+	if rt.Mem != nil {
+		if cfgOK, ok := opendotcfg.ReadOK(rt.ConfigPath); ok {
+			rt.Mem.SetMaxTok(cfgOK.V2.CoreMaxTokens)
+		}
+	}
 	var hist []llm.Message
-	if rt.History != nil {
+	if cfg.MemoryOn && rt.History != nil {
 		for _, h := range rt.History() {
 			if h.Role == "user" || h.Role == "assistant" {
 				hist = append(hist, llm.Message{Role: h.Role, Content: h.Text})
@@ -243,7 +252,7 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 	case "memory_search":
 		return rt.memorySearch(ctx, arg(call.Args, "query"))
 	case "memory_write":
-		return rt.memoryWrite(arg(call.Args, "op"), arg(call.Args, "text"), arg(call.Args, "target"), arg(call.Args, "until"))
+		return rt.memoryWriteCall(call.Args)
 	case "web_search":
 		return rt.web(ctx, cfg, arg(call.Args, "query"))
 	case "read_email":
@@ -284,8 +293,6 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "self_update", Description: "Check for a program update and install a daemon update.", Parameters: toolParams(nil, nil)},
 		{Name: "update_settings", Description: "Change one device setting.", Parameters: toolParams([]string{"key", "value"}, []string{"key", "value"})},
 		{Name: "undo_settings", Description: "Undo the last settings change.", Parameters: toolParams(nil, nil)},
-		{Name: "memory_search", Description: "Search notes and long-term memory.", Parameters: toolParams([]string{"query"}, []string{"query"})},
-		{Name: "memory_write", Description: "Save, replace, or delete a note. op is append, replace, or delete. target names the existing note for replace or delete.", Parameters: toolParams([]string{"op", "text", "target", "until"}, []string{"op", "text"})},
 		{Name: "web_search", Description: "Look up a current fact on the web. Use this when the person asks to search, look up, or check today's information.", Parameters: toolParams([]string{"query"}, []string{"query"})},
 		{Name: "read_email", Description: "Read matching email.", Parameters: toolParams([]string{"query"}, []string{"query"})},
 		{Name: "search_email", Description: "Search the mailbox.", Parameters: toolParams([]string{"query"}, []string{"query"})},
@@ -301,6 +308,14 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "set_reminder", Description: "Set a reminder. when is when it should fire.", Parameters: toolParams([]string{"text", "when"}, []string{"text", "when"})},
 		{Name: "list_reminders", Description: "List reminders.", Parameters: toolParams(nil, nil)},
 		{Name: "cancel_reminder", Description: "Cancel a reminder by its text.", Parameters: toolParams([]string{"text"}, []string{"text"})},
+	}
+	// Memory tools are advertised only while memory is on. A disabled
+	// feature must not be offered for the model to call and be refused.
+	if cfg.MemoryOn && cfg.V2.MemorySearch {
+		out = append(out, llm.Tool{Name: "memory_search", Description: "Search notes and long-term memory.", Parameters: toolParams([]string{"query"}, []string{"query"})})
+	}
+	if cfg.MemoryOn {
+		out = append(out, llm.Tool{Name: "memory_write", Description: "Save, replace, or delete a note. op is append, replace, or delete. target names the existing note for replace or delete.", Parameters: toolParams([]string{"op", "text", "target", "until", "ordinal"}, []string{"op", "text"})})
 	}
 	if cfg.SMSReady() {
 		out = append(out, llm.Tool{Name: "send_sms", Description: "Send a text message. Sending waits for a later yes.", Parameters: toolParams([]string{"to", "body"}, []string{"to", "body"})})
@@ -343,7 +358,7 @@ func (rt *Runtime) hearingSystem(cfg opendotcfg.File, interrupted bool) string {
 		b.WriteString(name)
 		b.WriteString(".")
 	}
-	if rt.Mem != nil {
+	if cfg.MemoryOn && rt.Mem != nil {
 		if core := rt.Mem.CoreText(); core != "" {
 			b.WriteString("\n\nCORE:\n")
 			b.WriteString(core)
@@ -476,7 +491,7 @@ func (rt *Runtime) updateSettings(cfg opendotcfg.File, key, value string) (outco
 		if ch.Key == "volume" && rt.Volume != nil {
 			rt.Volume(next.Volume)
 		}
-		if rt.Mem != nil {
+		if rt.Mem != nil && cur.MemoryOn {
 			_ = rt.Mem.AuditLine(settings.Audit(rt.now().Format("2006-01-02"), ch.Key, old, ch.Value))
 		}
 		return ch.Readback, nil
@@ -510,8 +525,10 @@ func (rt *Runtime) undo() (outcome, error) {
 
 func (rt *Runtime) memorySearch(ctx context.Context, q string) (outcome, error) {
 	cfg := rt.cfg()
-	if !cfg.V2.MemorySearch {
-		return outcome{}, errors.New("memory search is off")
+	// A refusal outcome, not an error: a stale model call must not fail
+	// the turn when the switch is off.
+	if !cfg.MemoryOn || !cfg.V2.MemorySearch {
+		return outcome{text: "Memory is off.", exact: "Memory is off.", log: "refused", ok: false}, nil
 	}
 	if rt.Mem == nil {
 		return outcome{}, errors.New("memory is not available")
@@ -530,7 +547,56 @@ func (rt *Runtime) memorySearch(ctx context.Context, q string) (outcome, error) 
 	return outcome{text: b.String(), log: "hits", ok: true}, nil
 }
 
-func (rt *Runtime) memoryWrite(op, text, target, until string) (outcome, error) {
+// memoryWriteCall is the exec entry for memory_write. It parses the
+// optional ordinal from the raw args (arg alone cannot tell an absent
+// ordinal from a null one) and hands the ordinal decision to memoryWrite.
+func (rt *Runtime) memoryWriteCall(raw string) (outcome, error) {
+	op := arg(raw, "op")
+	ordinal, present, null, err := parseOrdinal(raw)
+	if err != nil {
+		return outcome{}, err
+	}
+	return rt.memoryWrite(op, arg(raw, "text"), arg(raw, "target"), arg(raw, "until"), ordinal, present, null)
+}
+
+// parseOrdinal reads the optional memory_write ordinal. Absent is (0,
+// false, false); a present JSON number or integer string is parsed with
+// strconv.Atoi over arg's %g form. A present but unparseable, fractional,
+// or negative value is an error. A JSON null reports null so the caller
+// can refuse it when more than one entry matches; with a single match it
+// names that entry. A string "null" parses as the word null. Any other
+// JSON type (bool, object, array) is an error.
+func parseOrdinal(raw string) (n int, present, null bool, err error) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return 0, false, false, nil
+	}
+	v, ok := m["ordinal"]
+	if !ok {
+		return 0, false, false, nil
+	}
+	s := strings.TrimSpace(string(v))
+	if s == "null" {
+		return 0, true, true, nil
+	}
+	text := arg(raw, "ordinal")
+	if text == "" {
+		return 0, true, false, errors.New("ordinal must be a whole number")
+	}
+	n, err = strconv.Atoi(text)
+	if err != nil || n < 0 {
+		return 0, true, false, errors.New("ordinal must be a whole number")
+	}
+	return n, true, false, nil
+}
+
+func (rt *Runtime) memoryWrite(op, text, target, until string, ordinal int, ordinalPresent, ordinalNull bool) (outcome, error) {
+	cfg := rt.cfg()
+	// Refuse before any store call while memory is off. This is an
+	// outcome, not an error, so a stale call cannot fail the turn.
+	if !cfg.MemoryOn {
+		return outcome{text: "Memory is off.", exact: "Memory is off.", log: "refused", ok: false}, nil
+	}
 	if rt.Mem == nil {
 		return outcome{}, errors.New("memory is not available")
 	}
@@ -560,7 +626,12 @@ func (rt *Runtime) memoryWrite(op, text, target, until string) (outcome, error) 
 		if len(found) == 0 {
 			return outcome{}, errors.New("I don't have anything remembered about that")
 		}
-		if len(found) > 1 {
+		if len(found) > 1 && ordinalNull {
+			return outcome{}, errors.New("which entry should change")
+		}
+		// An explicit ordinal picks the named duplicate directly; without
+		// one the model is asked which entry it meant.
+		if len(found) > 1 && !ordinalPresent {
 			var b strings.Builder
 			b.WriteString("Which one? ")
 			for i, e := range found {
@@ -571,19 +642,52 @@ func (rt *Runtime) memoryWrite(op, text, target, until string) (outcome, error) 
 			}
 			return outcome{text: b.String(), exact: b.String(), log: "ask", ok: true}, nil
 		}
-		id := found[0].ID
-		read := "Forget this: " + found[0].Text + "?"
+		if ordinal >= len(found) {
+			return outcome{}, errors.New("which entry should change")
+		}
+		nth := ordinal
+		id := found[nth].ID
+		until := found[nth].Until
+		read := "Forget this: " + found[nth].Text + "?"
+		// The staged run re-reads config at execution time and re-finds
+		// the target: a switch-off, a clear that emptied the store, or a
+		// renumbering since staging refuses instead of deleting whatever
+		// now sits at position nth. Position alone is not identity, and
+		// neither is the ID alone (idOf excludes Until) — verify the
+		// (ID, Until) tuple.
 		run := func(context.Context) (string, error) {
-			if err := rt.Mem.Delete(id); err != nil {
+			if !rt.cfg().MemoryOn {
+				return "Memory is off.", errors.New("memory is off")
+			}
+			cur, err := rt.Mem.Find(target)
+			if err != nil || nth >= len(cur) || cur[nth].ID != id || !cur[nth].Until.Equal(until) {
+				return "That entry is no longer there.", errors.New("entry no longer there")
+			}
+			dropped, err := rt.Mem.DeleteAt(id, nth)
+			if err != nil {
 				return "I could not forget that.", err
+			}
+			if dropped > 0 {
+				return fmt.Sprintf("Forgotten, and dropped %d unreadable line(s).", dropped), nil
 			}
 			return "Forgotten.", nil
 		}
 		if op == "replace" {
-			read = "Replace \"" + found[0].Text + "\" with \"" + text + "\"?"
+			read = "Replace \"" + found[nth].Text + "\" with \"" + text + "\"?"
 			run = func(context.Context) (string, error) {
-				if _, err := rt.Mem.Replace(id, text); err != nil {
+				if !rt.cfg().MemoryOn {
+					return "Memory is off.", errors.New("memory is off")
+				}
+				cur, err := rt.Mem.Find(target)
+				if err != nil || nth >= len(cur) || cur[nth].ID != id || !cur[nth].Until.Equal(until) {
+					return "That entry is no longer there.", errors.New("entry no longer there")
+				}
+				_, dropped, err := rt.Mem.ReplaceAt(id, text, nth)
+				if err != nil {
 					return "I could not change that.", err
+				}
+				if dropped > 0 {
+					return fmt.Sprintf("Updated, and dropped %d unreadable line(s).", dropped), nil
 				}
 				return "Updated.", nil
 			}

@@ -1,6 +1,7 @@
 package opendotcfg
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,46 @@ import (
 
 	"github.com/wilbowes/EchoMuse/internal/turn"
 )
+
+// R-14: a legacy config.json carrying the removed keys (transcribeUrl,
+// transcribeModel, cleanupUrl, cleanupModel, cleanupOn, summaryEvery)
+// still loads, every surviving key round-trips (a silent Defaults()
+// fallback on unmarshal error must be detected, not masked), and a save
+// does not reintroduce the removed keys.
+func TestLegacyConfigKeysIgnored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := []byte(`{"version":1,"toolEndpoint":"https://tool.example/v1","speechEndpoint":"https://speech.example/v1","model":"m1","token":"tok","voice":"coral","system":"Be brief.","memoryOn":false,"recentTurns":12,"volume":40,"transcribeUrl":"https://old.example/stt","transcribeModel":"whisper-x","cleanupUrl":"https://old.example/clean","cleanupModel":"clean-x","cleanupOn":true,"summaryEvery":7}`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, ok := ReadOK(path)
+	if !ok {
+		t.Fatal("legacy config must load (ok=false means silent Defaults fallback)")
+	}
+	if f.ToolEndpoint != "https://tool.example/v1" || f.Model != "m1" || f.Token != "tok" || f.Voice != "coral" || f.MemoryOn || f.RecentTurns != 12 || f.Volume != 40 {
+		t.Fatalf("surviving keys did not round-trip: %+v", f)
+	}
+	if err := Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, dead := range []string{"transcribeUrl", "transcribeModel", "cleanupUrl", "cleanupModel", "cleanupOn", "summaryEvery"} {
+		if _, present := m[dead]; present {
+			t.Fatalf("save reintroduced removed key %q", dead)
+		}
+	}
+	if m["model"] != "m1" || m["recentTurns"] != float64(12) {
+		t.Fatalf("saved file lost surviving keys: %s", out)
+	}
+}
 
 func TestMissingFileUsesDefaults(t *testing.T) {
 	cfg := Load(filepath.Join(t.TempDir(), "nope.json"))

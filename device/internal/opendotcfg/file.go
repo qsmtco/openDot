@@ -25,30 +25,24 @@ const DefaultInstructions = "You are a voice assistant. There is no screen. Keep
 
 // File is the on-disk settings document.
 type File struct {
-	Version         int      `json:"version"`
-	PinHash         string   `json:"pinHash,omitempty"`
-	ToolEndpoint    string   `json:"toolEndpoint"`
-	SpeechEndpoint  string   `json:"speechEndpoint"`
-	Model           string   `json:"model"`
-	Token           string   `json:"token,omitempty"`
-	Voice           string   `json:"voice"`
-	DecisionModel   string   `json:"decisionModel,omitempty"`
-	AckTask         string   `json:"ackTask"`
-	AckLookup       string   `json:"ackLookup"`
-	Instructions    string   `json:"instructions"`
-	AssistantName   string   `json:"assistantName"`
-	System          string   `json:"system"`
-	Temperature     *float64 `json:"temperature,omitempty"`
-	WakeModel       string   `json:"wakeModel"`
-	TranscribeURL   string   `json:"transcribeUrl"`
-	TranscribeModel string   `json:"transcribeModel"`
-	CleanupURL      string   `json:"cleanupUrl"`
-	CleanupModel    string   `json:"cleanupModel"`
-	CleanupOn       bool     `json:"cleanupOn"`
-	MemoryOn        bool     `json:"memoryOn"`
-	RecentTurns     int      `json:"recentTurns"`
-	SummaryEvery    int      `json:"summaryEvery"`
-	Volume          int      `json:"volume"`
+	Version        int      `json:"version"`
+	PinHash        string   `json:"pinHash,omitempty"`
+	ToolEndpoint   string   `json:"toolEndpoint"`
+	SpeechEndpoint string   `json:"speechEndpoint"`
+	Model          string   `json:"model"`
+	Token          string   `json:"token,omitempty"`
+	Voice          string   `json:"voice"`
+	DecisionModel  string   `json:"decisionModel,omitempty"`
+	AckTask        string   `json:"ackTask"`
+	AckLookup      string   `json:"ackLookup"`
+	Instructions   string   `json:"instructions"`
+	AssistantName  string   `json:"assistantName"`
+	System         string   `json:"system"`
+	Temperature    *float64 `json:"temperature,omitempty"`
+	WakeModel      string   `json:"wakeModel"`
+	MemoryOn       bool     `json:"memoryOn"`
+	RecentTurns    int      `json:"recentTurns"`
+	Volume         int      `json:"volume"`
 	// V2 is the Version 2 tool settings. A file written before V2 leaves
 	// this at the Defaults value because the overlay pointer stays nil.
 	V2 V2 `json:"v2"`
@@ -57,70 +51,67 @@ type File struct {
 // Defaults is a missing file: nothing is created until the first save.
 func Defaults() File {
 	return File{
-		Version:         1,
-		ToolEndpoint:    turn.DefaultEndpoint,
-		SpeechEndpoint:  turn.DefaultSpeechEndpoint,
-		Model:           turn.DefaultModel,
-		DecisionModel:   turn.AckTurboModel,
-		AckTask:         turn.AckTaskPhrase,
-		AckLookup:       turn.AckLookupPhrase,
-		Instructions:    DefaultInstructions,
-		System:          DefaultSystem,
-		WakeModel:       turn.DefaultWake,
-		TranscribeURL:   "https://openrouter.ai/api/v1/audio/transcriptions",
-		TranscribeModel: "openai/whisper-large-v3-turbo",
-		CleanupURL:      turn.DefaultEndpoint,
-		CleanupModel:    "google/gemini-2.5-flash-lite",
-		CleanupOn:       true,
-		MemoryOn:        true,
-		RecentTurns:     16,
-		SummaryEvery:    10,
-		Volume:          100,
-		V2:              defaultV2(),
+		Version:        1,
+		ToolEndpoint:   turn.DefaultEndpoint,
+		SpeechEndpoint: turn.DefaultSpeechEndpoint,
+		Model:          turn.DefaultModel,
+		DecisionModel:  turn.AckTurboModel,
+		AckTask:        turn.AckTaskPhrase,
+		AckLookup:      turn.AckLookupPhrase,
+		Instructions:   DefaultInstructions,
+		System:         DefaultSystem,
+		WakeModel:      turn.DefaultWake,
+		MemoryOn:       true,
+		RecentTurns:    16,
+		Volume:         100,
+		V2:             defaultV2(),
 	}
 }
 
 type overlay struct {
-	Version         *int     `json:"version"`
-	PinHash         *string  `json:"pinHash"`
-	ToolEndpoint    *string  `json:"toolEndpoint"`
-	SpeechEndpoint  *string  `json:"speechEndpoint"`
-	Model           *string  `json:"model"`
-	Token           *string  `json:"token"`
-	Voice           *string  `json:"voice"`
-	DecisionModel   *string  `json:"decisionModel"`
-	AckTask         *string  `json:"ackTask"`
-	AckLookup       *string  `json:"ackLookup"`
-	Instructions    *string  `json:"instructions"`
-	AssistantName   *string  `json:"assistantName"`
-	System          *string  `json:"system"`
-	Temperature     *float64 `json:"temperature"`
-	WakeModel       *string  `json:"wakeModel"`
-	TranscribeURL   *string  `json:"transcribeUrl"`
-	TranscribeModel *string  `json:"transcribeModel"`
-	CleanupURL      *string  `json:"cleanupUrl"`
-	CleanupModel    *string  `json:"cleanupModel"`
-	CleanupOn       *bool    `json:"cleanupOn"`
-	MemoryOn        *bool    `json:"memoryOn"`
-	RecentTurns     *int     `json:"recentTurns"`
-	SummaryEvery    *int     `json:"summaryEvery"`
-	Volume          *int     `json:"volume"`
-	V2              *V2      `json:"v2"`
+	Version        *int     `json:"version"`
+	PinHash        *string  `json:"pinHash"`
+	ToolEndpoint   *string  `json:"toolEndpoint"`
+	SpeechEndpoint *string  `json:"speechEndpoint"`
+	Model          *string  `json:"model"`
+	Token          *string  `json:"token"`
+	Voice          *string  `json:"voice"`
+	DecisionModel  *string  `json:"decisionModel"`
+	AckTask        *string  `json:"ackTask"`
+	AckLookup      *string  `json:"ackLookup"`
+	Instructions   *string  `json:"instructions"`
+	AssistantName  *string  `json:"assistantName"`
+	System         *string  `json:"system"`
+	Temperature    *float64 `json:"temperature"`
+	WakeModel      *string  `json:"wakeModel"`
+	MemoryOn       *bool    `json:"memoryOn"`
+	RecentTurns    *int     `json:"recentTurns"`
+	Volume         *int     `json:"volume"`
+	V2             *V2      `json:"v2"`
 }
 
 // Read returns defaults when path is missing. It does not create the file.
 func Read(path string) File {
+	f, _ := ReadOK(path)
+	return f
+}
+
+// ReadOK is Read plus a success report: ok is true only when the file was
+// read and unmarshalled. A missing or corrupt file returns ok=false with
+// defaults, so callers that carry a last-good value (the CORE cap) can keep
+// it instead of silently resetting to the default.
+func ReadOK(path string) (File, bool) {
 	f := Defaults()
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return f
+		return f, false
 	}
 	var o overlay
 	if json.Unmarshal(b, &o) != nil {
-		return f
+		return f, false
 	}
 	apply(&f, o)
-	return f
+	return f, true
 }
 
 // AssistantNameText is the name sent with CORE. A blank name adds no line.
@@ -200,29 +191,11 @@ func apply(f *File, o overlay) {
 	if o.WakeModel != nil {
 		f.WakeModel = *o.WakeModel
 	}
-	if o.TranscribeURL != nil {
-		f.TranscribeURL = *o.TranscribeURL
-	}
-	if o.TranscribeModel != nil {
-		f.TranscribeModel = *o.TranscribeModel
-	}
-	if o.CleanupURL != nil {
-		f.CleanupURL = *o.CleanupURL
-	}
-	if o.CleanupModel != nil {
-		f.CleanupModel = *o.CleanupModel
-	}
-	if o.CleanupOn != nil {
-		f.CleanupOn = *o.CleanupOn
-	}
 	if o.MemoryOn != nil {
 		f.MemoryOn = *o.MemoryOn
 	}
 	if o.RecentTurns != nil {
 		f.RecentTurns = *o.RecentTurns
-	}
-	if o.SummaryEvery != nil {
-		f.SummaryEvery = *o.SummaryEvery
 	}
 	if o.Volume != nil {
 		f.Volume = *o.Volume
