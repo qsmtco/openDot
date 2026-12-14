@@ -3,6 +3,7 @@ package mem
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"math"
 	"os"
 	"sort"
@@ -219,7 +220,9 @@ func (s *Store) Search(ctx context.Context, query string, n int) ([]Hit, error) 
 	if s.gen == gen {
 		rawb, err := json.MarshalIndent(ix, "", "  ")
 		if err == nil {
-			_ = atomicfile.Write(s.indexPath(), append(rawb, '\n'), 0o600)
+			if err := atomicfile.Write(s.indexPath(), append(rawb, '\n'), 0o600); err != nil {
+				log.Printf("[mem] search: index write: %v", err)
+			}
 		}
 	}
 	return hits, nil
