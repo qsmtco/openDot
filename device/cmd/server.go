@@ -105,7 +105,7 @@ func main() {
 		}
 	}
 	log.SetOutput(os.Stdout)
-	log.Printf("EchoMuse %s starting", client.Version)
+	log.Printf("EchoMuse %s update-test starting", client.Version)
 	// Before anything dials: emOS has no netd for bionic's resolver.
 	platform.UseResolverFor(net.DefaultResolver, platform.Base())
 
