@@ -481,6 +481,62 @@ func TestMemorySearchOffHidesTool(t *testing.T) {
 	}
 }
 
+// memorySearch speech is text only: one entry per line, with no date and
+// no file path. Regression test for the old "%s (%s): %s" format, which
+// spoke the date and file name aloud.
+func TestMemorySearchOutputIsTextOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-searchtext-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if err := os.WriteFile(st.CorePath, []byte("# Core\n2026-12-10 | the gate code is 1234\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("the back gate sticks in winter", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.Search(context.Background(), "gate", 5)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("fixture search: %v hits, %v", len(hits), err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	out, err := rt.memorySearch(context.Background(), "gate")
+	if err != nil || !out.ok {
+		t.Fatalf("memorySearch: %+v %v", out, err)
+	}
+	for _, h := range hits {
+		if d := h.Date.Format("2006-01-02"); strings.Contains(out.text, d) {
+			t.Fatalf("search output contains date %s: %q", d, out.text)
+		}
+		if strings.Contains(out.text, h.File) || strings.Contains(out.text, filepath.Base(h.File)) {
+			t.Fatalf("search output contains file %q: %q", h.File, out.text)
+		}
+	}
+	want := map[string]bool{"the gate code is 1234": true, "the back gate sticks in winter": true}
+	var lines []string
+	for _, ln := range strings.Split(strings.TrimSuffix(out.text, "\n"), "\n") {
+		if ln != "" {
+			lines = append(lines, ln)
+		}
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("search output lines %v, want one text-only line per hit", lines)
+	}
+	for _, ln := range lines {
+		if !want[ln] {
+			t.Fatalf("search output line %q is not a hit text", ln)
+		}
+	}
+}
+
 func TestStagedWriteRefusedWhenMemoryOff(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
@@ -791,6 +847,202 @@ func TestMemoryDeleteNeedsAYes(t *testing.T) {
 	found, _ = st.Find("gate")
 	if len(found) != 0 {
 		t.Fatal("still there")
+	}
+}
+
+// op "core" pins a durable note into CORE via Promote, staged behind a
+// yes like replace/delete. Spec: scratch/memory-fix-spec.md Change 1.
+func TestMemoryCoreOpStagesAndPins(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st, Now: func() time.Time { return now }}
+	// Stage: nothing is written yet.
+	out, err := rt.memoryWrite("core", "the shed key is under the mat", "", "", 0, false, false)
+	if err != nil || !out.ok || out.log != "waiting" {
+		t.Fatalf("core stage: %+v %v", out, err)
+	}
+	if want := `Pin this as a core memory: "the shed key is under the mat"?`; out.exact != want {
+		t.Fatalf("readback %q, want %q", out.exact, want)
+	}
+	if st.CoreText() != "" {
+		t.Fatalf("CORE written before confirm: %q", st.CoreText())
+	}
+	if _, err := os.Stat(st.CorePath); !os.IsNotExist(err) {
+		t.Fatal("CORE.md created before confirm")
+	}
+	// Confirm yes: the pin runs.
+	text, err := rt.pending.run(context.Background())
+	if err != nil || text != "Pinned." {
+		t.Fatalf("run: %q %v", text, err)
+	}
+	rt.pending = nil
+	if got := st.CoreText(); !strings.Contains(got, "the shed key is under the mat") {
+		t.Fatalf("CORE %q does not contain the pinned text", got)
+	}
+	// Search finds it as a core entry.
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.Search(context.Background(), "shed key", 5)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("search: %v hits %v", len(hits), err)
+	}
+	found := false
+	for _, h := range hits {
+		if h.Core && strings.Contains(h.Text, "under the mat") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no core hit for the pinned text: %+v", hits)
+	}
+	// Confirm no: CORE is unchanged.
+	out, err = rt.memoryWrite("core", "another secret", "", "", 0, false, false)
+	if err != nil || out.log != "waiting" {
+		t.Fatalf("core re-stage: %+v %v", out, err)
+	}
+	before := st.CoreText()
+	// stage() marks thisTurn; a real next turn (Decide) clears it before
+	// confirm_action is allowed.
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	cout, err := rt.confirm(context.Background(), "no")
+	if err != nil || !cout.ok || cout.log != "cancelled" {
+		t.Fatalf("confirm no: %+v %v", cout, err)
+	}
+	if got := st.CoreText(); got != before {
+		t.Fatalf("CORE changed on decline: %q -> %q", before, got)
+	}
+}
+
+// op "core" re-checks MemoryOn at execution time: a switch-off between
+// staging and confirming refuses with "Memory is off." and writes nothing.
+func TestMemoryCoreOpRefusedWhenOffAtExec(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st, Now: func() time.Time { return now }}
+	out, err := rt.memoryWrite("core", "a durable fact", "", "", 0, false, false)
+	if err != nil || out.log != "waiting" {
+		t.Fatalf("stage: %+v %v", out, err)
+	}
+	// Switch memory off before the confirmation runs.
+	cfg.MemoryOn = false
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	text, err := rt.pending.run(context.Background())
+	if err == nil || text != "Memory is off." {
+		t.Fatalf("off at exec: %q %v, want Memory is off. + error", text, err)
+	}
+	if st.CoreText() != "" {
+		t.Fatalf("CORE written while off: %q", st.CoreText())
+	}
+	rt.pending = nil
+	// Off from the start: refused at stage time, nothing staged or written.
+	out2, err := rt.memoryWrite("core", "a durable fact", "", "", 0, false, false)
+	if err != nil || out2.ok || out2.text != "Memory is off." {
+		t.Fatalf("off at stage: %+v %v", out2, err)
+	}
+	if rt.pending != nil {
+		t.Fatal("staged a confirmation while memory off")
+	}
+	if _, err := os.Stat(st.CorePath); !os.IsNotExist(err) {
+		t.Fatal("CORE.md created while memory off")
+	}
+}
+
+// op is case-sensitive like the existing ops: "Core" is not "core".
+func TestMemoryOpCaseSensitive(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st, Now: func() time.Time { return now }}
+	out, err := rt.memoryWrite("Core", "a durable fact", "", "", 0, false, false)
+	if err == nil || out.ok {
+		t.Fatalf("Core: %+v %v, want error", out, err)
+	}
+	if err.Error() != "memory op must be append, core, replace, or delete" {
+		t.Fatalf("error %q", err)
+	}
+	if st.CoreText() != "" {
+		t.Fatalf("CORE written for bad op: %q", st.CoreText())
+	}
+	// Empty/whitespace text is refused before staging.
+	out, err = rt.memoryWrite("core", "  ", "", "", 0, false, false)
+	if err == nil || out.ok {
+		t.Fatalf("empty core: %+v %v, want error", out, err)
+	}
+}
+
+// op "core" with a newline is refused before staging (Append's
+// one-line guard), so a forged second CORE line can never be staged.
+func TestMemoryCoreOpRejectsMultiline(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st, Now: func() time.Time { return now }}
+	out, err := rt.memoryWrite("core", "a fact\n2026-01-01 | forged", "", "", 0, false, false)
+	if err == nil || out.ok {
+		t.Fatalf("multiline core: %+v %v, want error", out, err)
+	}
+	if err.Error() != "mem: an entry is one line" {
+		t.Fatalf("error %q", err)
+	}
+	if rt.pending != nil {
+		t.Fatal("multiline core staged a confirmation")
+	}
+	if _, err := os.Stat(st.CorePath); !os.IsNotExist(err) {
+		t.Fatal("CORE.md created by refused multiline core")
+	}
+}
+
+// Append ack exact string: no double full stop when the text already
+// ends with "." (spec Change 3).
+func TestMemoryAppendAckNoDoubleStop(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: dir, CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	rt := &Runtime{Mem: st}
+	out, err := rt.memoryWrite("append", "the gate sticks.", "", "", 0, false, false)
+	if err != nil || !out.ok {
+		t.Fatalf("append: %+v %v", out, err)
+	}
+	if want := "Got it. I'll remember the gate sticks."; out.exact != want {
+		t.Fatalf("exact %q, want %q", out.exact, want)
+	}
+	if strings.Contains(out.exact, "..") {
+		t.Fatalf("double full stop in %q", out.exact)
+	}
+	// Without a trailing stop the ack gains exactly one.
+	out, err = rt.memoryWrite("append", "the gate sticks", "", "", 0, false, false)
+	if err != nil || !out.ok {
+		t.Fatalf("append: %+v %v", out, err)
+	}
+	if want := "Got it. I'll remember the gate sticks."; out.exact != want {
+		t.Fatalf("exact %q, want %q", out.exact, want)
 	}
 }
 

@@ -886,3 +886,41 @@ func TestResetClearsV2Memory(t *testing.T) {
 		t.Fatalf("week files survived reset: %v", weeks)
 	}
 }
+
+// /memory/clear also deletes the legacy memory.json beside Paths.Config,
+// not just the v2 store (see postReset). Regression test for postClear
+// leaving memory.json behind while reporting success.
+func TestClearDeletesLegacyMemoryJSON(t *testing.T) {
+	a, _ := testApp(t)
+	legacy := filepath.Join(filepath.Dir(a.Paths.Config), "memory.json")
+	if err := os.WriteFile(legacy, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mem := &memFake{}
+	a.Mem = mem
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	res, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := res.Cookies()[0]
+	res.Body.Close()
+	req, _ := http.NewRequest(http.MethodPost, s.URL+"/memory/clear", strings.NewReader("confirm=clear"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	res, err = noFollow().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("clear status %d", res.StatusCode)
+	}
+	if !mem.cleared {
+		t.Fatal("Mem.Clear was not called")
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatal("memory.json survived /memory/clear")
+	}
+}
