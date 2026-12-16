@@ -154,16 +154,15 @@ type session struct {
 	sm    v2session.Machine
 	gate  v2session.Gate
 
-	playing      atomic.Bool
-	inSession    atomic.Bool
-	endReq       atomic.Bool
-	openedByWake bool
-	playCancel   atomic.Pointer[context.CancelFunc]
-	followBuf    []byte
-	deafUntil    time.Time
-	capturing    atomic.Bool
-	wake         atomic.Bool
-	button       atomic.Bool
+	playing    atomic.Bool
+	inSession  atomic.Bool
+	endReq     atomic.Bool
+	playCancel atomic.Pointer[context.CancelFunc]
+	followBuf  []byte
+	deafUntil  time.Time
+	capturing  atomic.Bool
+	wake       atomic.Bool
+	button     atomic.Bool
 
 	scorer      Scorer
 	scorerModel string
@@ -280,10 +279,96 @@ func (s *session) poll() {
 	}
 }
 
+// beginWakeGreet plays the greet clip the moment the wake word lands, then
+// opens follow-up listening. No capture or VAD runs first: speech spoken
+// together with the wake word is lost under the clip by design — the
+// natural flow is wake word, greeting, then the request. holdEar after a
+// played clip drops the mic backlog the clip queued (echo), so follow-up
+// does not hear the Dot answer itself. Every sayFixed fallback is also
+// followed by holdEar: sayFixed holds ear itself when a token is present,
+// and the unconditional re-arm is harmless — it covers sayFixed's
+// empty-token early return, which otherwise opens follow-up with no deaf
+// window. If the button cancels the clip (endReq via Action), neither
+// fallback nor holdEar runs: we paint blue and OpenFollow, and the next
+// onBatch/poll sees endReq and closeButton()s the session. On the
+// fallback paths a pending endReq suppresses the sayFixed speech but
+// holdEar still runs, so no echo window opens on the way to that close.
+// The cancel registers before the clip load (IO), and endReq is re-checked after
+// it: a press landing before the registration existed left Action with
+// nothing to invoke, so the re-check is what closes that window.
+func (s *session) beginWakeGreet() {
+	paint(s.ring, 0, 180, 0)
+	cfg := s.cfg()
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Register a cancellable ctx before loadAckPCM's IO, like playText
+	// does for TTS, so a button press (inSession was set before this
+	// runs; Action invokes playCancel) can interrupt the clip even if it
+	// lands mid-load. The deferred clear runs on every exit below; CAS
+	// clears only our own registration (a sayFixed fallback's playText
+	// stores and clears its own in the meantime — playText clears
+	// unconditionally, CAS is the stricter form of the same clear).
+	gctx, cancel := context.WithCancel(ctx)
+	s.playCancel.Store(&cancel)
+	defer func() {
+		s.playCancel.CompareAndSwap(&cancel, nil)
+		cancel()
+	}()
+	if pcm, err := loadAckPCM(cfg, "greet"); err == nil && len(pcm) > 0 {
+		// EndReq re-check: a press landing before the registration above
+		// existed (green paint / cfg read) left Action with nothing to
+		// invoke, and gctx derives from s.ctx, so the clip would play in
+		// full. If endReq is set by now, skip playback entirely — no
+		// sayFixed, no holdEar — and fall through to blue + OpenFollow;
+		// the next onBatch/poll closeButtons via endReq. The deferred
+		// CAS+cancel clears the registration on the way out.
+		if !s.endReq.Load() {
+			perr := s.playPCM(gctx, pcm)
+			// Snapshot before the deferred cancel() masks it.
+			cancelled := gctx.Err() != nil
+			if perr == nil {
+				s.holdEar()
+			} else if cancelled {
+				// Button-cancelled mid-play: no sayFixed fallback, no
+				// holdEar. Blue + OpenFollow still run; endReq closes
+				// the session on the next onBatch/poll (closeButton).
+			} else {
+				logf("turn: greet clip: %v", perr)
+				// Pending button-close suppresses fallback speech; holdEar
+				// stays so no echo window opens.
+				if !s.endReq.Load() {
+					s.sayFixed(v2session.ListeningLine)
+				}
+				s.holdEar()
+			}
+		}
+	} else {
+		// Pending button-close suppresses fallback speech; holdEar
+		// stays so no echo window opens.
+		if !s.endReq.Load() {
+			s.sayFixed(v2session.ListeningLine)
+		}
+		s.holdEar()
+	}
+	paint(s.ring, 0, 80, 180)
+	s.sm.OpenFollow()
+}
+
 func (s *session) begin(mono []byte, lin float64) {
 	button := s.button.Swap(false)
 	woke := s.wake.Swap(false)
 	if (!button && !woke) || s.playing.Load() || s.capturing.Load() {
+		return
+	}
+	if woke && !button && s.hooks.Follow.Enabled {
+		// Instant greet: play before any capture, VAD, or machine setup.
+		// Do not call sm.Wake here — OpenFollow (in beginWakeGreet) sets
+		// FollowUp+deadline from Idle; sm.Wake(true) would set Listening
+		// first and then be overridden.
+		s.inSession.Store(true)
+		s.beginWakeGreet()
 		return
 	}
 	drop := 0
@@ -298,7 +383,6 @@ func (s *session) begin(mono []byte, lin float64) {
 			logf("turn: speech gate: rms (%v)", err)
 		}
 	}
-	s.openedByWake = woke && !button
 	if s.hooks.Follow.Enabled {
 		s.inSession.Store(true)
 		s.sm.Wake(true)
@@ -329,30 +413,6 @@ func (s *session) feedCapture(mono []byte, lin float64) {
 	}
 	if len(utt) == 0 {
 		s.capturing.Store(false)
-		if s.hooks.Follow.Enabled && s.openedByWake {
-			cfg := s.cfg()
-			ctx := s.ctx
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			if pcm, err := loadAckPCM(cfg, "greet"); err == nil && len(pcm) > 0 {
-				if err := s.playPCM(ctx, pcm); err != nil {
-					logf("turn: greet clip: %v", err)
-				} else {
-					// Clip played: drop the mic backlog it queued, like
-					// sayFixed/speak do. Error path falls through to
-					// sayFixed, which holds ear itself — do not pre-hold.
-					s.holdEar()
-				}
-				if err != nil {
-					s.sayFixed(v2session.ListeningLine)
-				}
-			} else {
-				s.sayFixed(v2session.ListeningLine)
-			}
-			s.sm.OpenFollow()
-			return
-		}
 		s.inSession.Store(false)
 		s.idle()
 		return
