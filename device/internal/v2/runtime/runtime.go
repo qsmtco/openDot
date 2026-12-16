@@ -831,7 +831,25 @@ func (rt *Runtime) searchContacts(ctx context.Context, name string) (outcome, er
 		return outcome{text: b.String(), exact: b.String(), log: "ask", ok: true}, nil
 	}
 	p := people[0]
-	return outcome{text: p.Name + " " + p.Email + " " + p.Phone, log: "one", ok: true}, nil
+	// Deterministic exact line: without exact, speakCalls hands text to
+	// the model for paraphrase, which drops the email. Build labeled
+	// parts so the spoken answer keeps every field that is set.
+	var parts []string
+	if p.Name != "" {
+		parts = append(parts, p.Name)
+	}
+	if p.Email != "" {
+		parts = append(parts, "email "+p.Email)
+	}
+	if p.Phone != "" {
+		parts = append(parts, "phone "+p.Phone)
+	}
+	line := strings.Join(parts, ", ")
+	// A person with no name and no fields yields line == "": speakCalls
+	// then speaks nothing that turn. Accepted — SearchContacts filters
+	// on name/email substring, so a fieldless hit only arrives via cache
+	// fallback, and spoken silence beats a leading ", email ...".
+	return outcome{text: line, exact: line, log: "one", ok: true}, nil
 }
 
 // normalizePhone trims raw, strips formatting characters (space, dash,

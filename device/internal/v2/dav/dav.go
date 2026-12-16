@@ -55,9 +55,9 @@ var ErrAuth = errors.New("dav: authentication failed")
 var ErrEmptyQuery = errors.New("dav: empty name")
 
 var (
-	errIncomplete   = errors.New("dav: account is incomplete")
-	errBadURL       = errors.New("dav: server url")
-	errBadPassword  = errors.New("dav: password contains a newline")
+	errIncomplete  = errors.New("dav: account is incomplete")
+	errBadURL      = errors.New("dav: server url")
+	errBadPassword = errors.New("dav: password contains a newline")
 )
 
 // redactPw redacts c.Password at any length (redact.Apply skips secrets <6 chars).
@@ -362,7 +362,9 @@ func resolveKey(base, user string) string { return base + "|" + user }
 // InvalidateResolve drops the memoised collection for base+user.
 func InvalidateResolve(base, user string) { resolveMemo.Delete(resolveKey(base, user)) }
 
-func resetResolveMemo() { resolveMemo.Range(func(k, _ any) bool { resolveMemo.Delete(k); return true }) }
+func resetResolveMemo() {
+	resolveMemo.Range(func(k, _ any) bool { resolveMemo.Delete(k); return true })
+}
 
 // ResolveCollection walks root -> principal -> home-set -> collection.
 // NO well-known, NO Discover call (rev 4.2, spike-proven chain).
@@ -840,6 +842,16 @@ func splitProp(line string) (string, string, bool) {
 	key := strings.ToUpper(line[:i])
 	if j := strings.Index(key, ";"); j >= 0 {
 		key = key[:j]
+	}
+	// iCloud groups related props (item1.EMAIL, item2.ADR); the group
+	// prefix is not part of the property name. Strip everything through
+	// the last dot after the param cut — hyphens are untouched, so
+	// X-AB-EMAIL is unchanged. Grouped ICS props (rare) now match too.
+	if j := strings.LastIndex(key, "."); j >= 0 {
+		key = key[j+1:]
+	}
+	if key == "" {
+		return "", "", false
 	}
 	return key, strings.TrimSpace(line[i+1:]), true
 }
