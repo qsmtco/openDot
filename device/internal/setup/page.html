@@ -676,9 +676,11 @@ footer{
     <label class="check"><input type="checkbox" name="smtpTLS" value="1" {{if .Cfg.V2.SMTPTLS}}checked{{end}}><span>SMTP TLS</span></label>
     <label>CardDAV account<input name="cardAccount" value="{{.Cfg.V2.CardAccount}}"></label>
     <label>CardDAV app password<input name="cardPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.CardPassword}}Saved{{end}}"></label>
+    <p>iCloud: app-specific password from appleid.apple.com. Account: Apple ID email. URL: https://contacts.icloud.com — Dot finds the address book. HTTPS only.</p>
     <label>CardDAV URL<input name="cardURL" value="{{.Cfg.V2.CardURL}}"></label>
     <label>CalDAV account<input name="calAccount" value="{{.Cfg.V2.CalAccount}}"></label>
     <label>CalDAV app password<input name="calPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.CalPassword}}Saved{{end}}"></label>
+    <p>HTTPS only.</p>
     <label>CalDAV URL<input name="calURL" value="{{.Cfg.V2.CalURL}}"></label>
     <label>Default calendar<input name="calCalendar" value="{{.Cfg.V2.CalCalendar}}"></label>
   </section>
