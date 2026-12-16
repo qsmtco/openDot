@@ -330,7 +330,26 @@ func (s *session) feedCapture(mono []byte, lin float64) {
 	if len(utt) == 0 {
 		s.capturing.Store(false)
 		if s.hooks.Follow.Enabled && s.openedByWake {
-			s.sayFixed(v2session.ListeningLine)
+			cfg := s.cfg()
+			ctx := s.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if pcm, err := loadAckPCM(cfg, "greet"); err == nil && len(pcm) > 0 {
+				if err := s.playPCM(ctx, pcm); err != nil {
+					logf("turn: greet clip: %v", err)
+				} else {
+					// Clip played: drop the mic backlog it queued, like
+					// sayFixed/speak do. Error path falls through to
+					// sayFixed, which holds ear itself — do not pre-hold.
+					s.holdEar()
+				}
+				if err != nil {
+					s.sayFixed(v2session.ListeningLine)
+				}
+			} else {
+				s.sayFixed(v2session.ListeningLine)
+			}
 			s.sm.OpenFollow()
 			return
 		}

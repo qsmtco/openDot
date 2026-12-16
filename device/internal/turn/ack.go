@@ -34,13 +34,14 @@ type ackManifest struct {
 	Voice  string `json:"voice"`
 	Task   string `json:"task"`
 	Lookup string `json:"lookup"`
+	Greet  string `json:"greet"`
 	Rate   int    `json:"rate"`
 }
 
 func bakeAck() ackManifest {
 	return ackManifest{
 		Model: DefaultModel, Voice: DefaultVoice,
-		Task: AckTaskPhrase, Lookup: AckLookupPhrase, Rate: pcm16RateHz,
+		Task: AckTaskPhrase, Lookup: AckLookupPhrase, Greet: AckGreetPhrase, Rate: pcm16RateHz,
 	}
 }
 
@@ -49,7 +50,8 @@ func clipIdentity(cfg Config) ackManifest {
 	return ackManifest{
 		Model: cfg.Model, Voice: cfg.Voice,
 		Task: strings.TrimSpace(cfg.AckTask), Lookup: strings.TrimSpace(cfg.AckLookup),
-		Rate: pcm16RateHz,
+		Greet: AckGreetPhrase,
+		Rate:  pcm16RateHz,
 	}
 }
 

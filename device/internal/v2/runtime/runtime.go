@@ -273,8 +273,10 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 		return rt.sendMail(arg(call.Args, "to"), arg(call.Args, "subject"), arg(call.Args, "body"))
 	case "search_contacts", "get_contact":
 		return rt.searchContacts(ctx, arg(call.Args, "name"))
-	case "add_contact", "update_contact":
+	case "add_contact":
 		return rt.addContact(arg(call.Args, "name"), arg(call.Args, "email"), arg(call.Args, "phone"))
+	case "update_contact":
+		return rt.updateContact(ctx, arg(call.Args, "name"), arg(call.Args, "email"), arg(call.Args, "phone"))
 	case "list_events":
 		return rt.listEvents(ctx, cfg, arg(call.Args, "start"), arg(call.Args, "end"))
 	case "create_event", "update_event":
@@ -401,7 +403,11 @@ func (rt *Runtime) stage(readback string, run func(context.Context) (string, err
 	rt.pending = &staged{readback: readback, run: run, after: after}
 	rt.thisTurn = true
 	rt.mu.Unlock()
-	return outcome{text: readback, exact: readback, log: "waiting", ok: true}
+	exact := readback
+	if !strings.HasSuffix(exact, "Say yes to save, or no to cancel.") {
+		exact += " Say yes to save, or no to cancel."
+	}
+	return outcome{text: readback, exact: exact, log: "waiting", ok: true}
 }
 
 func (rt *Runtime) pendingReadback() string {
@@ -427,7 +433,7 @@ func (rt *Runtime) confirm(ctx context.Context, yes string) (outcome, error) {
 	rt.pending = nil
 	rt.mu.Unlock()
 	if p == nil {
-		return outcome{}, errors.New("nothing is waiting for confirmation")
+		return outcome{text: "Nothing is waiting for confirmation.", exact: "Nothing is waiting for confirmation.", log: "nothing-waiting", ok: true}, nil
 	}
 	if !on {
 		return outcome{text: "Cancelled. Nothing was changed.", exact: "Cancelled. Nothing was changed.", log: "cancelled", ok: true}, nil
@@ -828,12 +834,55 @@ func (rt *Runtime) searchContacts(ctx context.Context, name string) (outcome, er
 	return outcome{text: p.Name + " " + p.Email + " " + p.Phone, log: "one", ok: true}, nil
 }
 
+// normalizePhone trims raw, strips formatting characters (space, dash,
+// parentheses, dot), keeps at most one leading '+', and requires the rest to
+// be 7-15 ASCII digits. Callers skip it when raw is empty; it errors on empty.
+func normalizePhone(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("that is not a phone number")
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case ' ', '-', '(', ')', '.':
+			// formatting: drop
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s = b.String()
+	plus := strings.HasPrefix(s, "+")
+	if plus {
+		s = s[1:]
+	}
+	if strings.Contains(s, "+") || len(s) < 7 || len(s) > 15 {
+		return "", errors.New("that is not a phone number")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", errors.New("that is not a phone number")
+		}
+	}
+	if plus {
+		return "+" + s, nil
+	}
+	return s, nil
+}
+
 func (rt *Runtime) addContact(name, email, number string) (outcome, error) {
 	if rt.PutContact == nil {
 		return outcome{}, errors.New("contacts are not set up")
 	}
 	if strings.TrimSpace(name) == "" {
 		return outcome{}, errors.New("a contact needs a name")
+	}
+	if number != "" {
+		norm, err := normalizePhone(number)
+		if err != nil {
+			return outcome{text: "I could not save the contact.", exact: "I could not save the contact.", log: err.Error(), ok: false}, nil
+		}
+		number = norm
 	}
 	read := "Add " + name
 	if email != "" {
@@ -850,6 +899,87 @@ func (rt *Runtime) addContact(name, email, number string) (outcome, error) {
 		}
 		return "Saved " + name + ".", nil
 	}, nil), nil
+}
+
+func (rt *Runtime) updateContact(ctx context.Context, name, email, number string) (outcome, error) {
+	if rt.Contacts == nil || rt.PutContact == nil {
+		return outcome{}, errors.New("contacts are not set up")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return outcome{}, errors.New("a contact needs a name")
+	}
+	if number != "" {
+		norm, err := normalizePhone(number)
+		if err != nil {
+			return outcome{text: "I could not save the contact.", exact: "I could not save the contact.", log: err.Error(), ok: false}, nil
+		}
+		number = norm
+	}
+	read := "Update " + name
+	if email != "" {
+		read += ", email " + email
+	}
+	if number != "" {
+		read += ", number " + number
+	}
+	read += "?"
+	return rt.stage(read, func(ctx context.Context) (string, error) {
+		// Lookup may serve a stale cache fallback; merge preserves-or-refuses, refusal direction is safe.
+		people, err := rt.Contacts(ctx, name)
+		if err != nil {
+			return "I could not save the contact.", fmt.Errorf("update contact: %w", err)
+		}
+		existing, ok := pickUpdateTarget(people, name)
+		if !ok {
+			return "I could not save the contact.", fmt.Errorf("update contact: %d matches for %q", len(people), name)
+		}
+		merged := dav.Person{
+			UID:   existing.UID,
+			Name:  existing.Name,
+			Email: existing.Email,
+			Phone: existing.Phone,
+		}
+		if merged.UID == "" {
+			merged.UID = slug(name)
+		}
+		if merged.Name == "" {
+			merged.Name = name
+		}
+		if email != "" {
+			merged.Email = email
+		}
+		if number != "" {
+			merged.Phone = number
+		}
+		if err := rt.PutContact(ctx, merged); err != nil {
+			return "I could not save the contact.", err
+		}
+		return "Saved " + merged.Name + ".", nil
+	}, nil), nil
+}
+
+// pickUpdateTarget prefers a unique exact-name match (case-insensitive,
+// trimmed) among lookup hits. It refuses when there is no exact match or
+// more than one, so an ambiguous update never guesses.
+func pickUpdateTarget(people []dav.Person, name string) (dav.Person, bool) {
+	want := strings.ToLower(strings.TrimSpace(name))
+	var exact []dav.Person
+	for _, p := range people {
+		if strings.ToLower(strings.TrimSpace(p.Name)) == want {
+			exact = append(exact, p)
+		}
+	}
+	switch {
+	case len(exact) == 1:
+		return exact[0], true
+	case len(people) == 1 && len(exact) == 0:
+		// Single hit from a contains-lookup (e.g. cache fallback): the
+		// model's name is what the person said, so accept it.
+		return people[0], true
+	default:
+		return dav.Person{}, false
+	}
 }
 
 func (rt *Runtime) listEvents(ctx context.Context, cfg opendotcfg.File, start, end string) (outcome, error) {

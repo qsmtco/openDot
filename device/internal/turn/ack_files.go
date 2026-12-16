@@ -24,6 +24,34 @@ func InstallDefaultAck(cfg Config) {
 	}
 }
 
+// EnsureAck installs the embedded bake when the saved identity matches it,
+// otherwise rebuilds from the speech model when the on-disk manifest is
+// stale or absent. It is the startup path: idempotent, and non-blocking
+// callers should run it in a goroutine. A failed rebuild leaves no clips
+// (and is logged), matching RebuildAck.
+func EnsureAck(cfg Config) {
+	cfg = applyDefaults(cfg)
+	id := clipIdentity(cfg)
+	if id == bakeAck() {
+		InstallDefaultAck(cfg)
+		return
+	}
+	if man, err := readAckManifest(); err == nil && man == id && ackFilesReady(id) {
+		return
+	}
+	ackBuildMu.Lock()
+	defer ackBuildMu.Unlock()
+	// Re-check under the build lock: a concurrent rebuild may have landed.
+	if man, err := readAckManifest(); err == nil && man == id && ackFilesReady(id) {
+		return
+	}
+	removeAck()
+	if err := buildAck(context.Background(), cfg, id); err != nil {
+		logf("turn: ack ensure: %v", err)
+		removeAck()
+	}
+}
+
 // RebuildAck deletes the cached clips and builds them again from the speech
 // model. It does not play them. A failed build leaves no clips.
 func RebuildAck(cfg Config) {
@@ -47,9 +75,13 @@ func loadAckPCM(cfg Config, label string) ([]byte, error) {
 	}
 	phrase := id.Task
 	name := "task.pcm"
-	if label == "lookup" {
+	switch label {
+	case "lookup":
 		phrase = id.Lookup
 		name = "lookup.pcm"
+	case "greet":
+		phrase = id.Greet
+		name = "greet.pcm"
 	}
 	if strings.TrimSpace(phrase) == "" {
 		return nil, errors.New("turn: ack clip missing")
@@ -69,6 +101,9 @@ func buildAck(ctx context.Context, cfg Config, id ackManifest) error {
 		return err
 	}
 	if err := writeOneAck(ctx, cfg, id.Lookup, "lookup.pcm"); err != nil {
+		return err
+	}
+	if err := writeOneAck(ctx, cfg, id.Greet, "greet.pcm"); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(id)
@@ -123,7 +158,7 @@ func ackFilesReady(id ackManifest) bool {
 	if err != nil || man != id {
 		return false
 	}
-	for _, name := range []string{"task.pcm", "lookup.pcm"} {
+	for _, name := range []string{"task.pcm", "lookup.pcm", "greet.pcm"} {
 		b, err := os.ReadFile(filepath.Join(ackDir, name))
 		if err != nil || len(b) == 0 || len(b)%2 != 0 {
 			return false
@@ -145,7 +180,7 @@ func readAckManifest() (ackManifest, error) {
 }
 
 func removeAck() {
-	for _, name := range []string{"task.pcm", "lookup.pcm", "manifest.json"} {
+	for _, name := range []string{"task.pcm", "lookup.pcm", "greet.pcm", "manifest.json"} {
 		_ = os.Remove(filepath.Join(ackDir, name))
 	}
 }
@@ -158,6 +193,9 @@ func writeDefaultAck() error {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(ackDir, "lookup.pcm"), defaultLookupPCM, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(ackDir, "greet.pcm"), defaultGreetPCM, 0o600); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(bakeAck())
