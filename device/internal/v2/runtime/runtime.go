@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -752,16 +753,96 @@ func (rt *Runtime) web(ctx context.Context, cfg opendotcfg.File, q string) (outc
 	if client == nil {
 		return outcome{}, errors.New("web search has no key")
 	}
-	text, cites, err := client.Web(ctx, cfg.V2.TextModel, q, cfg.V2.WebSearchEngine, cfg.V2.WebSearchMaxResults)
+	// Citations are intentionally not spoken: the answer is one short
+	// spoken line, and Web() already pins the model to that shape.
+	// cites stays computed by Web() for callers that want it; web()
+	// discards it here.
+	text, _, err := client.Web(ctx, cfg.V2.TextModel, q, cfg.V2.WebSearchEngine, cfg.V2.WebSearchMaxResults)
 	if err != nil {
 		return outcome{text: "I couldn't find that.", exact: "I couldn't find that.", log: err.Error(), ok: false}, nil
 	}
-	var b strings.Builder
-	b.WriteString(text)
-	for _, c := range cites {
-		fmt.Fprintf(&b, "\nSource: %s %s", c.Title, c.URL)
+	clean := spokenWebText(text)
+	if clean == "" {
+		return outcome{text: "I couldn't find that.", exact: "I couldn't find that.", log: "empty", ok: false}, nil
 	}
-	return outcome{text: b.String(), log: "search", ok: true}, nil
+	return outcome{text: clean, exact: clean, log: "search", ok: true}, nil
+}
+
+var (
+	// Markdown link/image: [label](url) or ![alt](url). One pass with
+	// the image form first so '!' is consumed with the bracket.
+	mdLinkRe = regexp.MustCompile(`!?\[([^\]]*)\]\(([^)]*)\)`)
+	// Bold/italic/code/heading markers; inner text survives.
+	mdMarkRe = regexp.MustCompile("[*_`]+|(?m)^#+[ \\t]*")
+)
+
+// spokenWebText reduces a search answer to speakable plain text: link
+// labels (image alt text) kept, URLs and Markdown dropped, whitespace
+// collapsed, then truncated to the first two sentences and 40 words.
+// Sentence splitting is naive on '. ' / '! ' / '? ' boundaries after
+// collapsing, so abbreviations ("St.") may cut early — acceptable for
+// speech. Decimals and domains are safe: '.' not followed by a space
+// is not a boundary.
+// Limitation: ']' inside a Markdown label is not handled; fields
+// containing '](' are dropped, but unmatched label fragments may
+// survive. '(530)' style parentheticals survive as-is.
+func spokenWebText(text string) string {
+	// ReplaceAllString never rescans its own replacements, so a nested
+	// link [[x](u1)](u2) only sheds one layer per pass. Repeat until
+	// stable, capped so pathological nesting can't loop forever;
+	// leftovers past the cap are dropped field-wise below.
+	for range 8 {
+		next := mdLinkRe.ReplaceAllString(text, "$1")
+		if next == text {
+			break
+		}
+		text = next
+	}
+	text = mdMarkRe.ReplaceAllString(text, "")
+	// Drop leftover bare URLs and any field still containing ']('
+	// (link residue past the rescan cap, or a malformed link) field-wise
+	// (stripSpokenURLs' pattern, single line after collapsing below).
+	var keep []string
+	for _, w := range strings.Fields(text) {
+		if strings.HasPrefix(w, "http://") || strings.HasPrefix(w, "https://") || strings.Contains(w, "](") {
+			continue
+		}
+		keep = append(keep, w)
+	}
+	text = strings.Join(keep, " ")
+	if text == "" {
+		return ""
+	}
+	// First two sentences: count '.', '!', '?' terminators (followed
+	// by space/EOS), slice only after the second one. Assigning cut on
+	// the first terminator would drop an unterminated second sentence
+	// ("One here. Two here" -> "One here."). Fewer than two terminators
+	// keeps the whole text.
+	sents, cut := 0, len(text)
+	for i := 0; i < len(text) && sents < 2; i++ {
+		if (text[i] == '.' || text[i] == '!' || text[i] == '?') && (i+1 == len(text) || text[i+1] == ' ') {
+			sents++
+			if sents == 2 {
+				cut = i + 1
+				break
+			}
+		}
+	}
+	text = text[:cut]
+	// Word cap: cut at the last space before 40 words, end with '.'.
+	words := strings.Fields(text)
+	if len(words) > 40 {
+		text = strings.Join(words[:40], " ")
+		text = strings.TrimRight(text, ",;:")
+		if !strings.HasSuffix(text, ".") {
+			text += "."
+		}
+	}
+	text = strings.TrimSpace(text)
+	if text != "" && !strings.HasSuffix(text, ".") && !strings.HasSuffix(text, "!") && !strings.HasSuffix(text, "?") {
+		text += "."
+	}
+	return text
 }
 
 func (rt *Runtime) readMail(ctx context.Context, q string) (outcome, error) {
