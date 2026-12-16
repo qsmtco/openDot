@@ -4,14 +4,19 @@ package dav
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/v2/redact"
 )
 
@@ -43,26 +48,70 @@ type Event struct {
 	Origin   string
 }
 
+// ErrAuth is returned only for HTTP 401. 403 is an ordinary error.
+var ErrAuth = errors.New("dav: authentication failed")
+
+// ErrEmptyQuery is returned for an empty/whitespace contact query.
+var ErrEmptyQuery = errors.New("dav: empty name")
+
+var (
+	errIncomplete   = errors.New("dav: account is incomplete")
+	errBadURL       = errors.New("dav: server url")
+	errBadPassword  = errors.New("dav: password contains a newline")
+)
+
+// redactPw redacts c.Password at any length (redact.Apply skips secrets <6 chars).
+// Trade-off ACCEPTED: a 1-char/common-substring password mangles error text (security over diagnosability).
+func (c *Client) redactPw(s string) string {
+	s = redact.Apply(s, []string{c.Password})
+	if c.Password != "" {
+		s = strings.ReplaceAll(s, c.Password, "***")
+	}
+	return s
+}
+
+var defaultHTTP = &http.Client{Timeout: 15 * time.Second}
+
+// DefaultClient returns the shared timeout client. It MUST NOT be mutated
+// (callers set Timeout only on their own clients).
+func DefaultClient() *http.Client { return defaultHTTP }
+
 func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return DefaultClient()
 }
 
-func (c *Client) ready() error {
-	if strings.TrimSpace(c.Base) == "" || strings.TrimSpace(c.User) == "" || strings.TrimSpace(c.Password) == "" {
-		return errors.New("dav: account is incomplete")
+// ValidateBase parses raw and requires https with a non-empty host and no userinfo.
+func ValidateBase(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w is invalid", errBadURL)
 	}
-	if strings.ContainsAny(c.Password, "\r\n") {
-		return errors.New("dav: password contains a newline")
+	if u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("%w must use https", errBadURL)
 	}
-	if _, err := url.Parse(c.Base); err != nil {
-		return errors.New("dav: server url is invalid")
+	if u.User != nil {
+		return fmt.Errorf("%w must not contain credentials", errBadURL)
 	}
 	return nil
 }
 
+func (c *Client) ready() error {
+	if strings.TrimSpace(c.Base) == "" || strings.TrimSpace(c.User) == "" || strings.TrimSpace(c.Password) == "" {
+		return errIncomplete
+	}
+	if strings.ContainsAny(c.Password, "\r\n") {
+		return errBadPassword
+	}
+	if err := ValidateBase(c.Base); err != nil {
+		return err
+	}
+	return nil
+}
+
+// UNUSED except tests (rev 4.2). Do NOT wire to production: unauthenticated well-known probe, accepts http origins, no timeout, unredacted NewRequest errors. iCloud rejects this path (401 / empty principal) — see docs/spec-icloud-contacts.md.
 // Discover follows /.well-known/carddav or /.well-known/caldav.
 func Discover(ctx context.Context, client *http.Client, origin, kind string) (string, error) {
 	if kind != "carddav" && kind != "caldav" {
@@ -133,7 +182,7 @@ func (c *Client) SearchContacts(ctx context.Context, q string) ([]Person, error)
 	}
 	q = strings.TrimSpace(q)
 	if q == "" {
-		return nil, errors.New("dav: empty name")
+		return nil, ErrEmptyQuery
 	}
 	body := `<?xml version="1.0"?><card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><card:address-data/></d:prop></card:addressbook-query>`
 	raw, err := c.do(ctx, "REPORT", c.Base, []byte(body))
@@ -159,7 +208,11 @@ func (c *Client) PutContact(ctx context.Context, p Person) error {
 	if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.UID) == "" {
 		return errors.New("dav: contact needs a name and id")
 	}
-	card := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + escape(p.UID) + "\r\nFN:" + escape(p.Name) + "\r\n"
+	fields := strings.Fields(p.Name)
+	family := fields[len(fields)-1]
+	given := strings.Join(fields[:len(fields)-1], " ")
+	// iCloud 403s ("VCARD parse error") without PRODID/REV/N; live-probed 201 with them.
+	card := "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//openDot//EN\r\nREV:" + time.Now().UTC().Format("20060102T150405Z") + "\r\nUID:" + escape(p.UID) + "\r\nN:" + escape(family) + ";" + escape(given) + ";;;\r\nFN:" + escape(p.Name) + "\r\n"
 	if p.Email != "" {
 		card += "EMAIL:" + escape(p.Email) + "\r\n"
 	}
@@ -261,6 +314,9 @@ func itoa(n int) string {
 }
 
 func escape(s string) string {
+	// Bare CR is a line terminator to strict parsers; strip it like LF.
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, ",", "\\,")
@@ -268,10 +324,387 @@ func escape(s string) string {
 	return s
 }
 
+// propfind does an authenticated PROPFIND with no redirects. 3xx at any
+// step is an error (the iCloud chain needs no redirects); 401 wraps ErrAuth.
+func (c *Client) propfind(ctx context.Context, urlStr, body, depth string) ([]byte, error) {
+	noredirect := *c.http()
+	noredirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", urlStr, strings.NewReader(body))
+	if err != nil {
+		return nil, errors.New("dav: " + c.redactPw(err.Error()))
+	}
+	req.SetBasicAuth(c.User, c.Password)
+	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+	req.Header.Set("Depth", depth)
+	resp, err := noredirect.Do(req)
+	if err != nil {
+		return nil, errors.New("dav: " + c.redactPw(err.Error()))
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: %s", ErrAuth, resp.Status)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := c.redactPw(absolute(urlStr, resp.Header.Get("Location")))
+			return nil, errors.New("dav: server returned " + resp.Status + " (Location: " + loc + "): " + c.redactPw(string(raw)))
+		}
+		return nil, errors.New("dav: server returned " + resp.Status + ": " + c.redactPw(string(raw)))
+	}
+	return raw, nil
+}
+
+var resolveMemo sync.Map // string -> string. Concurrent misses duplicate probes; accepted (no singleflight).
+
+func resolveKey(base, user string) string { return base + "|" + user }
+
+// InvalidateResolve drops the memoised collection for base+user.
+func InvalidateResolve(base, user string) { resolveMemo.Delete(resolveKey(base, user)) }
+
+func resetResolveMemo() { resolveMemo.Range(func(k, _ any) bool { resolveMemo.Delete(k); return true }) }
+
+// ResolveCollection walks root -> principal -> home-set -> collection.
+// NO well-known, NO Discover call (rev 4.2, spike-proven chain).
+func (c *Client) ResolveCollection(ctx context.Context) (string, error) {
+	if err := c.ready(); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(c.Base)
+	if err != nil {
+		return "", err
+	}
+	if u.Path != "" && u.Path != "/" {
+		return c.Base, nil
+	}
+	key := resolveKey(c.Base, c.User)
+	if v, ok := resolveMemo.Load(key); ok {
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+	}
+	resolved, err := c.resolveChain(ctx, u)
+	if err != nil {
+		if errors.Is(err, ErrAuth) {
+			resolveMemo.Delete(key)
+		}
+		return "", err
+	}
+	resolveMemo.Store(key, resolved)
+	return resolved, nil
+}
+
+func (c *Client) resolveChain(ctx context.Context, u *url.URL) (string, error) {
+	origin := u.Scheme + "://" + u.Host
+	// Step A principal.
+	raw, err := c.propfind(ctx, origin+"/", propfind, "0")
+	if err != nil {
+		return "", err
+	}
+	var principalDoc struct {
+		HREFs []string `xml:"response>propstat>prop>current-user-principal>href"`
+	}
+	if err := xml.Unmarshal(raw, &principalDoc); err != nil {
+		return "", err
+	}
+	principalHref := ""
+	for _, h := range principalDoc.HREFs {
+		if t := strings.TrimSpace(h); t != "" {
+			principalHref = t
+			break
+		}
+	}
+	if principalHref == "" {
+		return "", errors.New("dav: no current-user-principal")
+	}
+	principalURL := absolute(origin, strings.TrimSpace(principalHref))
+	// Step B home-set.
+	homeBody := `<d:propfind xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:prop><card:addressbook-home-set/></d:prop></d:propfind>`
+	raw, err = c.propfind(ctx, principalURL, homeBody, "0")
+	if err != nil {
+		return "", err
+	}
+	var homeSetDoc struct {
+		HREFs []string `xml:"response>propstat>prop>addressbook-home-set>href"`
+	}
+	if err := xml.Unmarshal(raw, &homeSetDoc); err != nil {
+		return "", err
+	}
+	homeHref := ""
+	for _, h := range homeSetDoc.HREFs {
+		if t := strings.TrimSpace(h); t != "" {
+			homeHref = t
+			break
+		}
+	}
+	if homeHref == "" {
+		return "", errors.New("dav: no addressbook-home-set")
+	}
+	homeSetURL := absolute(principalURL, strings.TrimSpace(homeHref))
+	// Step C collections.
+	collBody := `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/></d:prop></d:propfind>`
+	raw, err = c.propfind(ctx, homeSetURL, collBody, "1")
+	if err != nil {
+		return "", err
+	}
+	var collDoc collectionDoc
+	if err := xml.Unmarshal(raw, &collDoc); err != nil {
+		return "", err
+	}
+	for _, r := range collDoc.Responses {
+		href := strings.TrimSpace(r.HREF)
+		if href == "" {
+			continue
+		}
+		if absolute(homeSetURL, href) == homeSetURL {
+			continue
+		}
+		for _, rt := range r.ResourceTypes {
+			if rt == "addressbook" {
+				return absolute(homeSetURL, href), nil
+			}
+		}
+	}
+	return "", errors.New("dav: no address book collection")
+}
+
+// collectionDoc: the '*' wildcard child match is unproven in Go's
+// encoding/xml for nested slice fields, so ResourceTypes uses a custom
+// UnmarshalXML collecting resourcetype child local names (spec §2.2 fallback).
+type collectionDoc struct {
+	Responses []struct {
+		HREF          string
+		ResourceTypes []string
+		DisplayName   string
+	} `xml:"response"`
+}
+
+func (d *collectionDoc) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) error {
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local != "response" {
+				if err := dec.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			href, rts, dn, err := decodeResponse(dec)
+			if err != nil {
+				return err
+			}
+			d.Responses = append(d.Responses, struct {
+				HREF          string
+				ResourceTypes []string
+				DisplayName   string
+			}{HREF: href, ResourceTypes: rts, DisplayName: dn})
+		case xml.EndElement:
+			if t.Name.Local == start.Name.Local {
+				return nil
+			}
+		}
+	}
+}
+
+func decodeResponse(dec *xml.Decoder) (string, []string, string, error) {
+	var href, dn string
+	var rts []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return href, rts, dn, err
+		}
+		el, ok := tok.(xml.StartElement)
+		if !ok {
+			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "response" {
+				return href, rts, dn, nil
+			}
+			continue
+		}
+		switch el.Name.Local {
+		case "href":
+			var v string
+			if err := dec.DecodeElement(&v, &el); err != nil {
+				return href, rts, dn, err
+			}
+			href = v
+		case "propstat":
+			r2, d2, err := decodePropstat(dec)
+			if err != nil {
+				return href, rts, dn, err
+			}
+			rts = append(rts, r2...)
+			if d2 != "" {
+				dn = d2
+			}
+		default:
+			if err := dec.Skip(); err != nil {
+				return href, rts, dn, err
+			}
+		}
+	}
+}
+
+func decodePropstat(dec *xml.Decoder) ([]string, string, error) {
+	var rts []string
+	var dn string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return rts, dn, err
+		}
+		el, ok := tok.(xml.StartElement)
+		if !ok {
+			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "propstat" {
+				return rts, dn, nil
+			}
+			continue
+		}
+		if el.Name.Local != "prop" {
+			if err := dec.Skip(); err != nil {
+				return rts, dn, err
+			}
+			continue
+		}
+		r2, d2, err := decodeProp(dec)
+		if err != nil {
+			return rts, dn, err
+		}
+		rts = append(rts, r2...)
+		if d2 != "" {
+			dn = d2
+		}
+	}
+}
+
+func decodeProp(dec *xml.Decoder) ([]string, string, error) {
+	var rts []string
+	var dn string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return rts, dn, err
+		}
+		el, ok := tok.(xml.StartElement)
+		if !ok {
+			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "prop" {
+				return rts, dn, nil
+			}
+			continue
+		}
+		switch el.Name.Local {
+		case "resourcetype":
+			r2, err := decodeResourceType(dec)
+			if err != nil {
+				return rts, dn, err
+			}
+			rts = append(rts, r2...)
+		case "displayname":
+			var v string
+			if err := dec.DecodeElement(&v, &el); err != nil {
+				return rts, dn, err
+			}
+			dn = v
+		default:
+			if err := dec.Skip(); err != nil {
+				return rts, dn, err
+			}
+		}
+	}
+}
+
+func decodeResourceType(dec *xml.Decoder) ([]string, error) {
+	var rts []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return rts, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			// Local name only: collection/addressbook regardless of namespace.
+			rts = append(rts, t.Name.Local)
+			if err := dec.Skip(); err != nil {
+				return rts, err
+			}
+		case xml.EndElement:
+			if t.Name.Local == "resourcetype" {
+				return rts, nil
+			}
+		}
+	}
+}
+
+// SearchWithCache resolves, REPORTs, caches the (filtered) result, and falls
+// back to cache only for non-auth, non-ready errors. A parsed empty cache
+// returns (empty, nil): parsed-empty means existed-and-read.
+func SearchWithCache(ctx context.Context, c *Client, query, cachePath string) ([]Person, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, ErrEmptyQuery
+	}
+	resolved, err := c.ResolveCollection(ctx)
+	if err != nil {
+		if errors.Is(err, ErrAuth) || errors.Is(err, errIncomplete) || errors.Is(err, errBadURL) || errors.Is(err, errBadPassword) {
+			InvalidateResolve(c.Base, c.User)
+			return nil, err
+		}
+		return cacheFallback(query, cachePath, err)
+	}
+	clone := *c
+	clone.Base = resolved
+	people, err := clone.SearchContacts(ctx, query)
+	if err != nil {
+		// Empty query is rejected by the pre-check and must never invalidate the memo.
+		if errors.Is(err, ErrAuth) || errors.Is(err, errIncomplete) || errors.Is(err, errBadURL) || errors.Is(err, errBadPassword) || errors.Is(err, ErrEmptyQuery) {
+			if !errors.Is(err, ErrEmptyQuery) {
+				InvalidateResolve(c.Base, c.User)
+			}
+			return nil, err
+		}
+		return cacheFallback(query, cachePath, err)
+	}
+	if b, merr := json.Marshal(people); merr == nil {
+		_ = atomicfile.Write(cachePath, append(b, '\n'), 0o600)
+	}
+	return people, nil
+}
+
+func cacheFallback(query, cachePath string, origErr error) ([]Person, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, origErr
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, origErr
+	}
+	var cached []Person
+	if err := json.Unmarshal(raw, &cached); err != nil {
+		return nil, origErr
+	}
+	if cached == nil {
+		cached = []Person{}
+	}
+	ql := strings.ToLower(strings.TrimSpace(query))
+	var out []Person
+	for _, p := range cached {
+		if strings.Contains(strings.ToLower(p.Name), ql) || strings.Contains(strings.ToLower(p.Email), ql) {
+			out = append(out, p)
+		}
+	}
+	if out == nil {
+		out = []Person{}
+	}
+	return out, nil
+}
+
 func (c *Client) do(ctx context.Context, method, urlStr string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("dav: " + c.redactPw(err.Error()))
 	}
 	req.SetBasicAuth(c.User, c.Password)
 	if body != nil {
@@ -287,12 +720,15 @@ func (c *Client) do(ctx context.Context, method, urlStr string, body []byte) ([]
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return nil, errors.New("dav: " + redact.Apply(err.Error(), []string{c.Password}))
+		return nil, errors.New("dav: " + c.redactPw(err.Error()))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: %s: %s", ErrAuth, resp.Status, c.redactPw(string(raw)))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, errors.New("dav: server returned " + resp.Status + ": " + redact.Apply(string(raw), []string{c.Password}))
+		return nil, errors.New("dav: server returned " + resp.Status + ": " + c.redactPw(string(raw)))
 	}
 	return raw, nil
 }
@@ -371,9 +807,25 @@ func parseEvents(s string) []Event {
 }
 
 func unfold(s string) []string {
+	// REPORT bodies are raw XML: iCloud encodes the CR of each CRLF in
+	// address-data/calendar-data as the &#13; character reference, so XML
+	// line-ending normalization cannot lose it. That reference is text,
+	// not whitespace — TrimSpace in splitProp cannot strip it, so it
+	// survived into Person/Event values (cache JSON shows \u0026#13;).
+	// Decode it here (a literal & in XML text arrives as &amp;, so &#13;
+	// in this raw text unambiguously means CR), then unfold folding.
+	s = strings.ReplaceAll(s, "&#13;", "\r")
+	s = strings.ReplaceAll(s, "&#xD;", "\r")
+	s = strings.ReplaceAll(s, "&#XD;", "\r")
 	s = strings.ReplaceAll(s, "\r\n ", "")
+	s = strings.ReplaceAll(s, "\r\n\t", "")
 	s = strings.ReplaceAll(s, "\n ", "")
-	return strings.Split(s, "\n")
+	s = strings.ReplaceAll(s, "\n\t", "")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], "\r")
+	}
+	return lines
 }
 
 func splitProp(line string) (string, string, bool) {

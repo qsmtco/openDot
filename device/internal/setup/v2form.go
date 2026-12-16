@@ -96,6 +96,12 @@ func applyV2(next *opendotcfg.File, form url.Values) error {
 	setText(&next.V2.VoIPToken, "voipToken")
 	setText(&next.V2.VoIPFrom, "voipFrom")
 	setText(&next.V2.WebhookBase, "webhookBase")
+	if err := validateDAVURL("CardDAV URL", next.V2.CardURL); err != nil {
+		return err
+	}
+	if err := validateDAVURL("CalDAV URL", next.V2.CalURL); err != nil {
+		return err
+	}
 	if next.V2.SMSProvider == "" {
 		next.V2.SMSProvider = "twilio"
 	}
@@ -112,6 +118,17 @@ func applyV2(next *opendotcfg.File, form url.Values) error {
 		return err
 	}
 	return setInt(&next.V2.SMTPPort, form.Get("smtpPort"), 1, 65535, "SMTP port")
+}
+
+func validateDAVURL(field, val string) error {
+	if strings.TrimSpace(val) == "" {
+		return nil
+	}
+	u, err := url.Parse(val)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return errString(field + " must be a valid https URL.")
+	}
+	return nil
 }
 
 // testTwilio checks a filled-in Twilio group before it is saved.

@@ -91,56 +91,62 @@ func sendMail(ctx context.Context, to, subject, body string) error {
 	return mail.Send(ctx, a, to, subject, body)
 }
 
-func cardClient() (*dav.Client, error) {
+func cardClient(ctx context.Context) (*dav.Client, string, string, error) {
 	f := opendotcfg.Read(opendotcfg.Path)
 	if !f.CardReady() {
-		return nil, errors.New("contacts are not set up")
+		return nil, "", "", errors.New("contacts are not set up")
 	}
-	return &dav.Client{Base: f.V2.CardURL, User: f.V2.CardAccount, Password: f.V2.CardPassword}, nil
+	if err := dav.ValidateBase(f.V2.CardURL); err != nil {
+		return nil, "", "", err
+	}
+	c := &dav.Client{Base: f.V2.CardURL, User: f.V2.CardAccount, Password: f.V2.CardPassword, HTTP: dav.DefaultClient()}
+	resolved, err := c.ResolveCollection(ctx)
+	if err != nil {
+		return nil, "", "", err
+	}
+	c.Base = resolved
+	return c, f.V2.CardURL, f.V2.CardAccount, nil
 }
 
-func calClient() (*dav.Client, error) {
+func calClient(ctx context.Context) (*dav.Client, error) {
 	f := opendotcfg.Read(opendotcfg.Path)
 	if !f.CalReady() {
 		return nil, errors.New("calendar is not set up")
 	}
-	return &dav.Client{Base: f.V2.CalURL, User: f.V2.CalAccount, Password: f.V2.CalPassword}, nil
+	if err := dav.ValidateBase(f.V2.CalURL); err != nil {
+		return nil, err
+	}
+	return &dav.Client{Base: f.V2.CalURL, User: f.V2.CalAccount, Password: f.V2.CalPassword, HTTP: dav.DefaultClient()}, nil
 }
 
 func searchContacts(ctx context.Context, name string) ([]dav.Person, error) {
-	c, err := cardClient()
-	if err != nil {
+	f := opendotcfg.Read(opendotcfg.Path)
+	if !f.CardReady() {
+		return nil, errors.New("contacts are not set up")
+	}
+	if err := dav.ValidateBase(f.V2.CardURL); err != nil {
 		return nil, err
 	}
-	people, err := c.SearchContacts(ctx, name)
-	if err == nil {
-		_ = writeJSON("/data/opendot/contacts-cache.json", people)
-		return people, nil
-	}
-	var cached []dav.Person
-	if readJSON("/data/opendot/contacts-cache.json", &cached) == nil && len(cached) > 0 {
-		q := strings.ToLower(name)
-		var out []dav.Person
-		for _, p := range cached {
-			if strings.Contains(strings.ToLower(p.Name), q) {
-				out = append(out, p)
-			}
-		}
-		return out, nil
-	}
-	return nil, err
+	c := &dav.Client{Base: f.V2.CardURL, User: f.V2.CardAccount, Password: f.V2.CardPassword, HTTP: dav.DefaultClient()}
+	return dav.SearchWithCache(ctx, c, name, "/data/opendot/contacts-cache.json")
 }
 
 func putContact(ctx context.Context, p dav.Person) error {
-	c, err := cardClient()
+	c, base, user, err := cardClient(ctx)
 	if err != nil {
 		return err
 	}
-	return c.PutContact(ctx, p)
+	if err := c.PutContact(ctx, p); err != nil {
+		if errors.Is(err, dav.ErrAuth) {
+			dav.InvalidateResolve(base, user)
+		}
+		return err
+	}
+	return nil
 }
 
 func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) {
-	c, err := calClient()
+	c, err := calClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +154,9 @@ func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) 
 	if err == nil {
 		_ = writeJSON("/data/opendot/calendar-cache.json", events)
 		return events, nil
+	}
+	if errors.Is(err, dav.ErrAuth) {
+		return nil, err
 	}
 	var cached []dav.Event
 	if readJSON("/data/opendot/calendar-cache.json", &cached) == nil {
@@ -168,7 +177,7 @@ func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) 
 }
 
 func putEvent(ctx context.Context, e dav.Event) error {
-	c, err := calClient()
+	c, err := calClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -176,7 +185,7 @@ func putEvent(ctx context.Context, e dav.Event) error {
 }
 
 func deleteEvent(ctx context.Context, uid string) error {
-	c, err := calClient()
+	c, err := calClient(ctx)
 	if err != nil {
 		return err
 	}
