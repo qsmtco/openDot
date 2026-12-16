@@ -16,6 +16,7 @@ const (
 	AckTurboModel         = "heygen/heygen-decision-1-turbo"
 	AckTaskPhrase         = "I'm on it."
 	AckLookupPhrase       = "Let me check."
+	AckGreetPhrase        = "Hi, what can I do for you?"
 	DefaultWake           = "hey_jarvis_v0.1"
 	DefaultWakeThr        = 0.5
 	// DefaultSystem matches the settings spec. Duplicated so this package

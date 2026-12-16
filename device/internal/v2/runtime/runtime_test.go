@@ -104,7 +104,7 @@ func TestSettingsSecretsAlertsAndDuplicates(t *testing.T) {
 		t.Fatal("token")
 	}
 	out, err := rt.updateSettings(cfg, "volume", "30")
-	if err != nil || !strings.Contains(out.exact, "30") {
+	if err != nil || !strings.Contains(out.text, "30") {
 		t.Fatalf("%+v %v", out, err)
 	}
 	if opendotcfg.Read(cfgPath).Volume != 30 {
@@ -867,7 +867,7 @@ func TestMemoryCoreOpStagesAndPins(t *testing.T) {
 	if err != nil || !out.ok || out.log != "waiting" {
 		t.Fatalf("core stage: %+v %v", out, err)
 	}
-	if want := `Pin this as a core memory: "the shed key is under the mat"?`; out.exact != want {
+	if want := `Pin this as a core memory: "the shed key is under the mat"? Say yes to save, or no to cancel.`; out.exact != want {
 		t.Fatalf("readback %q, want %q", out.exact, want)
 	}
 	if st.CoreText() != "" {
@@ -1267,3 +1267,240 @@ func postedSystem(t *testing.T, body []byte) string {
 }
 
 func strPtr(s string) *string { return &s }
+
+func TestStageExactCarriesConfirmSuffixPendingDoesNot(t *testing.T) {
+	rt := &Runtime{PutContact: func(context.Context, dav.Person) error { return nil }}
+	out, err := rt.addContact("Pat Example", "pat@ex.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const suffix = "Say yes to save, or no to cancel."
+	if !strings.HasSuffix(out.exact, " "+suffix) || strings.Count(out.exact, suffix) != 1 {
+		t.Fatalf("exact %q", out.exact)
+	}
+	if out.text != "Add Pat Example, email pat@ex.com?" {
+		t.Fatalf("text %q", out.text)
+	}
+	if got := rt.pendingReadback(); got != out.text || strings.Contains(got, suffix) {
+		t.Fatalf("pendingReadback %q", got)
+	}
+	// Guard: a readback already ending with the suffix is not doubled.
+	out2 := rt.stage("Add Pat Example? "+suffix, func(context.Context) (string, error) { return "", nil }, nil)
+	if out2.exact != "Add Pat Example? "+suffix {
+		t.Fatalf("guard exact %q", out2.exact)
+	}
+}
+
+func TestConfirmNothingWaitingIsOkOutcome(t *testing.T) {
+	rt := &Runtime{}
+	out, err := rt.confirm(context.Background(), "yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.ok || out.log != "nothing-waiting" ||
+		out.text != "Nothing is waiting for confirmation." ||
+		out.exact != "Nothing is waiting for confirmation." {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestNormalizePhone(t *testing.T) {
+	okCases := []struct{ in, want string }{
+		{"+1 (949) 282-3304", "+19492823304"},
+		{"987654321", "987654321"},
+		{"(949) 282-3304", "9492823304"},
+		{"+44 20 7946 0958", "+442079460958"},
+	}
+	for _, tc := range okCases {
+		got, err := normalizePhone(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("normalizePhone(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, in := range []string{"123", "++1234567", "12a4567", "", "  ", "1234567890123456", "+12345a7"} {
+		if got, err := normalizePhone(in); err == nil {
+			t.Fatalf("normalizePhone(%q) = %q, want error", in, got)
+		}
+	}
+	// Callers skip the helper on empty raw: add with a bad number refuses
+	// before staging; add with no number stages cleanly.
+	rt := &Runtime{PutContact: func(context.Context, dav.Person) error { return nil }}
+	out, err := rt.addContact("Pat Example", "", "123")
+	if err != nil || out.ok || out.text != "I could not save the contact." || rt.pending != nil {
+		t.Fatalf("bad phone add: %+v %v pending=%v", out, err, rt.pending)
+	}
+	out, err = rt.addContact("Pat Example", "", "")
+	if err != nil || !out.ok || out.text != "Add Pat Example?" {
+		t.Fatalf("no-phone add: %+v %v", out, err)
+	}
+}
+
+func TestAddContactNormalizesPhoneBeforePut(t *testing.T) {
+	var got dav.Person
+	rt := &Runtime{PutContact: func(_ context.Context, p dav.Person) error { got = p; return nil }}
+	out, err := rt.addContact("Pat Example", "", "+1 (949) 282-3304")
+	if err != nil || !out.ok {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if out.text != "Add Pat Example, number +19492823304?" {
+		t.Fatalf("readback %q", out.text)
+	}
+	text, err := rt.pending.run(context.Background())
+	if err != nil || text != "Saved Pat Example." {
+		t.Fatalf("run %q %v", text, err)
+	}
+	if got.Phone != "+19492823304" || got.UID != slug("Pat Example") {
+		t.Fatalf("put %+v", got)
+	}
+}
+
+func TestUpdateContactMergesAndPreserves(t *testing.T) {
+	existing := dav.Person{UID: "existing-uid-42", Name: "Pat Example", Email: "old@ex.com", Phone: "9490001111"}
+	var got dav.Person
+	put := func(_ context.Context, p dav.Person) error { got = p; return nil }
+	contacts := func(context.Context, string) ([]dav.Person, error) {
+		return []dav.Person{existing}, nil
+	}
+	runCase := func(t *testing.T, email, number string) (outcome, dav.Person) {
+		t.Helper()
+		rt := &Runtime{Contacts: contacts, PutContact: put}
+		out, err := rt.updateContact(context.Background(), "Pat Example", email, number)
+		if err != nil || !out.ok {
+			t.Fatalf("stage: %+v %v", out, err)
+		}
+		if !strings.HasPrefix(out.text, "Update Pat Example") || !strings.HasSuffix(out.text, "?") {
+			t.Fatalf("readback %q", out.text)
+		}
+		got = dav.Person{}
+		text, err := rt.pending.run(context.Background())
+		if err != nil || text != "Saved Pat Example." {
+			t.Fatalf("run %q %v", text, err)
+		}
+		return out, got
+	}
+	// Omitted email and phone: both preserved; existing UID kept, not slug.
+	_, p := runCase(t, "", "")
+	if p.UID != "existing-uid-42" || p.Email != "old@ex.com" || p.Phone != "9490001111" || p.Name != "Pat Example" {
+		t.Fatalf("preserve: %+v", p)
+	}
+	// Supplied email replaces; omitted phone preserved.
+	out, p := runCase(t, "new@ex.com", "")
+	if p.Email != "new@ex.com" || p.Phone != "9490001111" {
+		t.Fatalf("email update: %+v", p)
+	}
+	if out.text != "Update Pat Example, email new@ex.com?" {
+		t.Fatalf("readback %q", out.text)
+	}
+	// Supplied phone is normalized before readback and PUT; email preserved.
+	out, p = runCase(t, "", "+1 (949) 282-3304")
+	if p.Phone != "+19492823304" || p.Email != "old@ex.com" {
+		t.Fatalf("phone update: %+v", p)
+	}
+	if out.text != "Update Pat Example, number +19492823304?" {
+		t.Fatalf("readback %q", out.text)
+	}
+}
+
+func TestUpdateContactRefusals(t *testing.T) {
+	ctx := context.Background()
+	puts := 0
+	put := func(context.Context, dav.Person) error { puts++; return nil }
+	// Contacts not set up: error outcome, nothing staged.
+	rt := &Runtime{PutContact: put}
+	out, err := rt.updateContact(ctx, "Pat Example", "x@ex.com", "")
+	if err == nil || err.Error() != "contacts are not set up" || out.ok || rt.pending != nil {
+		t.Fatalf("not set up: %+v %v", out, err)
+	}
+	// Zero matches at confirm: spoken refusal, no PUT.
+	rt = &Runtime{
+		Contacts:   func(context.Context, string) ([]dav.Person, error) { return nil, nil },
+		PutContact: put,
+	}
+	out, err = rt.updateContact(ctx, "Pat Example", "", "987654321")
+	if err != nil || !out.ok {
+		t.Fatalf("stage: %+v %v", out, err)
+	}
+	text, err := rt.pending.run(ctx)
+	if err == nil || text != "I could not save the contact." || puts != 0 {
+		t.Fatalf("zero match: %q %v puts=%d", text, err, puts)
+	}
+	// Multiple matches at confirm: same refusal, no PUT.
+	rt = &Runtime{
+		Contacts: func(context.Context, string) ([]dav.Person, error) {
+			return []dav.Person{{Name: "Pat Example"}, {Name: "Pat Example"}}, nil
+		},
+		PutContact: put,
+	}
+	if _, err := rt.updateContact(ctx, "Pat Example", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	text, err = rt.pending.run(ctx)
+	if err == nil || text != "I could not save the contact." || puts != 0 {
+		t.Fatalf("multi match: %q %v puts=%d", text, err, puts)
+	}
+	// Lookup error at confirm: same refusal, no PUT.
+	rt = &Runtime{
+		Contacts:   func(context.Context, string) ([]dav.Person, error) { return nil, errors.New("boom") },
+		PutContact: put,
+	}
+	if _, err := rt.updateContact(ctx, "Pat Example", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	text, err = rt.pending.run(ctx)
+	if err == nil || text != "I could not save the contact." || puts != 0 {
+		t.Fatalf("lookup err: %q %v puts=%d", text, err, puts)
+	}
+	// Bad phone refuses at stage time, nothing staged.
+	rt = &Runtime{
+		Contacts:   func(context.Context, string) ([]dav.Person, error) { return nil, nil },
+		PutContact: put,
+	}
+	out, err = rt.updateContact(ctx, "Pat Example", "", "12a4567")
+	if err != nil || out.ok || out.text != "I could not save the contact." || rt.pending != nil {
+		t.Fatalf("bad phone: %+v %v", out, err)
+	}
+}
+
+func TestUpdateContactPrefersUniqueExactMatch(t *testing.T) {
+	ctx := context.Background()
+	var got dav.Person
+	puts := 0
+	put := func(_ context.Context, p dav.Person) error { got = p; puts++; return nil }
+	// Multi-hit with exactly one exact (case/space-insensitive) name: PUT
+	// proceeds against that hit's UID.
+	rt := &Runtime{
+		Contacts: func(context.Context, string) ([]dav.Person, error) {
+			return []dav.Person{
+				{UID: "other-uid", Name: "Patricia Example", Email: "elsewhere@ex.com"},
+				{UID: "exact-uid", Name: "pat example ", Email: "old@ex.com", Phone: "9490001111"},
+			}, nil
+		},
+		PutContact: put,
+	}
+	out, err := rt.updateContact(ctx, "Pat Example", "new@ex.com", "")
+	if err != nil || !out.ok {
+		t.Fatalf("stage: %+v %v", out, err)
+	}
+	text, err := rt.pending.run(ctx)
+	if err != nil || puts != 1 || got.UID != "exact-uid" || got.Email != "new@ex.com" || got.Phone != "9490001111" {
+		t.Fatalf("exact pref: text=%q err=%v puts=%d got=%+v", text, err, puts, got)
+	}
+	// Multi-hit with no exact match: refusal, no PUT.
+	puts = 0
+	rt = &Runtime{
+		Contacts: func(context.Context, string) ([]dav.Person, error) {
+			return []dav.Person{
+				{UID: "uid-a", Name: "Patricia Example"},
+				{UID: "uid-b", Name: "Patrick Example"},
+			}, nil
+		},
+		PutContact: put,
+	}
+	if _, err := rt.updateContact(ctx, "Pat Example", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	text, err = rt.pending.run(ctx)
+	if err == nil || text != "I could not save the contact." || puts != 0 {
+		t.Fatalf("no exact: %q %v puts=%d", text, err, puts)
+	}
+}

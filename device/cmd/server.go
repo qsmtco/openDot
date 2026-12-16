@@ -325,7 +325,7 @@ func main() {
 	wireTools(rt)
 	if microphone != nil {
 		f := opendotcfg.Read(opendotcfg.Path)
-		turn.InstallDefaultAck(opendotcfg.Current())
+		go turn.EnsureAck(opendotcfg.Current())
 		setup.RebuildAck = func(f opendotcfg.File) {
 			go turn.RebuildAck(f.AsTurn())
 		}
