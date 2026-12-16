@@ -77,6 +77,24 @@ func TestWebPluginNotOnlineSuffix(t *testing.T) {
 		if _, ok := req["tools"]; ok {
 			t.Fatal("web request included the tool list")
 		}
+		// Spoken-answer contract: system pins ONE short sentence, the
+		// query is the user message after it.
+		msgs, _ := req["messages"].([]any)
+		if len(msgs) != 2 {
+			t.Fatalf("messages %#v, want system+user", req["messages"])
+		}
+		sys, _ := msgs[0].(map[string]any)
+		usr, _ := msgs[1].(map[string]any)
+		if sys["role"] != "system" {
+			t.Fatalf("messages[0] role %v, want system", sys["role"])
+		}
+		sysText, _ := sys["content"].(string)
+		if !strings.Contains(sysText, "short spoken sentence") || !strings.Contains(sysText, "25 words") {
+			t.Fatalf("system prompt %q, want short-spoken-sentence + 25-word pin", sysText)
+		}
+		if usr["role"] != "user" || usr["content"] != "shop hours" {
+			t.Fatalf("messages[1] %#v, want the query as user", usr)
+		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"Open until 6.","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com/hours","title":"Hours"}}]}}]}`)
 	}))
 	defer srv.Close()

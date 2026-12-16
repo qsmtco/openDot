@@ -269,10 +269,15 @@ func (c *Client) Web(ctx context.Context, model, query, engine string, max int) 
 	if engine == "native" || engine == "exa" {
 		plugin["engine"] = engine
 	}
+	// The answer is spoken aloud with no screen: pin it to one short
+	// plain sentence so citations/Markdown never reach the speaker.
 	payload := map[string]any{
-		"model":    model,
-		"messages": []map[string]string{{"role": "user", "content": query}},
-		"plugins":  []any{plugin},
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": "You are answering for a voice speaker with no screen. Answer in ONE short spoken sentence, at most 25 words. Answer only what was asked. Do not give street addresses, URLs, source citations, or Markdown. Use plain words and digits only."},
+			{"role": "user", "content": query},
+		},
+		"plugins": []any{plugin},
 	}
 	var parsed struct {
 		Choices []struct {

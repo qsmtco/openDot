@@ -259,8 +259,116 @@ func TestWebSearchSpeechOmitsURL(t *testing.T) {
 	if d.Heard != "look up the shop" {
 		t.Fatalf("heard %q", d.Heard)
 	}
-	if d.Say == d.Heard || strings.Contains(d.Say, "https://") || !strings.Contains(d.Say, "Shop") || !strings.Contains(d.Say, "Open at nine") {
+	// CONTRACT REVERSED (brief web speech): the citation title and URL
+	// are NOT spoken anymore — only the cleaned answer text is. The old
+	// contract asserted "Shop" (the citation title) WAS in Say.
+	if d.Say == d.Heard || !strings.Contains(d.Say, "Open at nine") ||
+		strings.Contains(d.Say, "Shop") || strings.Contains(d.Say, "Source:") || strings.Contains(d.Say, "https") {
 		t.Fatalf("say %q", d.Say)
+	}
+}
+
+// spokenWebText: Markdown links/bold and bare URLs stripped, whitespace
+// collapsed, first two sentences and 40 words kept.
+func TestSpokenWebText(t *testing.T) {
+	// Pinned fixture: bold name, nested-link phone in parens. The
+	// phone sentence is first, a legitimate second sentence follows,
+	// and the source-ish extra is THIRD — the 2-sentence cap drops it.
+	// (As sentence 2 it was correctly retained; placement was the bug.)
+	md := "**Snowy Mountain Tattoo** — phone [[x](https://x.co)](https://x.co) **(530) 587-6453**. Walk-ins welcome.\nSource-ish extra sentence three four."
+	got := spokenWebText(md)
+	if !strings.HasPrefix(got, "Snowy Mountain Tattoo") {
+		t.Fatalf("starts %q", got)
+	}
+	if !strings.Contains(got, "(530) 587-6453") {
+		t.Fatalf("phone lost: %q", got)
+	}
+	if strings.Contains(got, "**") || strings.Contains(got, "http") || strings.Contains(got, "Source-ish") {
+		t.Fatalf("markdown/url/source survived: %q", got)
+	}
+	if n := len(strings.Fields(got)); n > 40 {
+		t.Fatalf("%d words, want <=40: %q", n, got)
+	}
+	// Two sentences retained => exactly one internal ". " boundary.
+	if n := strings.Count(got, ". "); n != 1 {
+		t.Fatalf("%d internal sentence boundaries, want exactly 1 (2 sentences): %q", n, got)
+	}
+	// Sentence truncation: 4 sentences -> first 2 only.
+	sent := spokenWebText("One here. Two here. Three here. Four here.")
+	if sent != "One here. Two here." {
+		t.Fatalf("sentences %q, want first two", sent)
+	}
+	// Exactly two terminated sentences pass through unchanged.
+	two := spokenWebText("One here. Two here.")
+	if two != "One here. Two here." {
+		t.Fatalf("two sentences %q, want unchanged", two)
+	}
+	// Unterminated second sentence: kept whole, final '.' appended.
+	unterminated := spokenWebText("One here. Two here")
+	if unterminated != "One here. Two here." {
+		t.Fatalf("unterminated %q, want %q", unterminated, "One here. Two here.")
+	}
+	// Single unterminated sentence: kept whole, final '.' appended.
+	single := spokenWebText("One here")
+	if single != "One here." {
+		t.Fatalf("single unterminated %q, want %q", single, "One here.")
+	}
+	// Mixed terminators count the same way: '!' then '?' are the two
+	// retained sentences, the '.' third is cut.
+	mixed := spokenWebText("Open nine to five! Closed Sundays? Extra detail here.")
+	if mixed != "Open nine to five! Closed Sundays?" {
+		t.Fatalf("mixed terminators %q", mixed)
+	}
+	// Exactly two !/?-terminated sentences pass through unchanged.
+	bang := spokenWebText("Open nine to five! Closed Sundays?")
+	if bang != "Open nine to five! Closed Sundays?" {
+		t.Fatalf("bang two %q, want unchanged", bang)
+	}
+	// First sentence '!', unterminated second: kept whole, '.' appended.
+	bangUnterm := spokenWebText("Open nine to five! Closed Sundays")
+	if bangUnterm != "Open nine to five! Closed Sundays." {
+		t.Fatalf("bang unterminated %q", bangUnterm)
+	}
+	// Word cap: 60 words, one sentence -> <=40 words, ends with '.'.
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		b.WriteString("word ")
+	}
+	long := spokenWebText(strings.TrimSpace(b.String()) + ".")
+	words := strings.Fields(long)
+	if len(words) != 40 || !strings.HasSuffix(long, ".") {
+		t.Fatalf("word cap: %d words %q", len(words), long)
+	}
+	// Triple-nested link needs three passes; the capped rescan loop
+	// must fully unwrap it.
+	triple := spokenWebText("call [[[x](https://x.co)](https://x.co)](https://x.co) now")
+	if triple != "call x now." {
+		t.Fatalf("triple nested: %q", triple)
+	}
+	// Depth-5 nested link unwraps fully within the 8-pass cap. Built
+	// programmatically: '['*5 + label + ']('+url+')' repeated outward.
+	nest := func(depth int) string {
+		s := "x"
+		for i := 0; i < depth; i++ {
+			s = "[" + s + "](https://x.co)"
+		}
+		return "call " + s + " now"
+	}
+	if d5 := spokenWebText(nest(5)); d5 != "call x now." {
+		t.Fatalf("depth-5: %q", d5)
+	}
+	// Depth-9 exceeds the cap: residue must not leak '[' / '](' / http
+	// into speech (the ']('-containing field is dropped whole).
+	d9 := spokenWebText(nest(9))
+	if strings.Contains(d9, "[") || strings.Contains(d9, "](") || strings.Contains(d9, "http") {
+		t.Fatalf("depth-9 residue survived: %q", d9)
+	}
+	// Bare URL dropped, heading marker removed, empty stays empty.
+	if bare := spokenWebText("# Hours\nsee https://ex.com/hours now"); bare != "Hours see now." {
+		t.Fatalf("bare url/heading: %q", bare)
+	}
+	if e := spokenWebText("  \n "); e != "" {
+		t.Fatalf("empty: %q", e)
 	}
 }
 
