@@ -127,6 +127,35 @@ func TestSettingsSecretsAlertsAndDuplicates(t *testing.T) {
 	if err != nil || !strings.Contains(amb.exact, "or") {
 		t.Fatalf("%+v %v", amb, err)
 	}
+	// Single hit: text and exact are the same deterministic labeled
+	// line, so speakCalls speaks it verbatim instead of letting the
+	// model paraphrase (which dropped the email).
+	for _, tc := range []struct {
+		person dav.Person
+		want   string
+	}{
+		{dav.Person{Name: "Pat Example", Email: "pat@ex.com", Phone: "9490001111"},
+			"Pat Example, email pat@ex.com, phone 9490001111"},
+		{dav.Person{Name: "Pat Example", Email: "pat@ex.com"},
+			"Pat Example, email pat@ex.com"},
+		{dav.Person{Name: "Pat Example", Phone: "9490001111"},
+			"Pat Example, phone 9490001111"},
+		{dav.Person{Name: "Pat Example"}, "Pat Example"},
+		// No name: no leading comma before the labeled parts.
+		{dav.Person{Email: "pat@ex.com"}, "email pat@ex.com"},
+		// No name, email, or phone: empty line pins the documented
+		// speak-nothing outcome in searchContacts.
+		{dav.Person{}, ""},
+	} {
+		person := tc.person
+		rt.Contacts = func(context.Context, string) ([]dav.Person, error) {
+			return []dav.Person{person}, nil
+		}
+		one, err := rt.searchContacts(context.Background(), "Pat")
+		if err != nil || one.exact != tc.want || one.text != tc.want {
+			t.Fatalf("single hit %+v %v, want %q", one, err, tc.want)
+		}
+	}
 	off, err := rt.updateSettings(opendotcfg.Read(cfgPath), "auto_update", "off")
 	if err != nil || !strings.Contains(off.exact, "Turn") {
 		t.Fatal(err, off)

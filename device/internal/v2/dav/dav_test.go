@@ -691,6 +691,58 @@ func TestParseCardsCRLFAndEntityLines(t *testing.T) {
 	}
 }
 
+// iCloud stores many emails/phones as grouped props
+// (item1.EMAIL;type=INTERNET;type=pref:value). splitProp strips the
+// group prefix after the param cut, so grouped lines parse like plain
+// ones in both parseCards and parseEvents.
+func TestParseCardsGroupedProps(t *testing.T) {
+	people := parseCards("BEGIN:VCARD\r\n" +
+		"VERSION:3.0\r\n" +
+		"FN:Micah Example\r\n" +
+		"item1.EMAIL;type=INTERNET;type=pref:micah@ex.com\r\n" +
+		"TEL;type=MAIN:+1 949 000 1111\r\n" +
+		"item2.TEL;type=CELL:+1 949 000 2222\r\n" +
+		"END:VCARD\r\n")
+	if len(people) != 1 {
+		t.Fatalf("grouped: %+v", people)
+	}
+	if people[0].Name != "Micah Example" || people[0].Email != "micah@ex.com" {
+		t.Fatalf("grouped name/email: %+v", people[0])
+	}
+	// parseCards assigns per line, so Phone is LAST-wins in document
+	// order (here the CELL second number overwrites the MAIN pref
+	// first). Pinned as-is: grouping support must not silently change
+	// which number wins; pref-aware selection is a later decision.
+	if people[0].Phone != "+1 949 000 2222" {
+		t.Fatalf("grouped phone = %q, want last-wins %q", people[0].Phone, "+1 949 000 2222")
+	}
+	// Uppercase group prefix (already uppercased head) and plain typed
+	// props parse the same way.
+	upper := parseCards("BEGIN:VCARD\r\nFN:Upper Group\r\nITEM1.EMAIL:up@ex.com\r\nEMAIL;type=HOME:home@ex.com\r\nEND:VCARD\r\n")
+	if len(upper) != 1 || upper[0].Email != "home@ex.com" {
+		t.Fatalf("upper/plain typed email (last wins): %+v", upper)
+	}
+	// Lowercase group+prop: ToUpper runs before the dot-strip, so
+	// 'item1.email' still lands on EMAIL. Separate second card keeps
+	// the last-wins Email assertions above untouched.
+	lower := parseCards("BEGIN:VCARD\r\nFN:First Card\r\nEMAIL:first@ex.com\r\nEND:VCARD\r\n" +
+		"BEGIN:VCARD\r\nFN:Lower Group\r\nitem1.email;type=home:lower@ex.com\r\nEND:VCARD\r\n")
+	if len(lower) != 2 || lower[1].Name != "Lower Group" || lower[1].Email != "lower@ex.com" {
+		t.Fatalf("lowercase grouped email: %+v", lower)
+	}
+	// A trailing-dot key strips to empty: splitProp returns ok=false,
+	// the line is skipped, and the card still parses without it.
+	dotted := parseCards("BEGIN:VCARD\r\nFN:Dotted Key\r\nEMAIL.:dot@ex.com\r\nTEL:555\r\nEND:VCARD\r\n")
+	if len(dotted) != 1 || dotted[0].Name != "Dotted Key" || dotted[0].Email != "" || dotted[0].Phone != "555" {
+		t.Fatalf("trailing-dot key must be skipped: %+v", dotted)
+	}
+	// Shared splitProp: a grouped ICS prop now matches its switch case.
+	evs := parseEvents("BEGIN:VEVENT\r\nUID:u1\r\nitem1.SUMMARY:Grouped title\r\nDTSTART:20261213T180000Z\r\nEND:VEVENT\r\n")
+	if len(evs) != 1 || evs[0].Title != "Grouped title" {
+		t.Fatalf("grouped ICS summary: %+v", evs)
+	}
+}
+
 var revRe = regexp.MustCompile(`(?m)^REV:\d{8}T\d{6}Z\r?$`)
 
 func TestPutContactVCardShape(t *testing.T) {
@@ -776,4 +828,3 @@ func TestPutContactVCardShape(t *testing.T) {
 		t.Fatalf("pseudo-property injected:\n%q", b3)
 	}
 }
-
