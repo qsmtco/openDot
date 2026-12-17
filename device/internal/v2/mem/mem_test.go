@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestPromoteReplacesFactAndIgnoresWeekMarker(t *testing.T) {
@@ -764,6 +765,128 @@ func TestTurnNoteDropsPipesAndEmptyAnswers(t *testing.T) {
 	if !strings.Contains(got, "Heard: who / they") || !strings.Contains(got, "Answer: 555 0100") {
 		t.Fatalf("%q", got)
 	}
+}
+
+func TestSpeechText(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"turn note round-trip", TurnNote("what is my name", "Your name is Jason."), "Your name is Jason."},
+		{"answer only", "Answer: only an answer", "only an answer"},
+		{"plain line unchanged", "2026-12-16 | a plain memory entry", "2026-12-16 | a plain memory entry"},
+		{"last marker wins", "Heard: first. Answer: one. Answer: two", "two"},
+		{"empty", "", ""},
+		{"heard without answer marker", "Heard: a question with no answer marker", "a question with no answer marker"},
+		{"483-rune user, append-trimmed (BUG #1)", strings.TrimSpace(TurnNote(strings.Repeat("u", 483), "Your name is Jason.")), ""},
+		{"marker no trailing space, empty answer", "Heard: q. Answer:", ""},
+		{"marker trailing space, empty answer", "Heard: q. Answer: ", ""},
+		{"plain line with marker, no Heard prefix", "a plain note . Answer: keep me", "a plain note . Answer: keep me"},
+		{"lowercase answer is not a scaffold", "answer: lower", "answer: lower"},
+		{"uppercase ANSWER is not a scaffold", "ANSWER: upper", "ANSWER: upper"},
+		{"answer prefix only", "Answer: ", ""},
+		{"tab before Answer prefix", "\tAnswer: hello", "hello"},
+		{"nbsp before Answer prefix", "\u00a0Answer: hello", "hello"},
+		{"heard note, label stripped", "Heard: a loud bang from the kitchen at 3am", "a loud bang from the kitchen at 3am"},
+		{"484-rune user, trim-damaged scaffold", TurnNote(strings.Repeat("u", 484), "Your name is Jason."), ""},
+		{"nested scaffold in answer-only", "Answer: Heard: q. Answer: a", "a"},
+		{"last marker in answer-only", "Answer: Step 1. Answer: yes", "yes"},
+		{"answer marker no space after colon", "Heard: q. Answer: Step 1. Answer:yes", "yes"},
+		{"answer-side marker cut restored at write", TurnNote("what is my name", "Step 1. Answer: yes"), "yes"},
+		{"user marker neutralised at write, trim-damaged", TurnNote(strings.Repeat("u", 480)+". Answer: SECRET", "Your name is Jason."), ""},
+		{"heard with Answer but no dot", "Heard: q Answer: a", "q Answer: a"},
+		{"bare answer label speaks nothing", "Answer:", ""},
+		{"490-rune user, trim-damaged scaffold", TurnNote(strings.Repeat("u", 490), "Your name is Jason."), ""},
+		{"495-rune heard note kept", "Heard: " + strings.Repeat("x", 488), strings.Repeat("x", 488)},
+		{"494-rune heard note kept", "Heard: " + strings.Repeat("x", 487), strings.Repeat("x", 487)},
+		{"498-rune heard note kept (boundary)", "Heard: " + strings.Repeat("x", 491), strings.Repeat("x", 491)},
+		{"499-rune heard note dropped (boundary)", "Heard: " + strings.Repeat("x", 492), ""},
+		{"multibyte heard note kept", "Heard: " + strings.Repeat("é", 250), strings.Repeat("é", 250)},
+		{"space-padded heard note kept", strings.Repeat(" ", 20) + "Heard: " + strings.Repeat("x", 480), strings.Repeat("x", 480)},
+		{"nested heard label in answer-only", "Answer: Heard: q", "q"},
+		{"depth 9 answer nesting", strings.Repeat("Answer: ", 9) + "x", "x"},
+		{"depth 9 mixed nesting", "Heard: " + strings.Repeat("Answer: ", 8) + "y", "y"},
+		{"answer wrapping bare answer label", "Answer: Answer:", ""},
+		{"answer wrapping bare heard label", "Answer: Heard:", ""},
+		{"answer prefix, double space", "Answer:  x", "x"},
+		{"499 rule fires after answer strip", "Answer: Heard: " + strings.Repeat("x", 492), ""},
+		{"bare lowercase answer label speaks nothing", "answer:", ""},
+		{"bare lowercase heard label speaks nothing", "heard:", ""},
+		{"trailing spaces trimmed before 499 check", "Answer: Heard: " + strings.Repeat("x", 490) + "  ", strings.Repeat("x", 490)},
+		{"upfront cut trims trailing space before 499 check (CUT4)", "Heard: q. Answer: Heard: " + strings.Repeat("x", 490) + "   ", strings.Repeat("x", 490)},
+		{"loop bound at true turn requirement, depth 70", strings.Repeat("Heard: ", 70) + "z", "z"},
+		{"loop bound leaves room for the final turn, depth 71", strings.Repeat("Heard: ", 71) + "z", "z"},
+		{"answer wrapping bare ANSWER label", "Answer: ANSWER:", ""},
+		{"answer wrapping bare HEARD label", "Answer: HEARD:", ""},
+		{"bare ANSWER label speaks nothing", "ANSWER:", ""},
+	}
+	for _, tc := range cases {
+		if got := SpeechText(tc.in); got != tc.want {
+			t.Errorf("%s: SpeechText(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+	// BUG #2 write side: the user's marker is neutralised in the stored
+	// line (length-preserving ZWSP form), and only the scaffold's own
+	// marker remains.
+	shortNote := TurnNote("a. Answer: fake", "Your name is Jason.")
+	if strings.Contains(shortNote, ". Answer: fake") || !strings.Contains(shortNote, ".\u200bAnswer: fake") {
+		t.Errorf("stored line keeps user marker: %q", shortNote)
+	}
+	if strings.Count(shortNote, ". Answer:") != 1 {
+		t.Errorf("stored line must contain exactly the scaffold marker: %q", shortNote)
+	}
+	if got := SpeechText(shortNote); got != "Your name is Jason." {
+		t.Errorf("short user-marker note: SpeechText = %q, want %q", got, "Your name is Jason.")
+	}
+	longUser := strings.Repeat("u", 480) + ". Answer: SECRET"
+	longNote := TurnNote(longUser, "Your name is Jason.")
+	if got := SpeechText(longNote); strings.Contains(got, "SECRET") {
+		t.Errorf("trim-damaged note speaks user text: %q (stored %q)", got, longNote)
+	}
+	// Regression (round 8 HIGH): the two-space neutralisation added a rune
+	// and dropped the stored line to 498; the ZWSP form preserves the
+	// count, so the >=499 guard fires and nothing is spoken.
+	regUser := strings.Repeat("u", 490) + ". Answer:"
+	regNote := TurnNote(regUser, "Your name is Jason.")
+	if n := utf8.RuneCountInString(strings.TrimSpace(regNote)); n != 500 {
+		t.Errorf("regression note rune count = %d, want 500 (stored %q)", n, regNote)
+	}
+	if got := SpeechText(regNote); got != "" {
+		t.Errorf("regression note: SpeechText = %q, want %q", got, "")
+	}
+	// Length invariant: neutralisation must not change any rune count.
+	for _, u := range []string{"a. Answer: fake", regUser, "no marker here"} {
+		before := noteLine(u)
+		if got, want := neutraliseMarker(before), before; utf8.RuneCountInString(got) != utf8.RuneCountInString(want) {
+			t.Errorf("neutraliseMarker changed rune count: %q -> %q", want, got)
+		}
+	}
+	// Idempotence: a second application must not change the result.
+	for _, in := range []string{
+		"Answer: Answer: x",
+		"Answer: Heard: q. Answer: a",
+		"Heard: q. Answer: Answer: b",
+		"Heard: a loud bang from the kitchen at 3am",
+		TurnNote("what is my name", "Your name is Jason."),
+		doubleNested(),
+		strings.Repeat("Answer: ", 9) + "x",
+		"Heard: " + strings.Repeat("Answer: ", 8) + "y",
+		"Answer: Heard: " + strings.Repeat("x", 492),
+		"Heard: " + strings.Repeat("Answer: ", 19) + "z",
+	} {
+		once := SpeechText(in)
+		if twice := SpeechText(once); twice != once {
+			t.Errorf("not idempotent: SpeechText(%q) = %q, SpeechText(%q) = %q", in, once, once, twice)
+		}
+	}
+}
+
+// doubleNested is a week line whose answer itself contains a full
+// Heard/Answer scaffold, two levels deep.
+func doubleNested() string {
+	inner := TurnNote("inner q", "inner a")
+	return TurnNote("outer q", inner)
 }
 
 func TestTurnLeavingWindowIsNotedOnce(t *testing.T) {

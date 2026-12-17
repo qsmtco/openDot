@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/wilbowes/EchoMuse/internal/atomicfile"
@@ -307,11 +308,16 @@ func (s *Sink) write(user, assistant string) {
 	}
 }
 
-// TurnNote is one week-file line for a turn that left the short store.
-// An empty answer is not a note. Ported verbatim from v1 sink.go: the
-// format ('Heard: X. Answer: Y', 500-rune trim) is unchanged.
+// TurnNote is one week-file line for a turn that left the short store:
+// 'Heard: <user>. Answer: <assistant>', trimmed to 500 runes. An empty
+// answer is not a note. The user segment is passed through
+// neutraliseMarker so a user-supplied ". Answer:" cannot be mistaken for
+// the scaffold's own marker by SpeechText (which cuts at the LAST marker);
+// the assistant segment is left untouched so an answer containing
+// ". Answer:" is still cut there. Neutralisation is length-preserving,
+// which the >=499 trim-damaged-scaffold guard in SpeechText depends on.
 func TurnNote(user, assistant string) string {
-	user = noteLine(user)
+	user = neutraliseMarker(noteLine(user))
 	assistant = noteLine(assistant)
 	if assistant == "" {
 		return ""
@@ -321,6 +327,91 @@ func TurnNote(user, assistant string) string {
 		note = "Heard: " + user + ". " + note
 	}
 	return trimRunes(note, 500)
+}
+
+// SpeechText returns the part of a week-file line that should be spoken.
+// TurnNote writes "Heard: <user>. Answer: <assistant>"; the answer part is
+// the assistant's own words. The function is LINEAR in the input length and
+// idempotent: SpeechText(SpeechText(x)) == SpeechText(x).
+//
+// Algorithm:
+//
+//  1. Trim leading Unicode whitespace (a trailing space must survive the
+//     "Answer: " prefix check, so "Answer: " stays distinguishable from
+//     "Answer:"). If the result starts with neither "Answer: " nor
+//     "Heard: ", the line is plain and is returned trimmed, untouched —
+//     even if it contains ". Answer:" (a bare label still returns "").
+//  2. ONE marker cut (a single O(n) scan): if the LAST ". Answer:" marker
+//     is present, take the trimmed text after it. The marker need not be
+//     followed by a space: TurnNote's 500-rune trim and the store's
+//     TrimSpace both remove it. The remainder contains no further marker,
+//     so all later work is prefix-only.
+//  3. Prefix loop, O(1) per turn, bounded by RuneCount/7+2 turns (each turn
+//     strips >=7 runes): "Answer: " prefix → strip it and continue;
+//     "Heard: " prefix → if the remainder is >=499 runes return ""
+//     (trim-damaged scaffold), else strip the label and continue. The
+//     >=499 rule fires for ANY "Heard: "-prefixed remainder at any depth,
+//     including one exposed by an earlier "Answer: " strip — it is not
+//     scoped to the first branch.
+//  4. A bare label — "Answer:" or "Heard:" in any case — returns "":
+//     a stripped scaffold must never speak a label.
+//  5. Return the remainder, trimmed.
+//
+// The >=499 derivation: the 9-rune needle starts at index 7+len(user), so
+// the 500-rune cut destroys it once len(user) >= 485; the shortest
+// resulting markerless line is 499 runes. The user's Heard text is never
+// spoken.
+//
+// Accepted trade-offs (documented, not fixed): a plain model-written note
+// beginning "Answer: " loses that prefix; an assistant answer containing
+// ". Answer: " is cut at the last marker (also defends against a
+// user-spoofed marker); "Answer:" without a following space is not a
+// scaffold, but a bare label left after stripping returns ""; a
+// model-written note of >=499 runes beginning "Heard: " with no marker is
+// treated as a damaged scaffold and returns ""; the "Heard: " label is
+// stripped from markerless short notes (content kept); a plain line
+// containing ". Answer:" but not starting with "Answer: " or "Heard: " is
+// returned untouched; USER text is stored with ". Answer:" written as
+// ".<ZWSP>Answer:" (length-preserving neutralisation in TurnNote);
+// ASSISTANT text is not neutralised, so an answer containing ". Answer:"
+// is still cut at the last marker; and an assistant answer truncated by
+// TurnNote's 500-rune cut (user segment longer than 464 runes) is spoken
+// as the fragment that survived — 17+len(user)+len(assistant) <= 500 keeps
+// the answer whole.
+func SpeechText(line string) string {
+	t := strings.TrimLeftFunc(line, unicode.IsSpace)
+	if !strings.HasPrefix(t, "Answer: ") && !strings.HasPrefix(t, "Heard: ") {
+		return bareOrTrim(strings.TrimSpace(line))
+	}
+	s := t
+	if i := strings.LastIndex(t, ". Answer:"); i >= 0 {
+		s = strings.TrimSpace(t[i+len(". Answer:"):])
+	}
+	for range utf8.RuneCountInString(s)/7 + 2 {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		switch {
+		case strings.HasPrefix(s, "Answer: "):
+			s = strings.TrimSpace(s[len("Answer: "):])
+		case strings.HasPrefix(s, "Heard: "):
+			if utf8.RuneCountInString(s) >= 499 {
+				return ""
+			}
+			s = strings.TrimSpace(s[len("Heard: "):])
+		default:
+			return bareOrTrim(s)
+		}
+	}
+	return bareOrTrim(s)
+}
+
+// bareOrTrim maps a bare label ("Answer:" or "Heard:", any case) to "";
+// anything else is returned trimmed.
+func bareOrTrim(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.EqualFold(s, "Answer:") || strings.EqualFold(s, "Heard:") {
+		return ""
+	}
+	return s
 }
 
 // noteLine is sink's oneLine (v1 sink.go:99-105): newlines and the
@@ -333,6 +424,14 @@ func noteLine(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, " | ", " / ")
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// neutraliseMarker breaks the ". Answer:" needle without changing the
+// rune count (the >=499 trim-damaged-scaffold guard depends on it).
+// ZWSP (U+200B) is not whitespace for strings.Fields, so it survives the
+// join and TTS ignores it.
+func neutraliseMarker(s string) string {
+	return strings.ReplaceAll(s, ". Answer:", ".\u200bAnswer:")
 }
 
 // trimRunes truncates to at most n runes. Ported from v1 store.go.
