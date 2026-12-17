@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/turn"
@@ -618,9 +620,10 @@ func TestMemorySearchOffHidesTool(t *testing.T) {
 	}
 }
 
-// memorySearch speech is text only: one entry per line, with no date and
-// no file path. Regression test for the old "%s (%s): %s" format, which
-// spoke the date and file name aloud.
+// memorySearch speech is the single top hit, verbatim (text == exact):
+// one line, with no date and no file path. Regression test for the old
+// "%s (%s): %s" format, which spoke the date and file name aloud, and for
+// the multi-hit paraphrase path, which spoke raw memory text.
 func TestMemorySearchOutputIsTextOnly(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
@@ -657,20 +660,727 @@ func TestMemorySearchOutputIsTextOnly(t *testing.T) {
 			t.Fatalf("search output contains file %q: %q", h.File, out.text)
 		}
 	}
-	want := map[string]bool{"the gate code is 1234": true, "the back gate sticks in winter": true}
-	var lines []string
-	for _, ln := range strings.Split(strings.TrimSuffix(out.text, "\n"), "\n") {
-		if ln != "" {
-			lines = append(lines, ln)
+	// Single top-ranked hit, spoken verbatim: text == exact, exactly the
+	// first hit's text, one line.
+	if out.exact != out.text {
+		t.Fatalf("search output must be exact: text %q exact %q", out.text, out.exact)
+	}
+	if out.text != hits[0].Text {
+		t.Fatalf("search output %q, want top hit %q only", out.text, hits[0].Text)
+	}
+	if strings.Contains(out.text, "\n") {
+		t.Fatalf("search output is not one line: %q", out.text)
+	}
+}
+
+// A week-note hit speaks its answer part only (no Heard:/Answer:
+// scaffold), verbatim, and only the top hit. An entry whose cleaned text
+// is empty (a bare label) speaks the nothing-remembered line.
+func TestMemorySearchSpeaksAnswerOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-searchanswer-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	note := mem.TurnNote("what is my name", "Your name is Jason.")
+	if _, err := st.Append(note, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("the name tag says Micah", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	out, err := rt.memorySearch(context.Background(), "name")
+	if err != nil || !out.ok {
+		t.Fatalf("memorySearch: %+v %v", out, err)
+	}
+	if out.text != "Your name is Jason." || out.exact != out.text {
+		t.Fatalf("week-note hit: text %q exact %q, want the answer part only", out.text, out.exact)
+	}
+	if strings.Contains(out.text, "Heard:") || strings.Contains(out.text, "Answer:") || strings.Contains(out.text, "\n") {
+		t.Fatalf("week-note hit speaks scaffold or multiple lines: %q", out.text)
+	}
+	// Empty cleaned text: a bare-label entry speaks nothing remembered.
+	dir2 := t.TempDir()
+	cfgPath2 := filepath.Join(dir2, "config.json")
+	if err := opendotcfg.Save(cfgPath2, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st2 := &mem.Store{Dir: filepath.Join(dir2, "memory"), CorePath: filepath.Join(dir2, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st2.Append("Answer:", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt2 := &Runtime{ConfigPath: cfgPath2, Mem: st2}
+	out2, err := rt2.memorySearch(context.Background(), "Answer")
+	if err != nil || !out2.ok || out2.log != "none" {
+		t.Fatalf("empty cleaned: %+v %v", out2, err)
+	}
+	wantNone := "I don't have anything remembered about that."
+	if out2.text != wantNone || out2.exact != wantNone {
+		t.Fatalf("empty cleaned: text %q exact %q, want the nothing-remembered line", out2.text, out2.exact)
+	}
+}
+
+// A hit longer than 240 runes is cut at a word boundary: no partial word,
+// no ellipsis, at most 240 runes.
+func TestMemorySearchTruncates(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-searchtruncate-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	// "zebra" repeated: 50 words of 5 runes + spaces = 299 runes. The cut
+	// at rune 240 lands inside a word; the boundary cut keeps whole words.
+	long := strings.TrimSpace(strings.Repeat("zebra ", 50))
+	if _, err := st.Append(long, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	out, err := rt.memorySearch(context.Background(), "zebra")
+	if err != nil || !out.ok {
+		t.Fatalf("memorySearch: %+v %v", out, err)
+	}
+	// Independent asserts (no reimplementation of truncate240): the cap
+	// holds, the cut lands on a whole word, and text == exact.
+	if out.exact != out.text {
+		t.Fatalf("truncated: text %q exact %q must match", out.text, out.exact)
+	}
+	if n := len([]rune(out.text)); n > 240 {
+		t.Fatalf("truncated length %d runes > 240", n)
+	}
+	if !strings.HasSuffix(out.text, "zebra") {
+		t.Fatalf("truncated output does not end on a whole word: %q", out.text)
+	}
+	if strings.HasSuffix(out.text, "…") || strings.HasSuffix(out.text, "...") {
+		t.Fatalf("truncated text carries an ellipsis: %q", out.text)
+	}
+	// No partial word: every word in the output is a whole "zebra".
+	for _, w := range strings.Fields(out.text) {
+		if w != "zebra" {
+			t.Fatalf("partial word in truncated output: %q in %q", w, out.text)
 		}
 	}
-	if len(lines) != len(want) {
-		t.Fatalf("search output lines %v, want one text-only line per hit", lines)
+	// Multibyte fixture: 300 runes of é (600 bytes) hard-cut at 240 runes —
+	// a byte-counting mutant returns 120 runes (240 bytes) and fails here.
+	dir3 := t.TempDir()
+	cfgPath3 := filepath.Join(dir3, "config.json")
+	if err := opendotcfg.Save(cfgPath3, cfg); err != nil {
+		t.Fatal(err)
 	}
-	for _, ln := range lines {
-		if !want[ln] {
-			t.Fatalf("search output line %q is not a hit text", ln)
+	st3 := &mem.Store{Dir: filepath.Join(dir3, "memory"), CorePath: filepath.Join(dir3, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	// Spaced multibyte tokens are required: BM25 matches whole tokens and
+	// tokens() drops 1-rune tokens, so a single 300-rune "é" run is not a
+	// hit. "café " x100 = 499 runes / 599 bytes; the cut at rune 240 lands
+	// mid-word and keeps whole words. A byte-counting mutant cuts at 240
+	// bytes (~200 runes) and fails the rune asserts below.
+	if _, err := st3.Append(strings.TrimSpace(strings.Repeat("café ", 100)), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st3.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt3 := &Runtime{ConfigPath: cfgPath3, Mem: st3}
+	out3, err := rt3.memorySearch(context.Background(), "café")
+	if err != nil || !out3.ok {
+		t.Fatalf("multibyte truncation: %+v %v", out3, err)
+	}
+	if n := len([]rune(out3.text)); n > 240 {
+		t.Fatalf("multibyte truncated length %d runes > 240", n)
+	}
+	if !utf8.ValidString(out3.text) {
+		t.Fatalf("multibyte truncation split a rune: %q", out3.text)
+	}
+	for _, w := range strings.Fields(out3.text) {
+		if w != "café" {
+			t.Fatalf("partial word in multibyte output: %q", w)
 		}
+	}
+	// Rune-vs-byte discriminator: 239-ish runes is > 240 bytes only when
+	// runes are counted; a byte cap would leave ~200 runes.
+	if n := len([]rune(out3.text)); n < 230 {
+		t.Fatalf("multibyte truncated to %d runes — byte-count cut? want ~239", n)
+	}
+	// Boundary fixture: a space at rune index 240 (the 241st rune), so an
+	// r[:241] mutant keeps the word before it (239 runes ending "xyz")
+	// where the correct 240-rune cut stops at the previous space (236
+	// runes ending "ab").
+	dir4 := t.TempDir()
+	cfgPath4 := filepath.Join(dir4, "config.json")
+	if err := opendotcfg.Save(cfgPath4, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st4 := &mem.Store{Dir: filepath.Join(dir4, "memory"), CorePath: filepath.Join(dir4, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	boundary := strings.Repeat("ab ", 79) + "xyz " + strings.Repeat("tail ", 10)
+	if _, err := st4.Append(boundary, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st4.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt4 := &Runtime{ConfigPath: cfgPath4, Mem: st4}
+	out4, err := rt4.memorySearch(context.Background(), "xyz")
+	if err != nil || !out4.ok {
+		t.Fatalf("boundary truncation: %+v %v", out4, err)
+	}
+	if n := len([]rune(out4.text)); n > 240 {
+		t.Fatalf("boundary truncated length %d runes > 240", n)
+	}
+	if n := len([]rune(out4.text)); n != 236 {
+		t.Fatalf("boundary truncated length %d runes, want 236 (r[:241] mutant gives 239)", n)
+	}
+	if !strings.HasSuffix(out4.text, "ab") {
+		t.Fatalf("boundary truncated output ends %q, want whole word \"ab\"", out4.text)
+	}
+}
+
+// Every call executes: memory_search (exact) followed by memory_write
+// still writes, and the last exact is spoken. Reverse order: the write's
+// readback is the last exact and is spoken, and the search still ran.
+func TestSpeakCallsExecutesEveryCall(t *testing.T) {
+	setup := func(t *testing.T) (*Runtime, *mem.Store) {
+		t.Helper()
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		cfg := opendotcfg.Defaults()
+		cfg.Token = "sk-or-v1-speakcalls-token"
+		if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+		if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Rebuild(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return &Runtime{ConfigPath: cfgPath, Mem: st}, st
+	}
+	search := llm.Call{Name: "memory_search", Args: `{"query":"gate"}`}
+	write := llm.Call{Name: "memory_write", Args: `{"op":"append","text":"the porch light is green"}`}
+
+	// Search then write: the write must land (the HIGH regression), and
+	// the write's exact readback is the last exact spoken.
+	rt, st := setup(t)
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{search, write}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if found, _ := st.Find("porch light"); len(found) != 1 {
+		t.Fatalf("search+write: write dropped, found %d porch entries", len(found))
+	}
+	if say != "Got it. I'll remember the porch light is green." {
+		t.Fatalf("search+write: spoke %q, want the write readback", say)
+	}
+
+	// Write then search: the write lands, the search answer (last exact)
+	// is spoken.
+	rt, st = setup(t)
+	say, end = rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{write, search}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if found, _ := st.Find("porch light"); len(found) != 1 {
+		t.Fatalf("write+search: write dropped, found %d porch entries", len(found))
+	}
+	if say != "the gate code is 1234" {
+		t.Fatalf("write+search: spoke %q, want the search answer", say)
+	}
+}
+
+// Two calls both with exact: the LAST exact wins the spoken text.
+func TestSpeakCallsLastExactWins(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakexact-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("first exact entry", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("second exact entry", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "memory_search", Args: `{"query":"first"}`},
+		{Name: "memory_search", Args: `{"query":"second"}`},
+	}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if say != "second exact entry" {
+		t.Fatalf("last exact: spoke %q, want %q", say, "second exact entry")
+	}
+}
+
+// A call with end ends the session (end true on return), and calls after
+// it still execute.
+func TestSpeakCallsEndFlag(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakend-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_write", Args: `{"op":"append","text":"after goodbye note"}`},
+	}, nil)
+	if !end {
+		t.Fatal("end_session did not set end")
+	}
+	if found, _ := st.Find("after goodbye"); len(found) != 1 {
+		t.Fatalf("call after end_session did not execute, found %d", len(found))
+	}
+	if say != "Goodbye." {
+		t.Fatalf("end flag: spoke %q, want the terminal goodbye", say)
+	}
+}
+
+// A terminal utterance is terminal: [end_session, memory_search] speaks
+// the goodbye, not the later memory answer.
+func TestSpeakCallsEndSessionGoodbyeWins(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakgoodbye-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_search", Args: `{"query":"gate"}`},
+	}, nil)
+	if !end {
+		t.Fatal("end_session did not set end")
+	}
+	if say != "Goodbye." {
+		t.Fatalf("goodbye wins: spoke %q, want %q", say, "Goodbye.")
+	}
+}
+
+// An exec error after end_session still ends the session: the error text
+// is spoken, the list stops, and end is preserved.
+func TestSpeakCallsExecErrorPreservesEnd(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakenderror-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_write", Args: `{"op":"append","text":""}`},
+	}, nil)
+	if !end {
+		t.Fatal("exec error discarded the collected end flag")
+	}
+	if say == "" || say == "Goodbye." {
+		t.Fatalf("exec error: spoke %q, want the redacted error text", say)
+	}
+}
+
+func TestSalvageAnswer(t *testing.T) {
+	// Broken JSON (trailing comma) still yields its answer via regex
+	// extraction + JSON decode.
+	if got := salvageAnswer(`{"heard":"what is my name?","answer":"Your name is Jason.",}`); got != "Your name is Jason." {
+		t.Fatalf("broken JSON: %q", got)
+	}
+	// Truncated JSON with no answer yields nothing (never prose).
+	if got := salvageAnswer(`{"heard":"what is my name?","ans`); got != "" {
+		t.Fatalf("truncated JSON: %q, want empty", got)
+	}
+	// JSON-escaped quotes and \n decode correctly.
+	if got := salvageAnswer("{\"answer\":\"say \\\"hi\\\"\\nnow\"}"); got != `say "hi" now` {
+		t.Fatalf("escaped JSON: %q", got)
+	}
+	// Code-fenced broken JSON still salvages.
+	if got := salvageAnswer("```json\n{\"answer\":\"fenced answer\",}\n```"); got != "fenced answer" {
+		t.Fatalf("fenced JSON: %q", got)
+	}
+	// Garbled transcript: labels stripped, content kept, capped.
+	garbled := salvageAnswer("Answer, answer. Got it. Heard, what is my name? Answer, your name is Jason. Heard: what is my name?")
+	if garbled == "" {
+		t.Fatal("garbled transcript salvaged empty")
+	}
+	if strings.Contains(garbled, "Heard") || strings.Contains(garbled, "Answer:") {
+		t.Fatalf("garbled transcript keeps a label: %q", garbled)
+	}
+	// The label followed by a full stop must be stripped too: the live
+	// debris spoke "answer. Got it." and a [:,-]-only strip left the word
+	// "answer." in the spoken text.
+	if strings.Contains(strings.ToLower(garbled), "answer") || strings.Contains(strings.ToLower(garbled), "heard") {
+		t.Fatalf("garbled transcript keeps a bare label word: %q", garbled)
+	}
+	if n := len(strings.Fields(garbled)); n > 40 {
+		t.Fatalf("garbled transcript %d words > 40", n)
+	}
+	// Plain prose is kept as-is: no stripping, no extraction.
+	prose := "The answer, according to the map, is nine."
+	if got := salvageAnswer(prose); got != prose {
+		t.Fatalf("plain prose changed: %q", got)
+	}
+	// Prose quoting the key is NOT extracted.
+	quoted := `he said "answer": "yes"`
+	if got := salvageAnswer(quoted); got != quoted {
+		t.Fatalf("quoted-key prose extracted/changed: %q", got)
+	}
+	// 60 words cap at exactly 40.
+	long := strings.TrimSpace(strings.Repeat("word ", 60))
+	if got := salvageAnswer(long); len(strings.Fields(got)) != 40 {
+		t.Fatalf("word cap: %d words, want 40", len(strings.Fields(got)))
+	}
+	// 41 words cap at exactly 40 (pins the > 40 threshold, not the slice).
+	long41 := strings.TrimSpace(strings.Repeat("word ", 41))
+	if got := salvageAnswer(long41); len(strings.Fields(got)) != 40 {
+		t.Fatalf("41-word cap: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Valid JSON takes the struct path.
+	if got := salvageAnswer(`{"answer":"Your name is Jason."}`); got != "Your name is Jason." {
+		t.Fatalf("valid JSON: %q", got)
+	}
+	// Valid JSON escapes decode via json.Unmarshal (not strconv.Unquote):
+	// \u00e9 and \/ only decode under JSON rules.
+	if got := salvageAnswer(`{"answer":"caf\u00e9 \/ ok"}`); got != "café / ok" {
+		t.Fatalf("JSON escapes: %q", got)
+	}
+	// Anchored strip: mid-sentence words survive; "unanswer." keeps its
+	// word boundary intact.
+	if got := salvageAnswer("Answer: The answer. It is nine."); got != "The answer. It is nine." {
+		t.Fatalf("anchored strip deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: I heard. That was the door."); got != "I heard. That was the door." {
+		t.Fatalf("anchored strip deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: unanswer. The rest."); got != "unanswer. The rest." {
+		t.Fatalf("word boundary broken: %q", got)
+	}
+	// Empty salvage at helper level (pins the sorry-line path upstream).
+	if got := salvageAnswer("Answer:"); got != "" {
+		t.Fatalf("bare label: %q, want empty", got)
+	}
+	// Gate/strip class parity: dot-form debris enters the branch and its
+	// label is stripped (a [:,-] gate speaks it verbatim).
+	if got := salvageAnswer("Answer. Got it."); got != "Got it." {
+		t.Fatalf("dot-form answer debris: %q", got)
+	}
+	if got := salvageAnswer("Heard. Got it."); got != "Got it." {
+		t.Fatalf("dot-form heard debris: %q", got)
+	}
+	// Widened anchor: labels after ';' and '-' are stripped, $1 kept.
+	if got := salvageAnswer("Answer: yes; Answer: no"); got != "yes; no" {
+		t.Fatalf("semicolon anchor: %q", got)
+	}
+	if got := salvageAnswer("Answer: one - answer: two"); got != "one - two" {
+		t.Fatalf("dash anchor: %q", got)
+	}
+	// $1 retention: the captured prefix survives (a mutant replacing
+	// with "" glues "Got it." onto the preceding debris).
+	if got := salvageAnswer("Answer, answer. Got it."); got != "Got it." {
+		t.Fatalf("$1 retention: %q", got)
+	}
+	// Depth beyond 2 passes (a fixed 8-pass budget leaves debris at
+	// depth 9; the rune-count bound covers any depth).
+	deep := strings.Repeat("Answer, ", 9) + "payload."
+	if got := salvageAnswer(deep); got != "payload." {
+		t.Fatalf("deep nesting: %q", got)
+	}
+	// Exactly 40 words stay 40 (pins the > 40 threshold from below).
+	exact40 := strings.TrimSpace(strings.Repeat("word ", 40))
+	if got := salvageAnswer(exact40); len(strings.Fields(got)) != 40 {
+		t.Fatalf("40-word input: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Broken JSON with an escape on the regex-decode path decodes via
+	// json.Unmarshal (strconv.Unquote rejects \u escapes in this
+	// position / mangles them).
+	if got := salvageAnswer(`{"answer":"caf\u00e9",}`); got != "café" {
+		t.Fatalf("broken JSON escape: %q", got)
+	}
+	// Prose keeps BOTH its code fences (fence strip is shape-detection
+	// only). The count pins it: an unconditional TrimPrefix/TrimSuffix
+	// removes the leading fence and leaves one, still "contains ```".
+	fenced := "Use this:\n```\ngo test ./...\n```"
+	if got := salvageAnswer(fenced); strings.Count(got, "```") != 2 {
+		t.Fatalf("prose fences mangled (%d fences): %q", strings.Count(got, "```"), got)
+	}
+	// A paren is not an inner separator: a label-shaped word after '(' in
+	// prose survives ("answer( y" would be deleted by a paren-widened class).
+	if got := salvageAnswer("Answer: x. answer( y"); got != "x. answer( y" {
+		t.Fatalf("paren separator widened: %q", got)
+	}
+	// Exactly 40 words stay 40 and the threshold is 40, not 39: a 40-word
+	// input is not cut, and a 39-word cap would drop its last word.
+	if got := salvageAnswer(strings.TrimSpace(strings.Repeat("word ", 40))); len(strings.Fields(got)) != 40 {
+		t.Fatalf("40-word threshold: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Indented later lines strip too: the strip's ^ branch tolerates the
+	// same leading whitespace as the gate.
+	if got := salvageAnswer("\tHeard: what is your name?\n\tAnswer: Your name is Jason."); got != "what is your name? Your name is Jason." {
+		t.Fatalf("indented transcript: %q", got)
+	}
+	// The gate's own ^[ \t]* is load-bearing when a LATER line is indented:
+	// TrimSpace de-indents only the first line, so without the gate's
+	// tolerance the label would be spoken ("Sure.\n\tAnswer: Got it." is
+	// admitted only by the gate's ^[ \t]*).
+	if got := salvageAnswer("Sure.\n\tAnswer: Got it."); got != "Sure. Got it." {
+		t.Fatalf("indented later line: %q", got)
+	}
+	// "Answer" with no punctuation is prose; "Answer:" IS a scaffold here
+	// (the colon is a separator) and salvages to "" (sorry line).
+	if got := salvageAnswer("Answer"); got != "Answer" {
+		t.Fatalf("bare word prose: %q", got)
+	}
+	if got := salvageAnswer("Answer:"); got != "" {
+		t.Fatalf("colon-only scaffold: %q", got)
+	}
+	// Separator class covers ';': labels followed by ';' complete and strip.
+	if got := salvageAnswer("Answer; answer; Got it."); got != "Got it." {
+		t.Fatalf("semicolon-form debris: %q", got)
+	}
+	// Parentheses are grouping in prose, not anchors/separators (round 4
+	// narrow-down): a label-shaped word after '(' is a real word and the
+	// gate never admits a paren separator.
+	if got := salvageAnswer("Answer: I asked (heard: a car)"); got != "I asked (heard: a car)" {
+		t.Fatalf("paren anchor deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: see [heard: x]"); got != "see [heard: x]" {
+		t.Fatalf("bracket anchor deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: one (two) three"); got != "one (two) three" {
+		t.Fatalf("paren grouping changed: %q", got)
+	}
+	if got := salvageAnswer("Answer) the door is open"); got != "Answer) the door is open" {
+		t.Fatalf("close-paren gate admitted prose: %q", got)
+	}
+	if got := salvageAnswer("Answer (the door is open)"); got != "Answer (the door is open)" {
+		t.Fatalf("paren gate admitted prose: %q", got)
+	}
+	// ';' IS an anchor (audit round 3): debris "Answer; answer; Got it."
+	// must strip. The cost is that a label-shaped word after ';' in an
+	// already-scaffold reply goes too.
+	if got := salvageAnswer("Answer: yes; answer: no"); got != "yes; no" {
+		t.Fatalf("semicolon anchor stripped prose: %q", got)
+	}
+	if got := salvageAnswer("Answer (the door) is open mics"); got != "Answer (the door) is open mics" {
+		t.Fatalf("paren prose admitted/changed: %q", got)
+	}
+	if got := salvageAnswer("Answer: (the door) is open"); got != "(the door) is open" {
+		t.Fatalf("paren grouping after strip changed: %q", got)
+	}
+	// Dash separator: the gate admits "Answer - …" and the strip removes
+	// the label, keeping the content.
+	if got := salvageAnswer("Answer - the garden gate"); got != "the garden gate" {
+		t.Fatalf("dash-form debris: %q", got)
+	}
+	// Bang/question separators at a line start strip (round 6): the
+	// separator class carries the anchor's '!'/'?'.
+	if got := salvageAnswer("Answer! Got it."); got != "Got it." {
+		t.Fatalf("bang-form debris: %q", got)
+	}
+	if got := salvageAnswer("Answer? Got it."); got != "Got it." {
+		t.Fatalf("question-form debris: %q", got)
+	}
+	if got := salvageAnswer("Heard! Got it."); got != "Got it." {
+		t.Fatalf("bang-form heard debris: %q", got)
+	}
+	// Round 7: the inner separator class is symmetric with the gate and
+	// the line-start strip ([:.,;!?\-]), superseding round 6's
+	// line-start-only '!'/'?' rule. A label-shaped word after ". " in an
+	// already-scaffold reply goes too ("Answer? yes." -> "yes."), like
+	// the ';' trade-off — accepted, because the gate already saw a
+	// protocol label in that reply.
+	if got := salvageAnswer("Answer: You asked. Answer? yes."); got != "You asked. yes." {
+		t.Fatalf("internal question-form label kept: %q", got)
+	}
+	// Internal '?'-form labels must complete, not match the anchor class
+	// and leave the label spoken: both Heard? and Answer? strip here.
+	if got := salvageAnswer("Answer: q. Heard? what is my name? Answer? Your name is Jason."); got != "q. what is my name? Your name is Jason." {
+		t.Fatalf("internal question-form debris spoken: %q", got)
+	}
+	// '!' is likewise a symmetric inner separator: "answer:" after "!"
+	// goes (the mirror cost of the '?'-form fix), accepted like ';'.
+	if got := salvageAnswer("Answer: Yes! answer: no"); got != "Yes! no" {
+		t.Fatalf("bang-anchored inner label kept: %q", got)
+	}
+	if got := salvageAnswer("Answer: q. Heard! what is my name?"); got != "q. what is my name?" {
+		t.Fatalf("internal bang-form label spoken: %q", got)
+	}
+	// Gate opens on the first label; the strip loop then removes the
+	// second, and the line survives (not label-only after stripping).
+	if got := salvageAnswer("heard: answer, the door is open"); got != "the door is open" {
+		t.Fatalf("two-label line: %q", got)
+	}
+	// Gate-before-strip ordering: mid-sentence prose never enters the
+	// branch even though ", answer:" matches the strip anchor.
+	if got := salvageAnswer("He said, answer: nine."); got != "He said, answer: nine." {
+		t.Fatalf("mid-sentence prose changed: %q", got)
+	}
+}
+
+// A non-JSON model reply with zero tool calls never reaches the speaker
+// raw: Say is the salvaged text (or the sorry line) and Heard is empty.
+func TestDecideGarbledNoRawSpeech(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-garbled-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw := "Answer, answer. Got it. Heard, what is my name? Answer, your name is Jason. Heard: what is my name?"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"`+raw+`"}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Say == raw || strings.Contains(d.Say, "Heard") || strings.Contains(d.Say, "Answer:") {
+		t.Fatalf("raw garbled content spoken: %q", d.Say)
+	}
+	if d.Say == "" {
+		t.Fatal("garbled content salvaged empty; want salvaged text or the sorry line")
+	}
+	if d.Heard != "" {
+		t.Fatalf("fallback Heard = %q, want empty", d.Heard)
+	}
+}
+
+// A reply that salvages to empty ("Answer:" alone) speaks the sorry
+// line, never the raw content, and Heard stays empty.
+func TestDecideEmptySalvageSpeaksSorry(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-emptysalvage-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"Answer:"}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Say != "Sorry, I didn't get that." {
+		t.Fatalf("empty salvage: Say = %q, want the sorry line", d.Say)
+	}
+	if d.Heard != "" {
+		t.Fatalf("empty salvage: Heard = %q, want empty", d.Heard)
+	}
+}
+
+// Valid JSON with a tool call takes the tool path (the salvage fallback
+// is guarded by len(msg.Calls)==0), and Heard is set from the JSON —
+// cleared only on the fallback path.
+func TestDecideValidJSONToolCallAndHeard(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-validjson-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"heard":"what is my name?","answer":"Your name is Jason."}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":`+strconv.Quote(content)+`,"tool_calls":[{"id":"c1","type":"function","function":{"name":"memory_search","arguments":{"query":"gate"}}}]}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		Mem:        st,
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tool path taken: the search answer is spoken, not the JSON answer.
+	if d.Say != "the gate code is 1234" {
+		t.Fatalf("valid JSON + tool call: Say = %q, want the tool result", d.Say)
+	}
+	// Heard survives on the valid-JSON path (cleared only on fallback).
+	if d.Heard != "what is my name?" {
+		t.Fatalf("valid JSON: Heard = %q, want %q", d.Heard, "what is my name?")
 	}
 }
 
