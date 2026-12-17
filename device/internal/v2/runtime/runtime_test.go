@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1024,6 +1025,362 @@ func TestSpeakCallsExecErrorPreservesEnd(t *testing.T) {
 	}
 	if say == "" || say == "Goodbye." {
 		t.Fatalf("exec error: spoke %q, want the redacted error text", say)
+	}
+}
+
+func TestSalvageAnswer(t *testing.T) {
+	// Broken JSON (trailing comma) still yields its answer via regex
+	// extraction + JSON decode.
+	if got := salvageAnswer(`{"heard":"what is my name?","answer":"Your name is Jason.",}`); got != "Your name is Jason." {
+		t.Fatalf("broken JSON: %q", got)
+	}
+	// Truncated JSON with no answer yields nothing (never prose).
+	if got := salvageAnswer(`{"heard":"what is my name?","ans`); got != "" {
+		t.Fatalf("truncated JSON: %q, want empty", got)
+	}
+	// JSON-escaped quotes and \n decode correctly.
+	if got := salvageAnswer("{\"answer\":\"say \\\"hi\\\"\\nnow\"}"); got != `say "hi" now` {
+		t.Fatalf("escaped JSON: %q", got)
+	}
+	// Code-fenced broken JSON still salvages.
+	if got := salvageAnswer("```json\n{\"answer\":\"fenced answer\",}\n```"); got != "fenced answer" {
+		t.Fatalf("fenced JSON: %q", got)
+	}
+	// Garbled transcript: labels stripped, content kept, capped.
+	garbled := salvageAnswer("Answer, answer. Got it. Heard, what is my name? Answer, your name is Jason. Heard: what is my name?")
+	if garbled == "" {
+		t.Fatal("garbled transcript salvaged empty")
+	}
+	if strings.Contains(garbled, "Heard") || strings.Contains(garbled, "Answer:") {
+		t.Fatalf("garbled transcript keeps a label: %q", garbled)
+	}
+	// The label followed by a full stop must be stripped too: the live
+	// debris spoke "answer. Got it." and a [:,-]-only strip left the word
+	// "answer." in the spoken text.
+	if strings.Contains(strings.ToLower(garbled), "answer") || strings.Contains(strings.ToLower(garbled), "heard") {
+		t.Fatalf("garbled transcript keeps a bare label word: %q", garbled)
+	}
+	if n := len(strings.Fields(garbled)); n > 40 {
+		t.Fatalf("garbled transcript %d words > 40", n)
+	}
+	// Plain prose is kept as-is: no stripping, no extraction.
+	prose := "The answer, according to the map, is nine."
+	if got := salvageAnswer(prose); got != prose {
+		t.Fatalf("plain prose changed: %q", got)
+	}
+	// Prose quoting the key is NOT extracted.
+	quoted := `he said "answer": "yes"`
+	if got := salvageAnswer(quoted); got != quoted {
+		t.Fatalf("quoted-key prose extracted/changed: %q", got)
+	}
+	// 60 words cap at exactly 40.
+	long := strings.TrimSpace(strings.Repeat("word ", 60))
+	if got := salvageAnswer(long); len(strings.Fields(got)) != 40 {
+		t.Fatalf("word cap: %d words, want 40", len(strings.Fields(got)))
+	}
+	// 41 words cap at exactly 40 (pins the > 40 threshold, not the slice).
+	long41 := strings.TrimSpace(strings.Repeat("word ", 41))
+	if got := salvageAnswer(long41); len(strings.Fields(got)) != 40 {
+		t.Fatalf("41-word cap: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Valid JSON takes the struct path.
+	if got := salvageAnswer(`{"answer":"Your name is Jason."}`); got != "Your name is Jason." {
+		t.Fatalf("valid JSON: %q", got)
+	}
+	// Valid JSON escapes decode via json.Unmarshal (not strconv.Unquote):
+	// \u00e9 and \/ only decode under JSON rules.
+	if got := salvageAnswer(`{"answer":"caf\u00e9 \/ ok"}`); got != "café / ok" {
+		t.Fatalf("JSON escapes: %q", got)
+	}
+	// Anchored strip: mid-sentence words survive; "unanswer." keeps its
+	// word boundary intact.
+	if got := salvageAnswer("Answer: The answer. It is nine."); got != "The answer. It is nine." {
+		t.Fatalf("anchored strip deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: I heard. That was the door."); got != "I heard. That was the door." {
+		t.Fatalf("anchored strip deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: unanswer. The rest."); got != "unanswer. The rest." {
+		t.Fatalf("word boundary broken: %q", got)
+	}
+	// Empty salvage at helper level (pins the sorry-line path upstream).
+	if got := salvageAnswer("Answer:"); got != "" {
+		t.Fatalf("bare label: %q, want empty", got)
+	}
+	// Gate/strip class parity: dot-form debris enters the branch and its
+	// label is stripped (a [:,-] gate speaks it verbatim).
+	if got := salvageAnswer("Answer. Got it."); got != "Got it." {
+		t.Fatalf("dot-form answer debris: %q", got)
+	}
+	if got := salvageAnswer("Heard. Got it."); got != "Got it." {
+		t.Fatalf("dot-form heard debris: %q", got)
+	}
+	// Widened anchor: labels after ';' and '-' are stripped, $1 kept.
+	if got := salvageAnswer("Answer: yes; Answer: no"); got != "yes; no" {
+		t.Fatalf("semicolon anchor: %q", got)
+	}
+	if got := salvageAnswer("Answer: one - answer: two"); got != "one - two" {
+		t.Fatalf("dash anchor: %q", got)
+	}
+	// $1 retention: the captured prefix survives (a mutant replacing
+	// with "" glues "Got it." onto the preceding debris).
+	if got := salvageAnswer("Answer, answer. Got it."); got != "Got it." {
+		t.Fatalf("$1 retention: %q", got)
+	}
+	// Depth beyond 2 passes (a fixed 8-pass budget leaves debris at
+	// depth 9; the rune-count bound covers any depth).
+	deep := strings.Repeat("Answer, ", 9) + "payload."
+	if got := salvageAnswer(deep); got != "payload." {
+		t.Fatalf("deep nesting: %q", got)
+	}
+	// Exactly 40 words stay 40 (pins the > 40 threshold from below).
+	exact40 := strings.TrimSpace(strings.Repeat("word ", 40))
+	if got := salvageAnswer(exact40); len(strings.Fields(got)) != 40 {
+		t.Fatalf("40-word input: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Broken JSON with an escape on the regex-decode path decodes via
+	// json.Unmarshal (strconv.Unquote rejects \u escapes in this
+	// position / mangles them).
+	if got := salvageAnswer(`{"answer":"caf\u00e9",}`); got != "café" {
+		t.Fatalf("broken JSON escape: %q", got)
+	}
+	// Prose keeps BOTH its code fences (fence strip is shape-detection
+	// only). The count pins it: an unconditional TrimPrefix/TrimSuffix
+	// removes the leading fence and leaves one, still "contains ```".
+	fenced := "Use this:\n```\ngo test ./...\n```"
+	if got := salvageAnswer(fenced); strings.Count(got, "```") != 2 {
+		t.Fatalf("prose fences mangled (%d fences): %q", strings.Count(got, "```"), got)
+	}
+	// A paren is not an inner separator: a label-shaped word after '(' in
+	// prose survives ("answer( y" would be deleted by a paren-widened class).
+	if got := salvageAnswer("Answer: x. answer( y"); got != "x. answer( y" {
+		t.Fatalf("paren separator widened: %q", got)
+	}
+	// Exactly 40 words stay 40 and the threshold is 40, not 39: a 40-word
+	// input is not cut, and a 39-word cap would drop its last word.
+	if got := salvageAnswer(strings.TrimSpace(strings.Repeat("word ", 40))); len(strings.Fields(got)) != 40 {
+		t.Fatalf("40-word threshold: %d words, want 40", len(strings.Fields(got)))
+	}
+	// Indented later lines strip too: the strip's ^ branch tolerates the
+	// same leading whitespace as the gate.
+	if got := salvageAnswer("\tHeard: what is your name?\n\tAnswer: Your name is Jason."); got != "what is your name? Your name is Jason." {
+		t.Fatalf("indented transcript: %q", got)
+	}
+	// The gate's own ^[ \t]* is load-bearing when a LATER line is indented:
+	// TrimSpace de-indents only the first line, so without the gate's
+	// tolerance the label would be spoken ("Sure.\n\tAnswer: Got it." is
+	// admitted only by the gate's ^[ \t]*).
+	if got := salvageAnswer("Sure.\n\tAnswer: Got it."); got != "Sure. Got it." {
+		t.Fatalf("indented later line: %q", got)
+	}
+	// "Answer" with no punctuation is prose; "Answer:" IS a scaffold here
+	// (the colon is a separator) and salvages to "" (sorry line).
+	if got := salvageAnswer("Answer"); got != "Answer" {
+		t.Fatalf("bare word prose: %q", got)
+	}
+	if got := salvageAnswer("Answer:"); got != "" {
+		t.Fatalf("colon-only scaffold: %q", got)
+	}
+	// Separator class covers ';': labels followed by ';' complete and strip.
+	if got := salvageAnswer("Answer; answer; Got it."); got != "Got it." {
+		t.Fatalf("semicolon-form debris: %q", got)
+	}
+	// Parentheses are grouping in prose, not anchors/separators (round 4
+	// narrow-down): a label-shaped word after '(' is a real word and the
+	// gate never admits a paren separator.
+	if got := salvageAnswer("Answer: I asked (heard: a car)"); got != "I asked (heard: a car)" {
+		t.Fatalf("paren anchor deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: see [heard: x]"); got != "see [heard: x]" {
+		t.Fatalf("bracket anchor deleted a real word: %q", got)
+	}
+	if got := salvageAnswer("Answer: one (two) three"); got != "one (two) three" {
+		t.Fatalf("paren grouping changed: %q", got)
+	}
+	if got := salvageAnswer("Answer) the door is open"); got != "Answer) the door is open" {
+		t.Fatalf("close-paren gate admitted prose: %q", got)
+	}
+	if got := salvageAnswer("Answer (the door is open)"); got != "Answer (the door is open)" {
+		t.Fatalf("paren gate admitted prose: %q", got)
+	}
+	// ';' IS an anchor (audit round 3): debris "Answer; answer; Got it."
+	// must strip. The cost is that a label-shaped word after ';' in an
+	// already-scaffold reply goes too.
+	if got := salvageAnswer("Answer: yes; answer: no"); got != "yes; no" {
+		t.Fatalf("semicolon anchor stripped prose: %q", got)
+	}
+	if got := salvageAnswer("Answer (the door) is open mics"); got != "Answer (the door) is open mics" {
+		t.Fatalf("paren prose admitted/changed: %q", got)
+	}
+	if got := salvageAnswer("Answer: (the door) is open"); got != "(the door) is open" {
+		t.Fatalf("paren grouping after strip changed: %q", got)
+	}
+	// Dash separator: the gate admits "Answer - …" and the strip removes
+	// the label, keeping the content.
+	if got := salvageAnswer("Answer - the garden gate"); got != "the garden gate" {
+		t.Fatalf("dash-form debris: %q", got)
+	}
+	// Bang/question separators at a line start strip (round 6): the
+	// separator class carries the anchor's '!'/'?'.
+	if got := salvageAnswer("Answer! Got it."); got != "Got it." {
+		t.Fatalf("bang-form debris: %q", got)
+	}
+	if got := salvageAnswer("Answer? Got it."); got != "Got it." {
+		t.Fatalf("question-form debris: %q", got)
+	}
+	if got := salvageAnswer("Heard! Got it."); got != "Got it." {
+		t.Fatalf("bang-form heard debris: %q", got)
+	}
+	// Round 7: the inner separator class is symmetric with the gate and
+	// the line-start strip ([:.,;!?\-]), superseding round 6's
+	// line-start-only '!'/'?' rule. A label-shaped word after ". " in an
+	// already-scaffold reply goes too ("Answer? yes." -> "yes."), like
+	// the ';' trade-off — accepted, because the gate already saw a
+	// protocol label in that reply.
+	if got := salvageAnswer("Answer: You asked. Answer? yes."); got != "You asked. yes." {
+		t.Fatalf("internal question-form label kept: %q", got)
+	}
+	// Internal '?'-form labels must complete, not match the anchor class
+	// and leave the label spoken: both Heard? and Answer? strip here.
+	if got := salvageAnswer("Answer: q. Heard? what is my name? Answer? Your name is Jason."); got != "q. what is my name? Your name is Jason." {
+		t.Fatalf("internal question-form debris spoken: %q", got)
+	}
+	// '!' is likewise a symmetric inner separator: "answer:" after "!"
+	// goes (the mirror cost of the '?'-form fix), accepted like ';'.
+	if got := salvageAnswer("Answer: Yes! answer: no"); got != "Yes! no" {
+		t.Fatalf("bang-anchored inner label kept: %q", got)
+	}
+	if got := salvageAnswer("Answer: q. Heard! what is my name?"); got != "q. what is my name?" {
+		t.Fatalf("internal bang-form label spoken: %q", got)
+	}
+	// Gate opens on the first label; the strip loop then removes the
+	// second, and the line survives (not label-only after stripping).
+	if got := salvageAnswer("heard: answer, the door is open"); got != "the door is open" {
+		t.Fatalf("two-label line: %q", got)
+	}
+	// Gate-before-strip ordering: mid-sentence prose never enters the
+	// branch even though ", answer:" matches the strip anchor.
+	if got := salvageAnswer("He said, answer: nine."); got != "He said, answer: nine." {
+		t.Fatalf("mid-sentence prose changed: %q", got)
+	}
+}
+
+// A non-JSON model reply with zero tool calls never reaches the speaker
+// raw: Say is the salvaged text (or the sorry line) and Heard is empty.
+func TestDecideGarbledNoRawSpeech(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-garbled-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw := "Answer, answer. Got it. Heard, what is my name? Answer, your name is Jason. Heard: what is my name?"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"`+raw+`"}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Say == raw || strings.Contains(d.Say, "Heard") || strings.Contains(d.Say, "Answer:") {
+		t.Fatalf("raw garbled content spoken: %q", d.Say)
+	}
+	if d.Say == "" {
+		t.Fatal("garbled content salvaged empty; want salvaged text or the sorry line")
+	}
+	if d.Heard != "" {
+		t.Fatalf("fallback Heard = %q, want empty", d.Heard)
+	}
+}
+
+// A reply that salvages to empty ("Answer:" alone) speaks the sorry
+// line, never the raw content, and Heard stays empty.
+func TestDecideEmptySalvageSpeaksSorry(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-emptysalvage-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"Answer:"}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Say != "Sorry, I didn't get that." {
+		t.Fatalf("empty salvage: Say = %q, want the sorry line", d.Say)
+	}
+	if d.Heard != "" {
+		t.Fatalf("empty salvage: Heard = %q, want empty", d.Heard)
+	}
+}
+
+// Valid JSON with a tool call takes the tool path (the salvage fallback
+// is guarded by len(msg.Calls)==0), and Heard is set from the JSON —
+// cleared only on the fallback path.
+func TestDecideValidJSONToolCallAndHeard(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-validjson-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"heard":"what is my name?","answer":"Your name is Jason."}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":`+strconv.Quote(content)+`,"tool_calls":[{"id":"c1","type":"function","function":{"name":"memory_search","arguments":{"query":"gate"}}}]}}]}`)
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		Mem:        st,
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: srv.URL, Token: cfg.Token, HTTP: srv.Client()}
+		},
+	}
+	d, err := rt.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tool path taken: the search answer is spoken, not the JSON answer.
+	if d.Say != "the gate code is 1234" {
+		t.Fatalf("valid JSON + tool call: Say = %q, want the tool result", d.Say)
+	}
+	// Heard survives on the valid-JSON path (cleared only on fallback).
+	if d.Heard != "what is my name?" {
+		t.Fatalf("valid JSON: Heard = %q, want %q", d.Heard, "what is my name?")
 	}
 }
 

@@ -159,9 +159,42 @@ Replaces the rejected version. Contract, in order:
      unescaping — NOT `strconv.Unquote`).
    - If neither yields text → return `""` (caller speaks the sorry line).
    - Never fall through to prose.
-3. **Scaffold-shaped** (regex `(?im)^\s*(heard|answer)\s*[:,-]` matches):
-   remove label tokens `(?i)\b(heard|answer)\s*[:,-]\s*`, drop lines that are
-   only a label, join with spaces.
+3. **Scaffold-shaped** (regex `(?im)^[ \t]*(heard|answer)\s*[:.,;!?\-]` matches;
+   gate and the line-start strip share the `[:.,;!?\-]` separator class, so
+   dot/bang/question-form debris ("Answer. Got it.", "Answer! Got it.",
+   "Answer? Got it.") and semicolon-form labels enter the branch):
+   remove label tokens anchored to a segment start — line-start branch
+   `(?im)(^[ \t]*)(heard|answer)\s*[:.,;!?\-]\s*`, internal branch
+   `(?im)([.!?:;,\-]\s*)(heard|answer)\s*[:.,;!?\-]\s*` — each replaced with
+   `$1`, repeated until unchanged, bounded by
+   `utf8.RuneCountInString(line)+1` passes — drop lines that are only a
+   label, join with spaces. Both gate and strip allow leading spaces/tabs
+   (`^[ \t]*`) on any line, so indented later lines strip too (the
+   whole-string TrimSpace only de-indents the first line). The separator
+   class is symmetric — `[:.,;!?\-]` — on the gate, the line-start branch
+   and the internal branch (round 7, superseding round 6's line-start-only
+   `!?` rule): an internal label followed by `?`/`!` must complete
+   ("Answer: q. Heard? what is my name? Answer? Your name is Jason." strips
+   both labels) instead of matching the anchor class and leaving the label
+   spoken. The cost, accepted exactly like the `;` trade-off below, is that
+   a label-shaped word after `!`/`?` in an already-scaffold reply goes too
+   ("Answer: You asked. Answer? yes." → "You asked. yes.") — the gate
+   already saw a protocol label in that reply.
+   Parentheses and brackets are deliberately NOT anchors or separators
+   (round 4): in prose they are grouping, and "(heard:" after a paren is a
+   real word, not a label — the wider anchor deleted real words ("Answer: I
+   asked (heard: a car)" lost "heard"). `;` IS an anchor and a separator
+   (round 3): debris like "Answer; answer; Got it." must strip. The cost is
+   that in an already-scaffold reply a label-shaped word after `;` goes too
+   ("Answer: yes; answer: no" → "yes; no") — accepted. The anchor is
+   load-bearing: an unanchored `\b(heard|answer)\s*[:.,-]` deletes real
+   mid-sentence words ("Answer: The answer. It is nine." → "The It is
+   nine."). Trade-off: a plain-prose reply beginning "Answer.", "Answer!"
+   or "Answer?" loses that word — accepted, because speaking a protocol
+   label is the fault this function prevents. "Answer:" (a colon with
+   nothing after it) IS a scaffold here — the colon is a separator — so
+   the label is dropped and the reply salvages to "" (the caller speaks
+   the sorry line). "Answer" with no punctuation at all stays prose.
 4. **Otherwise** (plain prose): keep as-is.
 5. All paths: collapse whitespace, cap at 40 words.
 

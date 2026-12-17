@@ -125,7 +125,14 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	}
 	heard, answer, ok := splitHeardAnswer(msg.Content)
 	if !ok && len(msg.Calls) == 0 {
-		answer = strings.TrimSpace(msg.Content)
+		// Raw model content is never spoken: a non-JSON reply with no
+		// tool calls may be protocol debris (Heard:/Answer: scaffolding),
+		// so only a conservatively salvaged answer — or the sorry line —
+		// reaches the speaker.
+		answer = salvageAnswer(msg.Content)
+		if answer == "" {
+			answer = "Sorry, I didn't get that."
+		}
 		heard = ""
 	}
 	secrets := cfg.Secrets()
@@ -190,6 +197,119 @@ func (rt *Runtime) speakCalls(ctx context.Context, cfg opendotcfg.File, calls []
 
 func speakable(s string, secrets []string) string {
 	return stripSpokenURLs(redact.Apply(strings.TrimSpace(s), secrets))
+}
+
+var (
+	// salvageAnswerField extracts a JSON string value after an "answer"
+	// key from broken JSON. The capture is decoded with json.Unmarshal
+	// (JSON unescaping), never strconv.Unquote.
+	salvageAnswerField = regexp.MustCompile(`"answer"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+	// salvageScaffold detects transcript-shaped debris at a line start,
+	// allowing leading spaces/tabs (^[ \t]*) on any line, not just line 1 —
+	// the whole-string TrimSpace only de-indents the first line. Gate and
+	// the line-start strip share the [:.,;!?\-] separator class: a narrower
+	// gate would never admit dot/bang/question-form debris ("Answer. Got
+	// it.", "Answer! Got it.", "Answer? Got it.") to the strip, and a
+	// narrower separator would leave those labels uncompleted. Parentheses
+	// are deliberately NOT separators or anchors: in prose they are
+	// grouping, and "(heard:" after a paren is a real word, not a label.
+	// Trade-off: a plain-prose reply beginning "Answer.", "Answer!" or
+	// "Answer?" loses that word — accepted, because speaking a protocol
+	// label is the fault this prevents. "Answer:" (a colon with nothing
+	// after it) IS a scaffold here — the colon is a separator — so the
+	// label is dropped and the reply salvages to "" (the caller speaks
+	// the sorry line). "Answer" with no punctuation at all stays prose.
+	salvageScaffold = regexp.MustCompile(`(?im)^[ \t]*(heard|answer)\s*[:.,;!?\-]`)
+	// salvageLabel strips a line-start Heard:/Answer: label (leading
+	// spaces/tabs tolerated, as in the gate), keeping the captured prefix
+	// ($1). Its separator class carries '!'/'?' so bang/question debris
+	// strips at a line start.
+	salvageLabel = regexp.MustCompile(`(?im)(^[ \t]*)(heard|answer)\s*[:.,;!?\-]\s*`)
+	// salvageLabelInner strips labels anchored after sentence punctuation
+	// (. ! ?) or , : ; - plus optional whitespace, keeping $1. Its
+	// separator class is symmetric with the gate and the line-start
+	// strip — [:.,;!?\-] (round 7, superseding round 6's line-start-only
+	// '!'/'?' rule): an internal label followed by '?'/'!' must complete
+	// ("Answer: q. Heard? what is my name? Answer? Your name is Jason."
+	// strips both labels) instead of matching the anchor class and
+	// leaving the label spoken. Both patterns are anchored, which is
+	// what stops real mid-sentence words being deleted ("The answer. It
+	// is nine." keeps "answer"). ';' IS an inner anchor (audit round 3):
+	// debris like "Answer; answer; Got it." must strip; the cost is that
+	// prose "yes; answer: no" loses "answer:" too (accepted — the gate
+	// already saw a protocol label in that reply). Likewise '!'/'?' as
+	// inner separators cost a label-shaped word after ". "/"! "/"? " in
+	// an already-scaffold reply ("Answer: You asked. Answer? yes." ->
+	// "You asked. yes."; "Answer: Yes! answer: no" -> "Yes! no") —
+	// accepted, like ';', because the gate already saw a protocol label.
+	salvageLabelInner = regexp.MustCompile(`(?im)([.!?:;,\-]\s*)(heard|answer)\s*[:.,;!?\-]\s*`)
+	// salvageLabelOnly matches a line reduced to nothing but a label.
+	salvageLabelOnly = regexp.MustCompile(`(?i)^\s*(heard|answer)\s*[:,-]?\s*$`)
+)
+
+// salvageAnswer recovers speakable text from a model reply that was not
+// valid JSON and carried no tool calls. Raw model content must never be
+// spoken — it may be protocol debris ("Heard:"/"Answer:" scaffolding) —
+// so extraction is anchored and conservative, in order: JSON-shaped
+// content (starts with "{") yields only its "answer" value (struct
+// unmarshal, then regex-extract + JSON decode), never prose; scaffold-
+// shaped content has its label tokens stripped; anything else is plain
+// prose and kept. "answer" is never extracted from non-JSON prose. All
+// paths collapse whitespace and cap at 40 words. Empty means the caller
+// speaks the sorry line.
+func salvageAnswer(content string) string {
+	s := strings.TrimSpace(content)
+	// Code fences are stripped for shape detection only: the JSON branch
+	// works on the fence-free shape, but prose keeps its fences.
+	shape := s
+	shape = strings.TrimPrefix(shape, "```json")
+	shape = strings.TrimPrefix(shape, "```")
+	shape = strings.TrimSuffix(strings.TrimSpace(shape), "```")
+	shape = strings.TrimSpace(shape)
+
+	var out string
+	switch {
+	case strings.HasPrefix(shape, "{"):
+		var v struct {
+			Answer string `json:"answer"`
+		}
+		if err := json.Unmarshal([]byte(shape), &v); err == nil && strings.TrimSpace(v.Answer) != "" {
+			out = v.Answer
+		} else if m := salvageAnswerField.FindStringSubmatch(shape); m != nil {
+			var decoded string
+			if err := json.Unmarshal([]byte(`"`+m[1]+`"`), &decoded); err == nil {
+				out = decoded
+			}
+		}
+	case salvageScaffold.MatchString(s):
+		var kept []string
+		for _, line := range strings.Split(s, "\n") {
+			// Repeat until the line stops changing (one pass can expose
+			// a second debris label), bounded by the rune count: every
+			// changing pass strips >=1 rune, so RuneCount+1 always
+			// suffices at any nesting depth.
+			for range utf8.RuneCountInString(line) + 1 {
+				next := salvageLabelInner.ReplaceAllString(salvageLabel.ReplaceAllString(line, "$1"), "$1")
+				if next == line {
+					break
+				}
+				line = next
+			}
+			if strings.TrimSpace(line) == "" || salvageLabelOnly.MatchString(line) {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		out = strings.Join(kept, " ")
+	default:
+		out = s
+	}
+
+	words := strings.Fields(out)
+	if len(words) > 40 {
+		words = words[:40]
+	}
+	return strings.Join(words, " ")
 }
 
 // withFullStop returns s trimmed, with a "." appended only when it does
