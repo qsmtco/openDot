@@ -128,15 +128,21 @@ Placed next to `TurnNote` so the format and its inverse live together.
 Current bug: `if out.exact != "" { return out.exact, out.end }` aborts the
 loop, so a later call never executes.
 
-New rule:
+New rule (rev 2, after Phase-3 audit):
 - Execute EVERY call in order. Never return early on `exact`.
 - `anyEnd` = true if any call returned `end`.
-- Collect: `lastExact` (last non-empty `exact`), `texts` (non-empty `text` of
-  calls that had no `exact`).
-- After the loop: if `lastExact != ""` → return `lastExact, anyEnd`.
-  Else → return `strings.Join(texts, "\n"), anyEnd`.
-- An `exec` error still stops the list and returns its redacted text
-  (unchanged behaviour; documented).
+- `endExact` = the `exact` of a call that returned `end` — a terminal utterance
+  is terminal and must not be replaced by a later call's answer. If several
+  calls return `end`, the LAST such exact wins (`end_session` with an empty
+  line speaks "Anytime.").
+- Collect: `lastExact` (last non-empty `exact` of a non-end call), `texts`
+  (non-empty `text` of calls that had no `exact`).
+- After the loop: if `endExact != ""` → return `endExact, true`; else if
+  `lastExact != ""` → return `lastExact, anyEnd`; else →
+  `strings.Join(texts, "\n"), anyEnd`.
+- An `exec` error still stops the list and returns its redacted text, but it
+  keeps `anyEnd`: `return safe, anyEnd` (a session already asked to end still
+  ends).
 
 Effect: `memory_search` + `memory_write` in one turn now writes the entry AND
 speaks the search answer (or the write readback if that came last).

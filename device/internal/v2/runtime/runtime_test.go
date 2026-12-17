@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/turn"
@@ -618,9 +619,10 @@ func TestMemorySearchOffHidesTool(t *testing.T) {
 	}
 }
 
-// memorySearch speech is text only: one entry per line, with no date and
-// no file path. Regression test for the old "%s (%s): %s" format, which
-// spoke the date and file name aloud.
+// memorySearch speech is the single top hit, verbatim (text == exact):
+// one line, with no date and no file path. Regression test for the old
+// "%s (%s): %s" format, which spoke the date and file name aloud, and for
+// the multi-hit paraphrase path, which spoke raw memory text.
 func TestMemorySearchOutputIsTextOnly(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
@@ -657,20 +659,371 @@ func TestMemorySearchOutputIsTextOnly(t *testing.T) {
 			t.Fatalf("search output contains file %q: %q", h.File, out.text)
 		}
 	}
-	want := map[string]bool{"the gate code is 1234": true, "the back gate sticks in winter": true}
-	var lines []string
-	for _, ln := range strings.Split(strings.TrimSuffix(out.text, "\n"), "\n") {
-		if ln != "" {
-			lines = append(lines, ln)
+	// Single top-ranked hit, spoken verbatim: text == exact, exactly the
+	// first hit's text, one line.
+	if out.exact != out.text {
+		t.Fatalf("search output must be exact: text %q exact %q", out.text, out.exact)
+	}
+	if out.text != hits[0].Text {
+		t.Fatalf("search output %q, want top hit %q only", out.text, hits[0].Text)
+	}
+	if strings.Contains(out.text, "\n") {
+		t.Fatalf("search output is not one line: %q", out.text)
+	}
+}
+
+// A week-note hit speaks its answer part only (no Heard:/Answer:
+// scaffold), verbatim, and only the top hit. An entry whose cleaned text
+// is empty (a bare label) speaks the nothing-remembered line.
+func TestMemorySearchSpeaksAnswerOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-searchanswer-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	note := mem.TurnNote("what is my name", "Your name is Jason.")
+	if _, err := st.Append(note, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("the name tag says Micah", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	out, err := rt.memorySearch(context.Background(), "name")
+	if err != nil || !out.ok {
+		t.Fatalf("memorySearch: %+v %v", out, err)
+	}
+	if out.text != "Your name is Jason." || out.exact != out.text {
+		t.Fatalf("week-note hit: text %q exact %q, want the answer part only", out.text, out.exact)
+	}
+	if strings.Contains(out.text, "Heard:") || strings.Contains(out.text, "Answer:") || strings.Contains(out.text, "\n") {
+		t.Fatalf("week-note hit speaks scaffold or multiple lines: %q", out.text)
+	}
+	// Empty cleaned text: a bare-label entry speaks nothing remembered.
+	dir2 := t.TempDir()
+	cfgPath2 := filepath.Join(dir2, "config.json")
+	if err := opendotcfg.Save(cfgPath2, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st2 := &mem.Store{Dir: filepath.Join(dir2, "memory"), CorePath: filepath.Join(dir2, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st2.Append("Answer:", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt2 := &Runtime{ConfigPath: cfgPath2, Mem: st2}
+	out2, err := rt2.memorySearch(context.Background(), "Answer")
+	if err != nil || !out2.ok || out2.log != "none" {
+		t.Fatalf("empty cleaned: %+v %v", out2, err)
+	}
+	wantNone := "I don't have anything remembered about that."
+	if out2.text != wantNone || out2.exact != wantNone {
+		t.Fatalf("empty cleaned: text %q exact %q, want the nothing-remembered line", out2.text, out2.exact)
+	}
+}
+
+// A hit longer than 240 runes is cut at a word boundary: no partial word,
+// no ellipsis, at most 240 runes.
+func TestMemorySearchTruncates(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-searchtruncate-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	// "zebra" repeated: 50 words of 5 runes + spaces = 299 runes. The cut
+	// at rune 240 lands inside a word; the boundary cut keeps whole words.
+	long := strings.TrimSpace(strings.Repeat("zebra ", 50))
+	if _, err := st.Append(long, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	out, err := rt.memorySearch(context.Background(), "zebra")
+	if err != nil || !out.ok {
+		t.Fatalf("memorySearch: %+v %v", out, err)
+	}
+	// Independent asserts (no reimplementation of truncate240): the cap
+	// holds, the cut lands on a whole word, and text == exact.
+	if out.exact != out.text {
+		t.Fatalf("truncated: text %q exact %q must match", out.text, out.exact)
+	}
+	if n := len([]rune(out.text)); n > 240 {
+		t.Fatalf("truncated length %d runes > 240", n)
+	}
+	if !strings.HasSuffix(out.text, "zebra") {
+		t.Fatalf("truncated output does not end on a whole word: %q", out.text)
+	}
+	if strings.HasSuffix(out.text, "…") || strings.HasSuffix(out.text, "...") {
+		t.Fatalf("truncated text carries an ellipsis: %q", out.text)
+	}
+	// No partial word: every word in the output is a whole "zebra".
+	for _, w := range strings.Fields(out.text) {
+		if w != "zebra" {
+			t.Fatalf("partial word in truncated output: %q in %q", w, out.text)
 		}
 	}
-	if len(lines) != len(want) {
-		t.Fatalf("search output lines %v, want one text-only line per hit", lines)
+	// Multibyte fixture: 300 runes of é (600 bytes) hard-cut at 240 runes —
+	// a byte-counting mutant returns 120 runes (240 bytes) and fails here.
+	dir3 := t.TempDir()
+	cfgPath3 := filepath.Join(dir3, "config.json")
+	if err := opendotcfg.Save(cfgPath3, cfg); err != nil {
+		t.Fatal(err)
 	}
-	for _, ln := range lines {
-		if !want[ln] {
-			t.Fatalf("search output line %q is not a hit text", ln)
+	st3 := &mem.Store{Dir: filepath.Join(dir3, "memory"), CorePath: filepath.Join(dir3, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	// Spaced multibyte tokens are required: BM25 matches whole tokens and
+	// tokens() drops 1-rune tokens, so a single 300-rune "é" run is not a
+	// hit. "café " x100 = 499 runes / 599 bytes; the cut at rune 240 lands
+	// mid-word and keeps whole words. A byte-counting mutant cuts at 240
+	// bytes (~200 runes) and fails the rune asserts below.
+	if _, err := st3.Append(strings.TrimSpace(strings.Repeat("café ", 100)), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st3.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt3 := &Runtime{ConfigPath: cfgPath3, Mem: st3}
+	out3, err := rt3.memorySearch(context.Background(), "café")
+	if err != nil || !out3.ok {
+		t.Fatalf("multibyte truncation: %+v %v", out3, err)
+	}
+	if n := len([]rune(out3.text)); n > 240 {
+		t.Fatalf("multibyte truncated length %d runes > 240", n)
+	}
+	if !utf8.ValidString(out3.text) {
+		t.Fatalf("multibyte truncation split a rune: %q", out3.text)
+	}
+	for _, w := range strings.Fields(out3.text) {
+		if w != "café" {
+			t.Fatalf("partial word in multibyte output: %q", w)
 		}
+	}
+	// Rune-vs-byte discriminator: 239-ish runes is > 240 bytes only when
+	// runes are counted; a byte cap would leave ~200 runes.
+	if n := len([]rune(out3.text)); n < 230 {
+		t.Fatalf("multibyte truncated to %d runes — byte-count cut? want ~239", n)
+	}
+	// Boundary fixture: a space at rune index 240 (the 241st rune), so an
+	// r[:241] mutant keeps the word before it (239 runes ending "xyz")
+	// where the correct 240-rune cut stops at the previous space (236
+	// runes ending "ab").
+	dir4 := t.TempDir()
+	cfgPath4 := filepath.Join(dir4, "config.json")
+	if err := opendotcfg.Save(cfgPath4, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st4 := &mem.Store{Dir: filepath.Join(dir4, "memory"), CorePath: filepath.Join(dir4, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	boundary := strings.Repeat("ab ", 79) + "xyz " + strings.Repeat("tail ", 10)
+	if _, err := st4.Append(boundary, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st4.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt4 := &Runtime{ConfigPath: cfgPath4, Mem: st4}
+	out4, err := rt4.memorySearch(context.Background(), "xyz")
+	if err != nil || !out4.ok {
+		t.Fatalf("boundary truncation: %+v %v", out4, err)
+	}
+	if n := len([]rune(out4.text)); n > 240 {
+		t.Fatalf("boundary truncated length %d runes > 240", n)
+	}
+	if n := len([]rune(out4.text)); n != 236 {
+		t.Fatalf("boundary truncated length %d runes, want 236 (r[:241] mutant gives 239)", n)
+	}
+	if !strings.HasSuffix(out4.text, "ab") {
+		t.Fatalf("boundary truncated output ends %q, want whole word \"ab\"", out4.text)
+	}
+}
+
+// Every call executes: memory_search (exact) followed by memory_write
+// still writes, and the last exact is spoken. Reverse order: the write's
+// readback is the last exact and is spoken, and the search still ran.
+func TestSpeakCallsExecutesEveryCall(t *testing.T) {
+	setup := func(t *testing.T) (*Runtime, *mem.Store) {
+		t.Helper()
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		cfg := opendotcfg.Defaults()
+		cfg.Token = "sk-or-v1-speakcalls-token"
+		if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+		if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Rebuild(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return &Runtime{ConfigPath: cfgPath, Mem: st}, st
+	}
+	search := llm.Call{Name: "memory_search", Args: `{"query":"gate"}`}
+	write := llm.Call{Name: "memory_write", Args: `{"op":"append","text":"the porch light is green"}`}
+
+	// Search then write: the write must land (the HIGH regression), and
+	// the write's exact readback is the last exact spoken.
+	rt, st := setup(t)
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{search, write}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if found, _ := st.Find("porch light"); len(found) != 1 {
+		t.Fatalf("search+write: write dropped, found %d porch entries", len(found))
+	}
+	if say != "Got it. I'll remember the porch light is green." {
+		t.Fatalf("search+write: spoke %q, want the write readback", say)
+	}
+
+	// Write then search: the write lands, the search answer (last exact)
+	// is spoken.
+	rt, st = setup(t)
+	say, end = rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{write, search}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if found, _ := st.Find("porch light"); len(found) != 1 {
+		t.Fatalf("write+search: write dropped, found %d porch entries", len(found))
+	}
+	if say != "the gate code is 1234" {
+		t.Fatalf("write+search: spoke %q, want the search answer", say)
+	}
+}
+
+// Two calls both with exact: the LAST exact wins the spoken text.
+func TestSpeakCallsLastExactWins(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakexact-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("first exact entry", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("second exact entry", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "memory_search", Args: `{"query":"first"}`},
+		{Name: "memory_search", Args: `{"query":"second"}`},
+	}, nil)
+	if end {
+		t.Fatal("end set unexpectedly")
+	}
+	if say != "second exact entry" {
+		t.Fatalf("last exact: spoke %q, want %q", say, "second exact entry")
+	}
+}
+
+// A call with end ends the session (end true on return), and calls after
+// it still execute.
+func TestSpeakCallsEndFlag(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakend-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_write", Args: `{"op":"append","text":"after goodbye note"}`},
+	}, nil)
+	if !end {
+		t.Fatal("end_session did not set end")
+	}
+	if found, _ := st.Find("after goodbye"); len(found) != 1 {
+		t.Fatalf("call after end_session did not execute, found %d", len(found))
+	}
+	if say != "Goodbye." {
+		t.Fatalf("end flag: spoke %q, want the terminal goodbye", say)
+	}
+}
+
+// A terminal utterance is terminal: [end_session, memory_search] speaks
+// the goodbye, not the later memory answer.
+func TestSpeakCallsEndSessionGoodbyeWins(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakgoodbye-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if _, err := st.Append("the gate code is 1234", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_search", Args: `{"query":"gate"}`},
+	}, nil)
+	if !end {
+		t.Fatal("end_session did not set end")
+	}
+	if say != "Goodbye." {
+		t.Fatalf("goodbye wins: spoke %q, want %q", say, "Goodbye.")
+	}
+}
+
+// An exec error after end_session still ends the session: the error text
+// is spoken, the list stops, and end is preserved.
+func TestSpeakCallsExecErrorPreservesEnd(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-speakenderror-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := &mem.Store{Dir: filepath.Join(dir, "memory"), CorePath: filepath.Join(dir, "CORE.md"), Now: func() time.Time { return now }, Loc: time.UTC}
+	if err := st.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{ConfigPath: cfgPath, Mem: st}
+	say, end := rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{
+		{Name: "end_session", Args: `{"line":"Goodbye."}`},
+		{Name: "memory_write", Args: `{"op":"append","text":""}`},
+	}, nil)
+	if !end {
+		t.Fatal("exec error discarded the collected end flag")
+	}
+	if say == "" || say == "Goodbye." {
+		t.Fatalf("exec error: spoke %q, want the redacted error text", say)
 	}
 }
 

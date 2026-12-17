@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wilbowes/EchoMuse/internal/opendotcfg"
 	"github.com/wilbowes/EchoMuse/internal/turn"
@@ -146,30 +147,45 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	return d, nil
 }
 
-// speakCalls runs the tool calls and returns the words to speak. An exec
-// error is spoken as its redacted text. A call with exact or end stops the
-// list. The audio model is not asked to paraphrase the result.
+// speakCalls runs every tool call in order; the LAST non-empty exact wins
+// the spoken text; a call with end ends the session. A terminal utterance
+// (an end call's exact) is never overwritten by a later call. Never returns
+// early on exact — every call executes. An exec error stops the list and
+// is spoken as its redacted text, preserving an already-collected end.
 func (rt *Runtime) speakCalls(ctx context.Context, cfg opendotcfg.File, calls []llm.Call, secrets []string) (string, bool) {
 	var texts []string
+	var lastExact, endExact string
+	anyEnd := false
 	for _, call := range calls {
 		out, err := rt.exec(ctx, cfg, call)
 		if err != nil {
 			safe := redact.Apply(err.Error(), secrets)
 			rt.logTool(call.Name, safe, false)
-			return safe, false
+			return safe, anyEnd
 		}
 		rt.logTool(call.Name, out.log, out.ok)
-		if out.exact != "" {
-			return out.exact, out.end
-		}
 		if out.end {
-			return out.text, true
+			anyEnd = true
+			if out.exact != "" {
+				endExact = out.exact
+			}
+			continue
+		}
+		if out.exact != "" {
+			lastExact = out.exact
+			continue
 		}
 		if strings.TrimSpace(out.text) != "" {
 			texts = append(texts, out.text)
 		}
 	}
-	return strings.Join(texts, "\n"), false
+	if endExact != "" {
+		return endExact, true
+	}
+	if lastExact != "" {
+		return lastExact, anyEnd
+	}
+	return strings.Join(texts, "\n"), anyEnd
 }
 
 func speakable(s string, secrets []string) string {
@@ -557,11 +573,33 @@ func (rt *Runtime) memorySearch(ctx context.Context, q string) (outcome, error) 
 	if len(hits) == 0 {
 		return outcome{text: "I don't have anything remembered about that.", exact: "I don't have anything remembered about that.", log: "none", ok: true}, nil
 	}
-	var b strings.Builder
-	for _, h := range hits {
-		fmt.Fprintf(&b, "%s\n", h.Text)
+	// First hit only: mem.Search ranks by score desc with a date
+	// tie-break (mem/search.go), so hits[0] is the deterministic best
+	// answer. SpeechText strips any week-note scaffold; text == exact so
+	// the speech model speaks the cleaned line verbatim instead of
+	// paraphrasing raw memory hits.
+	line := truncate240(strings.TrimSpace(mem.SpeechText(hits[0].Text)))
+	if line == "" {
+		return outcome{text: "I don't have anything remembered about that.", exact: "I don't have anything remembered about that.", log: "none", ok: true}, nil
 	}
-	return outcome{text: b.String(), log: "hits", ok: true}, nil
+	return outcome{text: line, exact: line, log: "hits", ok: true}, nil
+}
+
+// truncate240 caps s at 240 runes, cutting at the preceding space when one
+// exists (no partial word, no ellipsis — the text is spoken). With no
+// space in the first 240 runes it hard-cuts at 240.
+func truncate240(s string) string {
+	if utf8.RuneCountInString(s) <= 240 {
+		return s
+	}
+	r := []rune(s)
+	cut := r[:240]
+	for i := len(cut) - 1; i >= 0; i-- {
+		if cut[i] == ' ' {
+			return strings.TrimSpace(string(cut[:i]))
+		}
+	}
+	return string(cut)
 }
 
 // memoryWriteCall is the exec entry for memory_write. It parses the
