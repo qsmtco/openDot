@@ -545,6 +545,17 @@ func TestParseAckResultLabels(t *testing.T) {
 	if _, err := parseAckResult(body, allowed); err == nil {
 		t.Fatal("choice outside the offered set accepted")
 	}
+	// Rule 5 (choice in keys) is load-bearing ONLY here: a TIED
+	// distribution with an unoffered choice. The body above (none .80) is
+	// already rejected by rule 6 (choice != unique winner none), so
+	// deleting the rule-5 check goes unnoticed there. With task .50 /
+	// lookup .50 the winner is tied, parseAckResult returns before the
+	// rule-6 choice check, and only rule 5 rejects "thanks". (Sum 1.0;
+	// none absent counts 0.)
+	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"thanks","probabilities":{"task":0.50,"lookup":0.50,"none":0.0}}}}`)
+	if _, err := parseAckResult(body, allowed); err == nil {
+		t.Fatal("tied distribution with an unoffered choice accepted: rule 5 (choice in keys) not enforcing")
+	}
 	// Unknown keys are ignored, even with a higher probability.
 	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"lookup","probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`)
 	res, err = parseAckResult(body, allowed)
@@ -807,6 +818,99 @@ func TestEnsureLabelsDoesNotDeadlock(t *testing.T) {
 	}
 }
 
+// TestEnsureAckRecheckUnderLockRebuildsLabels drives the re-check exit of
+// EnsureAck (ack_files.go:48), which TestEnsureLabelsDoesNotDeadlock never
+// reaches: that test starts from a stale manifest, so EnsureAck falls
+// through to buildAck instead. Here the test goroutine holds ackBuildMu
+// while a concurrent build "lands" (the manifest and ack clips appear,
+// as a real concurrent EnsureAck/RebuildAck would leave them) and the
+// label clips are deleted. EnsureAck then blocks on ackBuildMu at its
+// pre-checks, and once the lock is released its under-lock re-check sees
+// the landed build and must rebuild the labels via ensureLabelsLocked.
+// Replacing that call with EnsureLabels deadlocks (sync.Mutex is not
+// reentrant) and this test times out.
+func TestEnsureAckRecheckUnderLockRebuildsLabels(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, calls := countingSpeechCfg(t)
+	id := clipIdentity(cfg)
+	// Seed a stale ack manifest so EnsureAck's lock-free exits (bake
+	// identity, healthy boot) cannot fire: only the under-lock re-check
+	// can see the concurrent build land.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ackBuildMu.Lock()
+	unlocked := false
+	// Release the lock even if an assertion below fails: a held ackBuildMu
+	// would hang every later test in the package.
+	defer func() {
+		if !unlocked {
+			ackBuildMu.Unlock()
+		}
+	}()
+	// Deterministic barrier: ackBeforeLock fires after the lock-free exits
+	// and before ackBuildMu.Lock(). Waiting on it proves the worker has
+	// passed both early returns and is about to block on the lock, so the
+	// files landed below are guaranteed to be seen by the re-check. A
+	// time.Sleep here raced: under load the worker could reach the
+	// lock-free healthy-boot exit after the manifest landed, and the
+	// deadlock mutant at ack_files.go:54 then went undetected.
+	reached := make(chan struct{}, 1)
+	ackBeforeLock = func() { reached <- struct{}{} }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		EnsureAck(cfg)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		ackBuildMu.Unlock()
+		unlocked = true
+		<-done
+		ackBeforeLock = nil
+		t.Fatal("EnsureAck never reached the lock-free exit barrier")
+	}
+	// The "concurrent build" lands: real ack clips + a matching manifest.
+	// (RebuildAck, which would take ackBuildMu, is unreachable while the
+	// test holds it, so land the files directly.)
+	for name, phrase := range map[string]string{
+		"task.pcm":   AckTaskPhrase,
+		"lookup.pcm": AckLookupPhrase,
+		"greet.pcm":  AckGreetPhrase,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), phrasePCM(phrase), 0o600); err != nil {
+			t.Fatalf("land %s: %v", name, err)
+		}
+	}
+	raw, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), append(raw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// No label clips on disk: the re-check exit must rebuild all four.
+	before := calls.Load()
+	ackBuildMu.Unlock()
+	unlocked = true
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("EnsureAck deadlocked in the re-check-under-lock exit (EnsureLabels called with the lock held?)")
+	}
+	ackBeforeLock = nil // the worker is done: safe to clear the seam
+	// Proof the labels were rebuilt by ensureLabelsLocked under the lock,
+	// not skipped: four speech calls and a complete labels.json.
+	if got := calls.Load() - before; got != 4 {
+		t.Fatalf("speech calls during re-check exit = %d, want 4 (one per label clip)", got)
+	}
+	assertLabelsOnDisk(t, dir, cfg)
+}
+
 func TestBuildAckFailureRemovesLabels(t *testing.T) {
 	dir := useTempAckDir(t)
 	cfg, _ := greetTestCfg(t)
@@ -818,6 +922,64 @@ func TestBuildAckFailureRemovesLabels(t *testing.T) {
 	for _, name := range []string{"memory.pcm", "confirm.pcm", "thanks.pcm", "bye.pcm", "labels.json"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s survived a failed buildAck (err=%v)", name, err)
+		}
+	}
+}
+
+// TestEnsureLabelsPartialBuildFailureCleansUp drives
+// ensureLabelsLocked's partial-build cleanup: the speech server answers
+// the FIRST label clip (memory) and then 500s on the second (confirm).
+// At that point memory.pcm is already on disk, so only the
+// removeLabels() in the writeOneAck error branch erases it.
+// TestBuildAckFailureRemovesLabels fails on label 1 (a dead endpoint),
+// so this cleanup path was invisible before.
+func TestEnsureLabelsPartialBuildFailureCleansUp(t *testing.T) {
+	dir := useTempAckDir(t)
+	var calls atomic.Int32
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var sent map[string]any
+		phrase := ""
+		if json.Unmarshal(body, &sent) == nil {
+			if s, ok := sent["input"].(string); ok {
+				phrase = s
+			}
+		}
+		if calls.Add(1) == 1 {
+			// First label (memory): succeeds, so memory.pcm lands on disk.
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write(phrasePCM(phrase))
+			return
+		}
+		// Everything after: 500, so the second label build fails.
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "speech boom")
+	}))
+	t.Cleanup(speech.Close)
+	cfg := Config{
+		SpeechEndpoint: speech.URL + "/api/v1/audio/speech",
+		Model:          "test-model",
+		Token:          "t",
+		Voice:          "coral",
+		AckTask:        AckTaskPhrase,
+		AckLookup:      AckLookupPhrase,
+	}
+	EnsureLabels(cfg)
+	// The failure really was the partial build (label 2), not label 1:
+	// the server saw exactly two requests before ensureLabelsLocked
+	// stopped — memory succeeded, confirm 500'd.
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("speech calls = %d, want 2 (memory ok, confirm 500)", got)
+	}
+	for _, name := range []string{"memory.pcm", "confirm.pcm", "thanks.pcm", "bye.pcm", "labels.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived a partial label build failure (err=%v)", name, err)
+		}
+	}
+	// Load-side: no label clip reads as a partial success either.
+	for _, label := range []string{"memory", "confirm", "thanks", "bye"} {
+		if _, err := loadAckPCM(cfg, label); err == nil {
+			t.Fatalf("loadAckPCM(%q) succeeded after partial-build cleanup", label)
 		}
 	}
 }

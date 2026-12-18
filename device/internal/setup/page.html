@@ -590,6 +590,9 @@ footer{
       <label>Task phrase<input name="ackTask" value="{{.Cfg.AckTask}}"></label>
       <label>Lookup phrase<input name="ackLookup" value="{{.Cfg.AckLookup}}"></label>
     </div>
+    <label class="check"><input type="checkbox" name="ackPrefetch" value="1" {{if .Cfg.AckPrefetch}}checked{{end}}><span>Prefetch the next answer during the ack</span></label>
+    <label class="check"><input type="checkbox" name="ackSideTalk" value="1" {{if .Cfg.AckSideTalk}}checked{{end}}><span>Ignore speech addressed to someone else</span></label>
+    <label class="check"><input type="checkbox" name="ackFastPath" value="1" {{if .Cfg.AckFastPath}}checked{{end}}><span>Answer thanks and goodbye without the tool model</span></label>
     <label>Answer instructions<textarea name="instructions">{{.Cfg.Instructions}}</textarea></label>
     <p class="hint">Sent to the tool model with CORE. An empty box sends nothing extra.</p>
   </section>

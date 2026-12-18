@@ -24,6 +24,13 @@ func InstallDefaultAck(cfg Config) {
 	}
 }
 
+// ackBeforeLock, when non-nil, is called by EnsureAck after the lock-free
+// exits and before ackBuildMu.Lock(). It is a test seam: the re-check test
+// needs to know the worker has passed the lock-free exits before it lands
+// the concurrent build. Like decisionURL and ackDir, it exists only for
+// tests and is nil in a shipped binary.
+var ackBeforeLock func()
+
 // EnsureAck installs the embedded bake when the saved identity matches it,
 // otherwise rebuilds from the speech model when the on-disk manifest is
 // stale or absent. It is the startup path: idempotent, and non-blocking
@@ -40,6 +47,9 @@ func EnsureAck(cfg Config) {
 	if man, err := readAckManifest(); err == nil && man == id && ackFilesReady(id) {
 		EnsureLabels(cfg) // no lock held here; the common healthy boot
 		return
+	}
+	if ackBeforeLock != nil {
+		ackBeforeLock()
 	}
 	ackBuildMu.Lock()
 	defer ackBuildMu.Unlock() // keep the defer: the re-check below returns

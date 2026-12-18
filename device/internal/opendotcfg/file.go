@@ -35,6 +35,9 @@ type File struct {
 	DecisionModel  string   `json:"decisionModel,omitempty"`
 	AckTask        string   `json:"ackTask"`
 	AckLookup      string   `json:"ackLookup"`
+	AckPrefetch    bool     `json:"ackPrefetch"`
+	AckSideTalk    bool     `json:"ackSideTalk"`
+	AckFastPath    bool     `json:"ackFastPath"`
 	Instructions   string   `json:"instructions"`
 	AssistantName  string   `json:"assistantName"`
 	System         string   `json:"system"`
@@ -49,6 +52,9 @@ type File struct {
 }
 
 // Defaults is a missing file: nothing is created until the first save.
+// AckPrefetch, AckSideTalk and AckFastPath stay at their zero value, the
+// same zero a bare turn.Config{} carries, so a fresh settings file and a
+// test Config agree (SPEC §4).
 func Defaults() File {
 	return File{
 		Version:        1,
@@ -79,6 +85,9 @@ type overlay struct {
 	DecisionModel  *string  `json:"decisionModel"`
 	AckTask        *string  `json:"ackTask"`
 	AckLookup      *string  `json:"ackLookup"`
+	AckPrefetch    *bool    `json:"ackPrefetch"`
+	AckSideTalk    *bool    `json:"ackSideTalk"`
+	AckFastPath    *bool    `json:"ackFastPath"`
 	Instructions   *string  `json:"instructions"`
 	AssistantName  *string  `json:"assistantName"`
 	System         *string  `json:"system"`
@@ -176,6 +185,15 @@ func apply(f *File, o overlay) {
 	if o.AckLookup != nil {
 		f.AckLookup = strings.TrimSpace(*o.AckLookup)
 	}
+	if o.AckPrefetch != nil {
+		f.AckPrefetch = *o.AckPrefetch
+	}
+	if o.AckSideTalk != nil {
+		f.AckSideTalk = *o.AckSideTalk
+	}
+	if o.AckFastPath != nil {
+		f.AckFastPath = *o.AckFastPath
+	}
 	if o.Instructions != nil {
 		f.Instructions = InstructionText(*o.Instructions)
 	}
@@ -238,6 +256,9 @@ func (f File) AsTurn() turn.Config {
 		DecisionModel:  f.DecisionModel,
 		AckTask:        f.AckTask,
 		AckLookup:      f.AckLookup,
+		AckPrefetch:    f.AckPrefetch,
+		AckSideTalk:    f.AckSideTalk,
+		AckFastPath:    f.AckFastPath,
 		System:         f.System,
 		Temperature:    f.Temperature,
 		WakeModel:      f.WakeModel,

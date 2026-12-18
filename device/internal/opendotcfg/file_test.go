@@ -210,6 +210,111 @@ func TestMissingAssistantNameStaysEmpty(t *testing.T) {
 	}
 }
 
+// TestAckSwitchesRoundTrip covers SPEC §4: the three ack switches are
+// top-level File fields that survive Save/Read, reach AsTurn, and default
+// false — in Defaults(), in a fresh (missing) file, and in a saved file
+// whose keys are absent (the overlay pointer stays nil). All three
+// default false because phase 3 may not ship (7) and a bare turn.Config{}
+// agrees with a fresh settings file.
+func TestAckSwitchesRoundTrip(t *testing.T) {
+	if d := Defaults(); d.AckPrefetch || d.AckSideTalk || d.AckFastPath {
+		t.Fatalf("Defaults() ack switches must be false: prefetch=%v sideTalk=%v fastPath=%v", d.AckPrefetch, d.AckSideTalk, d.AckFastPath)
+	}
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.json")
+	if f := Read(missing); f.AckPrefetch || f.AckSideTalk || f.AckFastPath {
+		t.Fatalf("fresh file ack switches must be false: %+v", f)
+	}
+	if cfg := Load(missing); cfg.AckPrefetch || cfg.AckSideTalk || cfg.AckFastPath {
+		t.Fatalf("fresh file via Load: ack switches must be false: %+v", cfg)
+	}
+	// A saved file with the keys absent leaves all three false.
+	absent := filepath.Join(dir, "absent.json")
+	if err := os.WriteFile(absent, []byte(`{"model":"m","voice":"v"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f := Read(absent); f.AckPrefetch || f.AckSideTalk || f.AckFastPath {
+		t.Fatalf("absent keys must stay false: %+v", f)
+	}
+	// A hand-written file (not via Save, which always writes the keys) is
+	// the only way to exercise the overlay's nil-pointer path: an explicit
+	// false must be copied as false, and an absent key must stay false.
+	// The Save/Read assertions below never reach this path for a false
+	// value, because Save always marshals the key.
+	explicitFalse := filepath.Join(dir, "explicit-false.json")
+	if err := os.WriteFile(explicitFalse, []byte(`{"model":"m","ackPrefetch":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f := Read(explicitFalse); f.AckPrefetch || f.AckSideTalk || f.AckFastPath {
+		t.Fatalf("explicit false file: prefetch=%v sideTalk=%v fastPath=%v", f.AckPrefetch, f.AckSideTalk, f.AckFastPath)
+	}
+	explicitTrue := filepath.Join(dir, "explicit-true.json")
+	if err := os.WriteFile(explicitTrue, []byte(`{"model":"m","ackPrefetch":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f := Read(explicitTrue); !f.AckPrefetch || f.AckSideTalk || f.AckFastPath {
+		t.Fatalf("explicit true file: prefetch=%v sideTalk=%v fastPath=%v, want true/false/false", f.AckPrefetch, f.AckSideTalk, f.AckFastPath)
+	}
+	// Mixed values round-trip through Save/Read and reach AsTurn.
+	path := filepath.Join(dir, "config.json")
+	f := Defaults()
+	f.AckPrefetch, f.AckSideTalk, f.AckFastPath = true, false, true
+	if err := Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+	got := Read(path)
+	if !got.AckPrefetch || got.AckSideTalk || !got.AckFastPath {
+		t.Fatalf("round trip lost switches: prefetch=%v sideTalk=%v fastPath=%v", got.AckPrefetch, got.AckSideTalk, got.AckFastPath)
+	}
+	saved := mustRead(t, path)
+	if !strings.Contains(saved, `"ackPrefetch": true`) || !strings.Contains(saved, `"ackSideTalk": false`) || !strings.Contains(saved, `"ackFastPath": true`) {
+		t.Fatalf("saved JSON missing switch keys: %s", saved)
+	}
+	cfg := got.AsTurn()
+	if !cfg.AckPrefetch || cfg.AckSideTalk || !cfg.AckFastPath {
+		t.Fatalf("AsTurn did not carry the switches: prefetch=%v sideTalk=%v fastPath=%v", cfg.AckPrefetch, cfg.AckSideTalk, cfg.AckFastPath)
+	}
+	// Explicit false in the file is preserved, not treated as absent.
+	f.AckPrefetch, f.AckSideTalk, f.AckFastPath = false, true, false
+	if err := Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+	got = Read(path)
+	if got.AckPrefetch || !got.AckSideTalk || got.AckFastPath {
+		t.Fatalf("explicit false did not round-trip: prefetch=%v sideTalk=%v fastPath=%v", got.AckPrefetch, got.AckSideTalk, got.AckFastPath)
+	}
+	// apply must copy a non-nil pointer even when its value is false: an
+	// explicit false in the file clears a value that is already true.
+	// Read() cannot see this today, because all three defaults are false —
+	// an explicit false and an absent key give the same answer — so the
+	// false branch is only observable here.
+	off := false
+	for _, tc := range []struct {
+		name string
+		o    overlay
+		got  func(*File) bool
+	}{
+		{"AckPrefetch", overlay{AckPrefetch: &off}, func(f *File) bool { return f.AckPrefetch }},
+		{"AckSideTalk", overlay{AckSideTalk: &off}, func(f *File) bool { return f.AckSideTalk }},
+		{"AckFastPath", overlay{AckFastPath: &off}, func(f *File) bool { return f.AckFastPath }},
+	} {
+		tgt := File{AckPrefetch: true, AckSideTalk: true, AckFastPath: true}
+		apply(&tgt, tc.o)
+		if tc.got(&tgt) {
+			t.Fatalf("apply did not clear %s on an explicit false", tc.name)
+		}
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestEmptyAddressesKeepDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

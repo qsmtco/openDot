@@ -365,6 +365,160 @@ func TestLogoAndSharedThemeAcrossSetupAndSettings(t *testing.T) {
 	}
 }
 
+// TestSettingsAckSwitchesSave covers SPEC §4: the three Voice-tab
+// checkboxes round-trip through postSettings checked and unchecked
+// (an unchecked box is absent from the form, so reads false), and
+// changedFields names each switch that flipped. ackIdentityChanged
+// stays false for a switch-only change: no clip is rebuilt.
+func TestSettingsAckSwitchesSave(t *testing.T) {
+	a, _ := testApp(t)
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	// Set a PIN and keep the session cookie, as TestPINRoundTrip does.
+	pinRes, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinRes.Body.Close()
+	if len(pinRes.Cookies()) == 0 {
+		t.Fatal("no session")
+	}
+	cookie := pinRes.Cookies()[0]
+
+	post := func(body string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		res, err := noFollow().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusSeeOther {
+			t.Fatalf("postSettings status %d, want %d (see other)", res.StatusCode, http.StatusSeeOther)
+		}
+	}
+	base := "toolEndpoint=" + opendotcfg.Defaults().ToolEndpoint + "&speechEndpoint=" + opendotcfg.Defaults().SpeechEndpoint + "&model=m&memoryOn=1&recentTurns=16&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."
+
+	// renderChecked GETs the settings page and reports, for each of the
+	// three ack switches, whether its checkbox tag carries the checked
+	// attribute. The page template is half of SPEC §4; without this the
+	// {{if .Cfg.X}}checked{{end}} renderer could be deleted or bound to
+	// the wrong field with the whole suite still green.
+	renderChecked := func() map[string]bool {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, s.URL+"/", nil)
+		req.AddCookie(cookie)
+		res, err := noFollow().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET / status %d, want 200", res.StatusCode)
+		}
+		// Every checkbox must sit inside the one settings form. The page
+		// has other forms (wifi, pin, announce-ip), so bound on the
+		// settings form's own <form ...> and the first </form> after it.
+		form := bytes.Index(body, []byte(`action="/settings"`))
+		if form < 0 {
+			t.Fatal("settings form not found on the page")
+		}
+		rel := bytes.Index(body[form:], []byte(`</form>`))
+		if rel < 0 {
+			t.Fatal("settings form has no closing tag")
+		}
+		end := form + rel
+		out := map[string]bool{}
+		for _, name := range []string{"ackPrefetch", "ackSideTalk", "ackFastPath"} {
+			tag := []byte(`name="` + name + `"`)
+			i := bytes.Index(body, tag)
+			if i < 0 {
+				t.Fatalf("checkbox %q missing from the page", name)
+			}
+			if i < form || i > end {
+				t.Fatalf("checkbox %q is outside the settings form", name)
+			}
+			// The tag ends at the next '>'; look for the checked
+			// attribute inside it.
+			stop := bytes.IndexByte(body[i:], '>')
+			if stop < 0 {
+				t.Fatalf("checkbox %q has no closing '>'", name)
+			}
+			out[name] = bytes.Contains(body[i:i+stop], []byte("checked"))
+		}
+		return out
+	}
+
+	// Checked: all three boxes present with value 1.
+	post(base + "&ackPrefetch=1&ackSideTalk=1&ackFastPath=1")
+	got := opendotcfg.Read(a.Paths.Config)
+	if !got.AckPrefetch || !got.AckSideTalk || !got.AckFastPath {
+		t.Fatalf("checked switches did not save: prefetch=%v sideTalk=%v fastPath=%v", got.AckPrefetch, got.AckSideTalk, got.AckFastPath)
+	}
+	if cfg := got.AsTurn(); !cfg.AckPrefetch || !cfg.AckSideTalk || !cfg.AckFastPath {
+		t.Fatalf("AsTurn did not carry checked switches: %+v", cfg)
+	}
+	if ackIdentityChanged(got, got) {
+		t.Fatal("ackIdentityChanged(self) must be false")
+	}
+	// The rendered page reflects the saved state: all three checked.
+	if c := renderChecked(); !c["ackPrefetch"] || !c["ackSideTalk"] || !c["ackFastPath"] {
+		t.Fatalf("checked state not rendered: %v", c)
+	}
+
+	// Unchecked: the boxes are absent from the body, so all three read
+	// false — and changedFields names exactly the three that flipped.
+	// prev comes from disk (the checked state), not Defaults(): the base
+	// body saves model=m, so Defaults() would differ in Model and
+	// ackIdentityChanged would be true for a reason unrelated to the
+	// switches.
+	prev := got
+	post(base)
+	got = opendotcfg.Read(a.Paths.Config)
+	if got.AckPrefetch || got.AckSideTalk || got.AckFastPath {
+		t.Fatalf("unchecked switches did not clear: prefetch=%v sideTalk=%v fastPath=%v", got.AckPrefetch, got.AckSideTalk, got.AckFastPath)
+	}
+	fields := changedFields(prev, got)
+	for _, want := range []string{"ackPrefetch", "ackSideTalk", "ackFastPath"} {
+		found := false
+		for _, f := range fields {
+			if f == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("changedFields %v missing %q", fields, want)
+		}
+	}
+	if ackIdentityChanged(prev, got) {
+		t.Fatal("a switch-only change must not rebuild clips: ackIdentityChanged true")
+	}
+	// Unchecked renders with no checked attribute on any of the three.
+	if c := renderChecked(); c["ackPrefetch"] || c["ackSideTalk"] || c["ackFastPath"] {
+		t.Fatalf("unchecked state rendered checked: %v", c)
+	}
+
+	// Mixed: only ackSideTalk checked. Capture prev from disk before the
+	// post so changedFields reflects exactly this post's flips (the base
+	// body otherwise differs from Defaults() in model/volume/system).
+	prev = opendotcfg.Read(a.Paths.Config)
+	post(base + "&ackSideTalk=1")
+	got = opendotcfg.Read(a.Paths.Config)
+	if got.AckPrefetch || !got.AckSideTalk || got.AckFastPath {
+		t.Fatalf("mixed switches: prefetch=%v sideTalk=%v fastPath=%v, want false/true/false", got.AckPrefetch, got.AckSideTalk, got.AckFastPath)
+	}
+	if fields := changedFields(prev, got); len(fields) != 1 || fields[0] != "ackSideTalk" {
+		t.Fatalf("changedFields for mixed post = %v, want [ackSideTalk]", fields)
+	}
+	// Mixed renders exactly the one checked switch.
+	if c := renderChecked(); c["ackPrefetch"] || !c["ackSideTalk"] || c["ackFastPath"] {
+		t.Fatalf("mixed state rendered wrong: %v", c)
+	}
+}
+
 func TestSetupWifiRendersCompletionPageAndMarksFirstJoinAnnounce(t *testing.T) {
 	a, _ := testApp(t)
 	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {
