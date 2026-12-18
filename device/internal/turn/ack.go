@@ -63,8 +63,95 @@ func decisionModel(cfg Config) string {
 	return id
 }
 
-// ackClipLabel is the clip to play, or "" to say nothing.
-// A unique task or lookup winner plays. There is no confidence floor.
+// decisionModelWorks reports whether the model can serve the decision POST
+// at all: it must read an input_audio state part, and it must serve the
+// ack question's choice type. Every audio-capable decision model today
+// also serves noul, so this one list covers the POST and the for_me
+// question. The list is deliberately a subset: a capability the adapter
+// lacks fails the WHOLE request with a 400, which would kill the ack
+// question too. runAck checks it first and returns without posting.
+func decisionModelWorks(model string) bool {
+	switch model {
+	case "heygen/heygen-decision-1-turbo", "heygen/heygen-decision-1",
+		"google/gemini-decision-1", "google/gemini-decision-2",
+		"cloudflare/clef-omni":
+		return true
+	}
+	return false
+}
+
+// ackSpec is one offered label: its key, the criterion sent to the model,
+// and the phrase whose spoken clip acknowledges it.
+type ackSpec struct{ key, criterion, phrase string }
+
+// ackSpecs is the single source of truth for the offered labels, in
+// criteria order. "none" (say nothing) is added by ackLabels and
+// ackCriteria; it is not a row here.
+func ackSpecs(cfg Config) []ackSpec {
+	out := []ackSpec{
+		{"task", "The person asks for an action or a tool.", AckTaskPhrase},
+		{"lookup", "The person asks for a search or a check.", AckLookupPhrase},
+		{"memory", "The person asks what you remember, or about something said before.", AckMemoryPhrase},
+		{"confirm", "The person answers a question you asked, or says yes or no.", AckConfirmPhrase},
+	}
+	if cfg.AckFastPath {
+		out = append(out,
+			ackSpec{"thanks", "The person thanks you or acknowledges your reply.", AckThanksPhrase},
+			ackSpec{"bye", "The person says goodbye or ends the conversation.", AckByePhrase})
+	}
+	return out
+}
+
+// ackLabels is the accepted winner set, derived from ackSpecs. "none" is
+// accepted too but is not listed: it is the silent outcome.
+func ackLabels(cfg Config) []string {
+	specs := ackSpecs(cfg)
+	out := make([]string, len(specs))
+	for i, s := range specs {
+		out[i] = s.key
+	}
+	return out
+}
+
+// ackCriteria is the question's criteria map: every ackSpecs key plus the
+// "none" row. Derived from ackSpecs, never written out a second time.
+func ackCriteria(cfg Config) map[string]string {
+	out := make(map[string]string)
+	for _, s := range ackSpecs(cfg) {
+		out[s.key] = s.criterion
+	}
+	out["none"] = "A greeting, a later question, or a short question that needs no tool."
+	return out
+}
+
+// ackPhrase is the phrase for a label, or "" when that label has no clip.
+// It is a static label->phrase lookup over the six clipped labels (task,
+// lookup, memory, confirm, thanks, bye) and does NOT depend on
+// AckFastPath: the thanks/bye clips are built with the switch off, so
+// their phrase must be readable with it off too. This is what
+// EnsureLabels writes into labels.json.
+func ackPhrase(cfg Config, label string) string {
+	switch label {
+	case "task":
+		return AckTaskPhrase
+	case "lookup":
+		return AckLookupPhrase
+	case "memory":
+		return AckMemoryPhrase
+	case "confirm":
+		return AckConfirmPhrase
+	case "thanks":
+		return AckThanksPhrase
+	case "bye":
+		return AckByePhrase
+	}
+	return ""
+}
+
+// ackClipLabel is the clip to play, or "" to say nothing. A unique
+// task/lookup/memory/confirm winner plays; none, thanks and bye never
+// play as a bare ack (thanks/bye are the fast path's, phase 2). There is
+// no confidence floor.
 func ackClipLabel(model, choice string, tie bool) string {
 	if tie || choice == "" || choice == "none" {
 		return ""
@@ -72,10 +159,11 @@ func ackClipLabel(model, choice string, tie bool) string {
 	if model != AckTurboModel {
 		return ""
 	}
-	if choice != "task" && choice != "lookup" {
-		return ""
+	switch choice {
+	case "task", "lookup", "memory", "confirm":
+		return choice
 	}
-	return choice
+	return ""
 }
 
 type ackChoice struct {
@@ -91,6 +179,112 @@ type ackProbs struct {
 	none   float64
 }
 
+type ackResult struct {
+	choice   string             // winner; "" on a tie or a refused ack
+	probs    map[string]float64 // as sent, unknown keys excluded
+	tie      bool
+	forMe    float64
+	hasForMe bool
+}
+
+func ackAnswerAck(body []byte) (*ackChoice, error) {
+	var env struct {
+		Answers struct {
+			Ack *ackChoice `json:"ack"`
+		} `json:"answers"`
+	}
+	if json.Unmarshal(body, &env) != nil || env.Answers.Ack == nil || env.Answers.Ack.Type != "choice" {
+		return nil, errors.New("turn: ack response shape")
+	}
+	return env.Answers.Ack, nil
+}
+
+// parseAckResult is the new parser and the only one on the request path:
+// runAck (via postDecision) calls it with ackLabels(cfg), exactly the
+// label set the server was asked about. One key set is used by rules 4-6:
+// the union of {task, lookup, none} and allowed, each key counted once.
+// The sum runs over that set's present keys, and the winner is the unique
+// highest of that set's present keys — an unknown key is ignored even if
+// its probability is higher. A tie yields choice == "" (not an error).
+// answers.for_me, when present with type "noul" and a number in 0..1, sets
+// forMe/hasForMe; any other shape leaves hasForMe false, never an error.
+func parseAckResult(body []byte, allowed []string) (ackResult, error) {
+	ack, err := ackAnswerAck(body)
+	if err != nil {
+		return ackResult{}, err
+	}
+	// Rule 2: numeric, non-negative task/lookup/none. A missing or
+	// non-numeric value decodes as absent/0 here; the old parser required
+	// presence, so check presence for the three base keys explicitly.
+	for _, k := range []string{"task", "lookup", "none"} {
+		v, ok := ack.Probabilities[k]
+		if !ok || math.IsNaN(v) || v < 0 {
+			return ackResult{}, errors.New("turn: ack response shape")
+		}
+	}
+	// Rule 4: the union key set, each key counted once.
+	keySet := map[string]bool{"task": true, "lookup": true, "none": true}
+	for _, k := range allowed {
+		keySet[k] = true
+	}
+	probs := make(map[string]float64, len(keySet))
+	var sum float64
+	for k := range keySet {
+		if v, ok := ack.Probabilities[k]; ok {
+			if math.IsNaN(v) || v < 0 {
+				return ackResult{}, errors.New("turn: ack response shape")
+			}
+			probs[k] = v
+			sum += v
+		}
+	}
+	if sum < 0.99 || sum > 1.01 {
+		return ackResult{}, errors.New("turn: ack response shape")
+	}
+	// Rule 5: choice is in keys.
+	if !keySet[ack.Choice] {
+		return ackResult{}, errors.New("turn: ack response shape")
+	}
+	// Rule 6: winner is the unique highest of the present keys.
+	best, bestP, tie := "", -1.0, false
+	for k, v := range probs {
+		switch {
+		case v > bestP:
+			best, bestP, tie = k, v, false
+		case v == bestP:
+			tie = true
+		}
+	}
+	res := ackResult{probs: probs, tie: tie}
+	// Rule 7: for_me is best-effort, never an error.
+	var env struct {
+		Answers struct {
+			ForMe *struct {
+				Type string   `json:"type"`
+				Noul *float64 `json:"noul"`
+			} `json:"for_me"`
+		} `json:"answers"`
+	}
+	if json.Unmarshal(body, &env) == nil && env.Answers.ForMe != nil &&
+		env.Answers.ForMe.Type == "noul" && env.Answers.ForMe.Noul != nil &&
+		*env.Answers.ForMe.Noul >= 0 && *env.Answers.ForMe.Noul <= 1 {
+		res.forMe, res.hasForMe = *env.Answers.ForMe.Noul, true
+	}
+	if tie {
+		return res, nil
+	}
+	if ack.Choice != best {
+		return ackResult{}, errors.New("turn: ack response shape")
+	}
+	res.choice = ack.Choice
+	return res, nil
+}
+
+// parseAckChoice is the original three-key parser. It is kept unchanged
+// for the shipped tests and is NOT on the request path: allowed must
+// match the criteria the server was asked about, and the request now
+// offers more than task/lookup/none. A wrapper pinning allowed to
+// {task,lookup} would compute the sum over only part of the distribution.
 func parseAckChoice(body []byte) (choice string, probs ackProbs, tie bool, err error) {
 	var env struct {
 		Answers struct {
@@ -141,9 +335,9 @@ func parseAckChoice(body []byte) (choice string, probs ackProbs, tie bool, err e
 	return ack.Choice, probs, false, nil
 }
 
-func postDecision(ctx context.Context, cfg Config, wav []byte) (string, error) {
+func postDecision(ctx context.Context, cfg Config, wav []byte) (ackResult, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
-		return "", errNoToken
+		return ackResult{}, errNoToken
 	}
 	if strings.HasPrefix(strings.ToLower(decisionURL), "https://") {
 		if err := clock.EnsureSynced(ctx, decisionURL); err != nil {
@@ -165,30 +359,26 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (string, error) {
 			"ack": map[string]any{
 				"type":         "choice",
 				"instructions": "Pick one label for this utterance.",
-				"criteria": map[string]string{
-					"task":   "The person asks for an action or a tool.",
-					"lookup": "The person asks for a search or a check.",
-					"none":   "A greeting, a later question, or a short question that needs no tool.",
-				},
+				"criteria":     ackCriteria(cfg),
 			},
 		},
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return ackResult{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, decisionURL, bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return ackResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return ackResult{}, ctx.Err()
 		}
-		return "", errors.New("turn: ack: " + redact(err.Error(), cfg.Token))
+		return ackResult{}, errors.New("turn: ack: " + redact(err.Error(), cfg.Token))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -198,18 +388,21 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (string, error) {
 			snippet = snippet[:200]
 		}
 		logf("turn: ack http %d: %s", resp.StatusCode, snippet)
-		return "", errors.New("turn: ack http")
+		return ackResult{}, errors.New("turn: ack http")
 	}
-	choice, probs, tie, err := parseAckChoice(body)
+	res, err := parseAckResult(body, ackLabels(cfg))
 	if err != nil {
-		return "", err
+		return ackResult{}, err
 	}
-	logged := choice
-	if tie {
+	logged := res.choice
+	if res.tie {
 		logged = "tie"
 	}
-	logf("turn: ack decision choice=%s task=%g lookup=%g none=%g", logged, probs.task, probs.lookup, probs.none)
-	return ackClipLabel(decisionModel(cfg), choice, tie), nil
+	logf("turn: ack decision choice=%s task=%g lookup=%g none=%g", logged, res.probs["task"], res.probs["lookup"], res.probs["none"])
+	// Raw choice: "none" is returned as "none" (the old code returned ""
+	// for none and for any non-turbo model; runAck now maps via
+	// ackClipLabel).
+	return res, nil
 }
 
 type ackGate struct {
@@ -258,7 +451,11 @@ func (g *ackGate) finishClip() {
 }
 
 func (s *session) runAck(ctx context.Context, cfg Config, wav []byte, gate *ackGate) {
-	label, err := postDecision(ctx, cfg, wav)
+	if !decisionModelWorks(decisionModel(cfg)) {
+		logf("turn: decision: %s cannot read audio; no ack, side talk skip disabled", decisionModel(cfg))
+		return
+	}
+	res, err := postDecision(ctx, cfg, wav)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -266,6 +463,7 @@ func (s *session) runAck(ctx context.Context, cfg Config, wav []byte, gate *ackG
 		logf("turn: ack: %v", err)
 		return
 	}
+	label := ackClipLabel(decisionModel(cfg), res.choice, res.tie)
 	if label == "" || s.endReq.Load() {
 		return
 	}

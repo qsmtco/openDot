@@ -17,6 +17,10 @@ const (
 	AckTaskPhrase         = "I'm on it."
 	AckLookupPhrase       = "Let me check."
 	AckGreetPhrase        = "Hi, what can I do for you?"
+	AckMemoryPhrase       = "Let me think."
+	AckConfirmPhrase      = "Got it."
+	AckThanksPhrase       = "You're welcome."
+	AckByePhrase          = "Goodbye."
 	DefaultWake           = "hey_jarvis_v0.1"
 	DefaultWakeThr        = 0.5
 	// DefaultSystem matches the settings spec. Duplicated so this package
@@ -79,6 +83,12 @@ type Config struct {
 	WakeModel      string
 	WakeThr        float32
 	MemoryOn       bool
+	// AckPrefetch, AckSideTalk and AckFastPath are the decision-extension
+	// switches. All false by default (applyDefaults needs no change); only
+	// AckFastPath is consulted in phase 1, by ackSpecs.
+	AckPrefetch bool
+	AckSideTalk bool
+	AckFastPath bool
 }
 
 // applyDefaults fills empty fields. Each address stays as given when the

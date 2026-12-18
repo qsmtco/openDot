@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,9 +58,12 @@ func TestDecisionBodyUsesTheSameWav(t *testing.T) {
 	prev := decisionURL
 	decisionURL = srv.URL
 	defer func() { decisionURL = prev }()
-	_, err := postDecision(context.Background(), Config{Token: "tok", DecisionModel: AckTurboModel}, wav)
+	res, err := postDecision(context.Background(), Config{Token: "tok", DecisionModel: AckTurboModel}, wav)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res.choice != "none" {
+		t.Fatalf("raw choice %q, want none (postDecision no longer maps to a clip label)", res.choice)
 	}
 	if posts.Load() != 1 {
 		t.Fatalf("posts %d", posts.Load())
@@ -109,9 +113,9 @@ func TestLowUniqueWinnerIsLoggedAndPlays(t *testing.T) {
 	prevURL := decisionURL
 	decisionURL = srv.URL
 	defer func() { decisionURL = prevURL }()
-	label, err := postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
-	if err != nil || label != "task" {
-		t.Fatalf("label %q err %v", label, err)
+	res, err := postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
+	if err != nil || res.choice != "task" {
+		t.Fatalf("choice %q err %v", res.choice, err)
 	}
 	if len(lines) != 1 {
 		t.Fatalf("logs %v", lines)
@@ -131,9 +135,9 @@ func TestLowUniqueWinnerIsLoggedAndPlays(t *testing.T) {
 	}))
 	defer srv2.Close()
 	decisionURL = srv2.URL
-	label, err = postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
-	if err != nil || label != "" {
-		t.Fatalf("silence label %q err %v", label, err)
+	res, err = postDecision(context.Background(), Config{Token: "sk-or-v1-secret", DecisionModel: AckTurboModel}, []byte("RIFFwav"))
+	if err != nil || res.choice != "none" {
+		t.Fatalf("silence choice %q err %v", res.choice, err)
 	}
 	if !strings.Contains(lines[1], "choice=none") || !strings.Contains(lines[1], "none=0.6") {
 		t.Fatalf("silence log %q", lines[1])
@@ -455,4 +459,381 @@ func TestLoadAckStaleManifestWithoutGreet(t *testing.T) {
 			t.Fatalf("load %s must error on stale (greet-less) manifest via identity mismatch", label)
 		}
 	}
+}
+
+// --- Phase 1: extra ack labels (SPEC-decision-extensions §3.1, §6) ---
+
+func TestAckLabelSetAndCriteria(t *testing.T) {
+	off := Config{}
+	labels := ackLabels(off)
+	crit := ackCriteria(off)
+	for _, want := range []string{"task", "lookup", "memory", "confirm"} {
+		found := false
+		for _, l := range labels {
+			if l == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("ackLabels(off) missing %q: %v", want, labels)
+		}
+		if crit[want] == "" {
+			t.Fatalf("ackCriteria(off) missing criterion for %q", want)
+		}
+	}
+	if _, ok := crit["none"]; !ok {
+		t.Fatal("none must be in criteria")
+	}
+	for _, l := range labels {
+		if l == "none" {
+			t.Fatal("none must not be in ackLabels")
+		}
+	}
+	if crit["none"] != "A greeting, a later question, or a short question that needs no tool." {
+		t.Fatalf("none criterion changed: %q", crit["none"])
+	}
+	on := Config{AckFastPath: true}
+	for _, want := range []string{"thanks", "bye"} {
+		found := false
+		for _, l := range ackLabels(on) {
+			if l == want {
+				found = true
+			}
+		}
+		if !found || ackCriteria(on)[want] == "" {
+			t.Fatalf("AckFastPath must add %q to labels and criteria", want)
+		}
+	}
+	// Static phrase lookup: present with the switch off too.
+	for label, want := range map[string]string{
+		"memory": AckMemoryPhrase, "confirm": AckConfirmPhrase,
+		"thanks": AckThanksPhrase, "bye": AckByePhrase,
+		"task": AckTaskPhrase, "lookup": AckLookupPhrase,
+	} {
+		if got := ackPhrase(off, label); got != want {
+			t.Fatalf("ackPhrase(off,%q) = %q, want %q", label, got, want)
+		}
+	}
+	if got := ackPhrase(off, "none"); got != "" {
+		t.Fatalf("ackPhrase none = %q, want empty", got)
+	}
+}
+
+func TestParseAckResultLabels(t *testing.T) {
+	allowed := ackLabels(Config{})
+	if len(allowed) != 4 {
+		t.Fatalf("allowed %v, want the four phase-1 labels", allowed)
+	}
+	// Five-key body (0.10×3 + 0.35 + 0.35 = 1.0) sums over the union once
+	// and parses; the tied 0.35 pair yields choice == "".
+	body := []byte(`{"id":"x","answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.10,"lookup":0.10,"none":0.10,"memory":0.35,"confirm":0.35}}}}`)
+	res, err := parseAckResult(body, allowed)
+	if err != nil || !res.tie || res.choice != "" {
+		t.Fatalf("tie body: res=%+v err=%v", res, err)
+	}
+	// A unique five-key winner parses with its raw choice.
+	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"memory","probabilities":{"task":0.10,"lookup":0.10,"none":0.10,"memory":0.60,"confirm":0.10}}}}`)
+	res, err = parseAckResult(body, allowed)
+	if err != nil || res.tie || res.choice != "memory" || res.probs["memory"] != 0.60 {
+		t.Fatalf("memory winner: res=%+v err=%v", res, err)
+	}
+	if _, bad := res.probs["extra"]; bad {
+		t.Fatal("unknown key leaked into probs")
+	}
+	// Choice outside the offered set errors.
+	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"thanks","probabilities":{"task":0.10,"lookup":0.10,"none":0.80}}}}`)
+	if _, err := parseAckResult(body, allowed); err == nil {
+		t.Fatal("choice outside the offered set accepted")
+	}
+	// Unknown keys are ignored, even with a higher probability.
+	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"lookup","probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`)
+	res, err = parseAckResult(body, allowed)
+	if err != nil || res.choice != "lookup" {
+		t.Fatalf("extra-key body: res=%+v err=%v", res, err)
+	}
+	// A refusal (or missing for_me) leaves hasForMe false, never an error.
+	for _, b := range []string{
+		`{"answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.8,"lookup":0.1,"none":0.1}},"for_me":{"type":"refusal"}}}`,
+		`{"answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.8,"lookup":0.1,"none":0.1}}}}`,
+	} {
+		res, err = parseAckResult([]byte(b), allowed)
+		if err != nil || res.hasForMe || res.choice != "task" {
+			t.Fatalf("for_me-less body: res=%+v err=%v", res, err)
+		}
+	}
+	// A well-formed noul sets forMe/hasForMe (phase 1 parses it; nothing
+	// consumes it yet).
+	res, err = parseAckResult([]byte(`{"answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.8,"lookup":0.1,"none":0.1}},"for_me":{"type":"noul","noul":0.03}}}`), allowed)
+	if err != nil || !res.hasForMe || res.forMe != 0.03 {
+		t.Fatalf("noul body: res=%+v err=%v", res, err)
+	}
+}
+
+func TestAckClipLabelNewLabels(t *testing.T) {
+	for _, want := range []string{"task", "lookup", "memory", "confirm"} {
+		if got := ackClipLabel(AckTurboModel, want, false); got != want {
+			t.Fatalf("ackClipLabel(%q) = %q", want, got)
+		}
+	}
+	for _, quiet := range []string{"thanks", "bye", "none"} {
+		if got := ackClipLabel(AckTurboModel, quiet, false); got != "" {
+			t.Fatalf("ackClipLabel(%q) = %q, want silent", quiet, got)
+		}
+	}
+	if got := ackClipLabel(AckTurboModel, "memory", true); got != "" {
+		t.Fatal("tie played a clip")
+	}
+	if got := ackClipLabel("google/gemini-decision-1", "memory", false); got != "" {
+		t.Fatal("another model id played a clip")
+	}
+}
+
+func TestParseAckResultUnionDecidesTheWinner(t *testing.T) {
+	// "extra": 9 is the highest probability in the object, yet the winner
+	// comes from the union keys only (rule 6).
+	body := []byte(`{"id":"x","answers":{"ack":{"type":"choice","choice":"lookup","probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`)
+	res, err := parseAckResult(body, ackLabels(Config{}))
+	if err != nil || res.choice != "lookup" || res.probs["lookup"] != 0.8 {
+		t.Fatalf("union winner: res=%+v err=%v", res, err)
+	}
+	// A five-key body validates against allowed = ackLabels(cfg): the
+	// union counts task/lookup once (double-counting would sum 1.9).
+	body = []byte(`{"answers":{"ack":{"type":"choice","choice":"confirm","probabilities":{"task":0.10,"lookup":0.10,"none":0.10,"memory":0.10,"confirm":0.60}}}}`)
+	res, err = parseAckResult(body, ackLabels(Config{}))
+	if err != nil || res.choice != "confirm" {
+		t.Fatalf("five-key body: res=%+v err=%v", res, err)
+	}
+	// parseAckChoice stays on the old three-key path (not runAck's parser).
+	choice, _, tie, err := parseAckChoice([]byte(`{"answers":{"ack":{"type":"choice","choice":"lookup","probabilities":{"task":0.1,"lookup":0.8,"none":0.1,"extra":9}}}}`))
+	if err != nil || tie || choice != "lookup" {
+		t.Fatalf("parseAckChoice three-key path: %q tie=%v err=%v", choice, tie, err)
+	}
+}
+
+func TestDecisionModelWorksGate(t *testing.T) {
+	for _, id := range []string{
+		"heygen/heygen-decision-1-turbo", "heygen/heygen-decision-1",
+		"google/gemini-decision-1", "google/gemini-decision-2",
+		"cloudflare/clef-omni",
+	} {
+		if !decisionModelWorks(id) {
+			t.Fatalf("%s must be on the allowlist", id)
+		}
+	}
+	for _, id := range []string{
+		"openai/gpt-audio", // text-only decision model
+		"liquid/d1.2",      // noul-only
+		"google/gemini-decision-latest",
+		"",
+	} {
+		if decisionModelWorks(id) {
+			t.Fatalf("%q must not be on the allowlist", id)
+		}
+	}
+}
+
+func TestDecisionModelWithoutAudioSkipsThePost(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		_, _ = io.WriteString(w, `{"answers":{"ack":{"type":"choice","choice":"task","probabilities":{"task":0.8,"lookup":0.1,"none":0.1}}}}`)
+	}))
+	defer srv.Close()
+	prev := decisionURL
+	decisionURL = srv.URL
+	defer func() { decisionURL = prev }()
+	var lines []string
+	prevLog := logf
+	logf = func(format string, args ...any) { lines = append(lines, sprintf(format, args...)) }
+	defer func() { logf = prevLog }()
+	s := &session{ctx: context.Background(), spk: &memSpeaker{}}
+	s.runAck(context.Background(), Config{Token: "tok", DecisionModel: "liquid/d1.2"}, []byte("wav"), newAckGate())
+	if posts.Load() != 0 {
+		t.Fatalf("decision POST sent %d times for a model without audio", posts.Load())
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "liquid/d1.2 cannot read audio; no ack, side talk skip disabled") {
+		t.Fatalf("logs %v, want the single combined line", lines)
+	}
+}
+
+// countingSpeechCfg is greetTestCfg plus a request counter, so tests can
+// prove a rebuild did (or did not) happen.
+func countingSpeechCfg(t *testing.T) (Config, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var sent map[string]any
+		phrase := ""
+		if json.Unmarshal(body, &sent) == nil {
+			if s, ok := sent["input"].(string); ok {
+				phrase = s
+			}
+		}
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(phrasePCM(phrase))
+	}))
+	t.Cleanup(speech.Close)
+	cfg := Config{
+		SpeechEndpoint: speech.URL + "/api/v1/audio/speech",
+		Model:          "test-model",
+		Token:          "t",
+		Voice:          "coral",
+		AckTask:        AckTaskPhrase,
+		AckLookup:      AckLookupPhrase,
+	}
+	return cfg, &calls
+}
+
+func assertLabelsOnDisk(t *testing.T, dir string, cfg Config) {
+	t.Helper()
+	man, err := readLabelsManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := wantLabels(cfg)
+	if man.Model != want.Model || man.Voice != want.Voice || man.Rate != want.Rate || !reflect.DeepEqual(man.Phrases, want.Phrases) {
+		t.Fatalf("labels.json %+v, want %+v", man, want)
+	}
+	// phases from the constants, present even with AckFastPath off.
+	for label, phrase := range map[string]string{
+		"memory": AckMemoryPhrase, "confirm": AckConfirmPhrase,
+		"thanks": AckThanksPhrase, "bye": AckByePhrase,
+	} {
+		if man.Phrases[label] != phrase {
+			t.Fatalf("labels.json phrase %q = %q, want %q", label, man.Phrases[label], phrase)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, label+".pcm"))
+		if err != nil || string(b) != string(phrasePCM(phrase)) {
+			t.Fatalf("%s.pcm len=%d err=%v", label, len(b), err)
+		}
+		loaded, err := loadAckPCM(cfg, label)
+		if err != nil || string(loaded) != string(b) {
+			t.Fatalf("loadAckPCM %s: len=%d err=%v", label, len(loaded), err)
+		}
+	}
+}
+
+func TestLabelsEnsureAndRebuild(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, _ := countingSpeechCfg(t)
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	// A missing clip is rebuilt; a stale phrase in the manifest too.
+	if err := os.Remove(filepath.Join(dir, "memory.pcm")); err != nil {
+		t.Fatal(err)
+	}
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	raw, err := os.ReadFile(filepath.Join(dir, "labels.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "labels.json"), []byte(strings.Replace(string(raw), AckMemoryPhrase, "Stale.", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	// A missing clip says nothing (load errors), as a corrupt clip does.
+	if err := os.Remove(filepath.Join(dir, "confirm.pcm")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAckPCM(cfg, "confirm"); err == nil {
+		t.Fatal("missing confirm clip must say nothing (load error)")
+	}
+	// EnsureAck on the bake identity still writes the four label clips.
+	bakeCfg, _ := countingSpeechCfg(t)
+	bakeCfg.Model, bakeCfg.Voice = DefaultModel, DefaultVoice
+	bakeCfg.AckTask, bakeCfg.AckLookup = AckTaskPhrase, AckLookupPhrase
+	EnsureAck(bakeCfg)
+	assertLabelsOnDisk(t, dir, bakeCfg)
+}
+
+func TestLabelClipsSurviveNonBakeEnsureAck(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, _ := greetTestCfg(t) // non-bake identity (custom voice)
+	if err := buildAck(context.Background(), cfg, clipIdentity(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	removeAck() // the non-bake path's deleter must not touch the labels
+	assertLabelsOnDisk(t, dir, cfg)
+	EnsureAck(cfg) // rebuilds the ack clips; labels survive
+	if !ackFilesReady(clipIdentity(cfg)) {
+		t.Fatal("ack clips not ready after EnsureAck")
+	}
+	assertLabelsOnDisk(t, dir, cfg)
+}
+
+func TestEnsureAckRebuildsLabelsOnHealthyBoot(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, calls := countingSpeechCfg(t)
+	if err := buildAck(context.Background(), cfg, clipIdentity(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	// Ack clips current, label clips deleted: the healthy-boot exit
+	// (ack_files.go second early return) must rebuild the labels.
+	if err := os.Remove(filepath.Join(dir, "thanks.pcm")); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	EnsureAck(cfg)
+	if calls.Load() <= before {
+		t.Fatal("healthy-boot EnsureAck did not rebuild the missing label clip")
+	}
+	assertLabelsOnDisk(t, dir, cfg)
+}
+
+func TestEnsureLabelsDoesNotDeadlock(t *testing.T) {
+	useTempAckDir(t)
+	cfg, _ := countingSpeechCfg(t)
+	// Stale identity: EnsureAck takes ackBuildMu and rebuilds inside it,
+	// so only ensureLabelsLocked may run there. A deadlock here hangs
+	// the test until the go test timeout.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		EnsureAck(cfg)
+		EnsureLabels(cfg)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("EnsureAck/EnsureLabels deadlocked")
+	}
+}
+
+func TestBuildAckFailureRemovesLabels(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, _ := greetTestCfg(t)
+	EnsureLabels(cfg)
+	assertLabelsOnDisk(t, dir, cfg)
+	// Point the speech endpoint at a dead server so buildAck fails.
+	cfg.SpeechEndpoint = "http://127.0.0.1:1/speech"
+	EnsureAck(cfg)
+	for _, name := range []string{"memory.pcm", "confirm.pcm", "thanks.pcm", "bye.pcm", "labels.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived a failed buildAck (err=%v)", name, err)
+		}
+	}
+}
+
+func TestRemoveAckLeavesLabels(t *testing.T) {
+	dir := useTempAckDir(t)
+	cfg, _ := greetTestCfg(t)
+	if err := buildAck(context.Background(), cfg, clipIdentity(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	EnsureLabels(cfg)
+	removeAck()
+	for _, name := range []string{"task.pcm", "lookup.pcm", "greet.pcm", "manifest.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be removed by removeAck (err=%v)", name, err)
+		}
+	}
+	assertLabelsOnDisk(t, dir, cfg)
 }
