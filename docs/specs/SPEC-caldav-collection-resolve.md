@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-19
 **Author:** Supervisor
-**Status:** Draft — for implementation (rev 3, audit rounds 1-2 folded in)
+**Status:** Draft — for implementation (rev 4, audit rounds 1-3 folded in)
 **Depends on:** `docs/spec-icloud-contacts.md` (CardDAV resolve, shipped)
 **Target branch:** main
 
@@ -188,25 +188,35 @@ Steps (each traced against the current code):
 8. If nothing matched → `errors.New("dav: no calendar collection")`.
 9. Store the resolved URL in the memo and return it.
 
-**On `ErrAuth`, delete the memo entry** before returning the error — exactly
-as `ResolveCollection` does (`dav.go:388-390`). `CalendarCollection` holds the
-memo and calls a new unexported `calendarChain(ctx, u, want)` — the CalDAV
-twin of `resolveChain` (:399) that runs steps 4-7 — and the err branch deletes:
+**Memo write is success-only.** Bind the key first, then probe, then store;
+mirror `ResolveCollection` (`dav.go:382-394`) including its ErrAuth `Delete`,
+which on this path is a no-op but keeps the two functions symmetric:
 
 ```go
+key := calResolveKey(c.Base, c.User, want)
+if v, ok := resolveMemo.Load(key); ok {
+	if s, ok := v.(string); ok {
+		return s, nil
+	}
+}
 resolved, err := c.calendarChain(ctx, u, want)
 if err != nil {
 	if errors.Is(err, ErrAuth) {
-		resolveMemo.Delete(key) // a stale entry would short-circuit step 3
+		resolveMemo.Delete(key)
 	}
 	return "", err
 }
 resolveMemo.Store(key, resolved)
 ```
 
-Without that delete a memoised URL survives a credential change and step 3
-short-circuits the lookup, so the 401 is never seen. The delete is what R-5's
-mutation (`don't delete memo on ErrAuth`) removes.
+`calendarChain(ctx, u, want)` is a new unexported helper — the CalDAV twin of
+`resolveChain` (:399) — that runs steps 4-7.
+
+Note on the Delete: it IS reachable only when step 3 missed (a hit returns
+early), so it clears nothing on a fresh failure, and a key that failed was
+never stored anyway. The real stale-memo recovery on a credential change is
+the `v2wire`-level `dav.InvalidateCalendarResolve` (§2.2) — that is what
+clears a previously memoised URL when a later REPORT returns 401.
 
 **Memo key (pinned, one spelling):** `calResolveKey(base, user, want)` =
 `resolveKey(base, user) + "|cal|" + want`. `resolveKey` (:360) is untouched,
@@ -338,7 +348,10 @@ the resolve in `dav`; leave `v2wire.calClient` to `go vet`.
 - [ ] `calCalendar` selects by displayname; an unknown name errors.
 - [ ] VTODO-only collections (Reminders) and the schedule inbox/outbox are
       never chosen.
-- [ ] `ErrAuth` (401) on resolve is returned and the memo is cleared.
+- [ ] `ErrAuth` (401) on resolve is returned; a failed resolve stores **no**
+      memo entry (the next call probes again).
+- [ ] A 401 on a later REPORT clears a memoised entry through
+      `InvalidateCalendarResolve` (§2.2).
 - [ ] gofmt clean, vet clean, the five test packages pass.
 
 ---
@@ -351,7 +364,7 @@ the resolve in `dav`; leave `v2wire.calClient` to `go vet`.
 | R-2 | VTODO-only (Reminders) collections are not chosen | `…::TestCalendarCollectionSkipsVTodoOnly` | drop the VEVENT component filter | 2026-12-19 |
 | R-3 | `calCalendar` selects by displayname | `…::TestCalendarCollectionByName` | ignore `want` | 2026-12-19 |
 | R-4 | a path in calURL skips probing | `…::TestCalendarCollectionPassthrough` | remove the path early-return | 2026-12-19 |
-| R-5 | 401 on resolve is ErrAuth and clears the memo | `…::TestCalendarResolve401Memo` | don't delete memo on ErrAuth | 2026-12-19 |
+| R-5 | a 401 on resolve is ErrAuth, and a failed resolve stores no memo entry | `…::TestCalendarResolve401NoMemo` | store the memo before the error check (memo written on failure) | 2026-12-19 |
 
 **Note on R-1:** `device/cmd` is NOT host-testable — `internal/bindings/mic`
 is `//go:build server` only, so `package main` does not compile on the host
@@ -373,7 +386,7 @@ change is verified by `go vet`/build only.
 | `calCalendar` once set cannot be cleared (`v2form.go` `setText` ignores a blank, :75-79) | a stale name hard-fails every calendar read. Accepted for this spec: tell the user to type the exact displayname; a clear-path is a separate change |
 | home has only VTODO (Reminders) calendars | `dav: no calendar collection` |
 | home-set href is absolute on another host | `absolute()` resolves it (live: p52-caldav.icloud.com) |
-| 401 on any PROPFIND | `ErrAuth`, memo cleared, caller returns it |
+| 401 on any PROPFIND | `ErrAuth`, nothing stored in the memo, caller returns it; a later 401 on a REPORT clears any memoised entry via `InvalidateCalendarResolve` (§2.2) |
 | 403 on PROPFIND | ordinary error (not ErrAuth) |
 | network down | ordinary error, cache fallback in listEvents as today |
 | concurrent first calls | duplicate probes accepted (no singleflight, as CardDAV) |
