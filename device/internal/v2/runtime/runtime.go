@@ -156,9 +156,12 @@ func (rt *Runtime) Prefetch(ctx context.Context, label string) {
 	// ONE rangeOrToday call: the key and the read must come from the same
 	// computation, or a turn that straddles local midnight would store day
 	// D+1's events under the day D key. The RFC3339 strings are passed to
-	// listEvents, which parses them back to the same instants.
+	// listEvents, which parses them back to the same instants. Both ends
+	// are formatted in UTC so the key names instants, not spellings: the
+	// same instant written with a different zone offset must produce the
+	// same key (3.3, audit #7).
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	start, end := s.Format(time.RFC3339), e.Format(time.RFC3339)
+	start, end := s.UTC().Format(time.RFC3339), e.UTC().Format(time.RFC3339)
 	eKey := "list_events|" + start + "|" + end
 	gen := rt.prefetchGen()
 	if rt.Remind != nil {
@@ -174,7 +177,9 @@ func (rt *Runtime) Prefetch(ctx context.Context, label string) {
 			rt.storePrefetchGen(ctx, "list_reminders", out, err, gen)
 		}()
 	}
-	if rt.Events != nil {
+	// rt.Events is wired unconditionally in production, so it cannot mean
+	// "calendar configured"; cfg.CalReady() is the configured check (§8).
+	if rt.Events != nil && cfg.CalReady() {
 		rt.beginPrefetch(eKey, gen)
 		go func() {
 			defer func() {
@@ -716,7 +721,7 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 		}
 		s, e, rerr := rangeOrToday(rt.now(), loc, start, end)
 		if rerr == nil {
-			key := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+			key := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 			if out, ok := rt.waitPrefetch(ctx, key); ok {
 				return out, nil
 			}
