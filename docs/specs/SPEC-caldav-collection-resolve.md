@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-19
 **Author:** Supervisor
-**Status:** Draft — for implementation (rev 2, audit round 1 folded in)
+**Status:** Draft — for implementation (rev 3, audit rounds 1-2 folded in)
 **Depends on:** `docs/spec-icloud-contacts.md` (CardDAV resolve, shipped)
 **Target branch:** main
 
@@ -51,10 +51,12 @@
     `schedule-outbox` are not calendars.
   - `supported-calendar-component-set`: home collection `[VEVENT VTODO
     VFREEBUSY]`, Home `[VEVENT]`, Calendar `[VEVENT]`, Reminders `[VTODO]`,
-    Work `[VEVENT]`, Family `[VEVENT]`, inbox/outbox `[VEVENT]`,
-    notification `[]`.
-  - `REPORT <resolved calendar>` on the p52 host → **207** with event data
-    (`/1444134728/calendars/work/`).
+    Work `[VEVENT]`, Family `[VEVENT]`, inbox `[VEVENT]`, outbox
+    `[VEVENT VTODO]`, notification `[]`.
+  - **Cross-host the resolve chain holds.** `PROPFIND <home> Depth:1` on
+    `p52-caldav.icloud.com` → **207**, 9 responses (the same collection list).
+    `REPORT /1444134728/calendars/work/` on that host → **207** with event
+    data. `REPORT` on the bare `caldav.icloud.com` host → **403**.
 - **Architecture owner:** `dav` package owns DAV transport/resolve; `v2wire.go`
   owns the config → Client adapters. Existing pattern to copy:
   `ResolveCollection`/`resolveChain` + memo, and the `SearchWithCache` shape.
@@ -129,15 +131,16 @@ Steps (each traced against the current code):
    <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/></d:prop></d:propfind>
    ```
 
-   Decode with `collectionDoc` (:476). **Extend the four-function decoder
-   tuple to carry components.** The chain is
-   `collectionDoc.UnmarshalXML` → `decodeResponse` (:515, returns
-   `(href, rts, dn, error)`) → `decodePropstat` (:554, `(rts, dn, error)`) →
-   `decodeProp` (:586, `(rts, dn, error)`); each signature gains a
-   `comps []string` return, all call sites updated, and the per-response
-   struct in `collectionDoc` gains `Components []string`. In `decodeProp`
-   add a `case "supported-calendar-component-set":` that calls the new
-   `decodeCompSet(dec)` and appends. `decodeCompSet` reads
+   Decode with `collectionDoc` (:476). **Extend the decoder return chain to
+   carry components.** The chain is `collectionDoc.UnmarshalXML` → (its body
+   calls) `decodeResponse` (:515, returns `(href, rts, dn, error)`) →
+   `decodePropstat` (:554, `(rts, dn, error)`) → `decodeProp` (:586,
+   `(rts, dn, error)`). `UnmarshalXML` is the `xml.Unmarshaler` interface
+   method and keeps its signature; the three `decode*` functions each gain a
+   `comps []string` return (all call sites are inside `dav.go`), and the
+   per-response struct in `collectionDoc` gains `Components []string`. In
+   `decodeProp` add a `case "supported-calendar-component-set":` that calls
+   the new `decodeCompSet(dec)` and appends. `decodeCompSet` reads
    `<comp name='...'>` attribute values until
    `</supported-calendar-component-set>`:
 
@@ -184,6 +187,26 @@ Steps (each traced against the current code):
      `Home` first — but do not depend on order beyond "first").
 8. If nothing matched → `errors.New("dav: no calendar collection")`.
 9. Store the resolved URL in the memo and return it.
+
+**On `ErrAuth`, delete the memo entry** before returning the error — exactly
+as `ResolveCollection` does (`dav.go:388-390`). `CalendarCollection` holds the
+memo and calls a new unexported `calendarChain(ctx, u, want)` — the CalDAV
+twin of `resolveChain` (:399) that runs steps 4-7 — and the err branch deletes:
+
+```go
+resolved, err := c.calendarChain(ctx, u, want)
+if err != nil {
+	if errors.Is(err, ErrAuth) {
+		resolveMemo.Delete(key) // a stale entry would short-circuit step 3
+	}
+	return "", err
+}
+resolveMemo.Store(key, resolved)
+```
+
+Without that delete a memoised URL survives a credential change and step 3
+short-circuits the lookup, so the 401 is never seen. The delete is what R-5's
+mutation (`don't delete memo on ErrAuth`) removes.
 
 **Memo key (pinned, one spelling):** `calResolveKey(base, user, want)` =
 `resolveKey(base, user) + "|cal|" + want`. `resolveKey` (:360) is untouched,
@@ -346,6 +369,7 @@ change is verified by `go vet`/build only.
 | `calURL` already has a path | use as-is, no probe |
 | `calCalendar` empty | first calendar with VEVENT |
 | `calCalendar` set but no match | `dav: no calendar named <want>`, no REPORT |
+| `calCalendar` differs only in case (`work` vs `Work`) | no match (comparison is exact, `DisplayName == want`) — the user must type the displayname exactly |
 | `calCalendar` once set cannot be cleared (`v2form.go` `setText` ignores a blank, :75-79) | a stale name hard-fails every calendar read. Accepted for this spec: tell the user to type the exact displayname; a clear-path is a separate change |
 | home has only VTODO (Reminders) calendars | `dav: no calendar collection` |
 | home-set href is absolute on another host | `absolute()` resolves it (live: p52-caldav.icloud.com) |
