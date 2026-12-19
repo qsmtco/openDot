@@ -43,4 +43,9 @@ type Hooks struct {
 	OnBarge   func()
 	Prefetch  func(ctx context.Context, label string)
 	TurnBegin func()
+	// ToolBusy reports whether a tool call has started this turn. It is
+	// consulted inside ackGate.claim under the gate's mutex, so a claim
+	// never discards a call that already started (3.2/3.4). Nil means
+	// "not busy".
+	ToolBusy func() bool
 }

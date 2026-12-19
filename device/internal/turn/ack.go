@@ -187,6 +187,47 @@ type ackResult struct {
 	hasForMe bool
 }
 
+// fastMinForMe is the side-talk threshold: a for_me probability below it
+// means the utterance was not addressed to the assistant (3.4).
+const fastMinForMe = 0.10
+
+// acksSkip reports whether the decision result says the utterance was
+// side talk: for_me present and below fastMinForMe. A refusal or a
+// missing for_me never skips.
+func acksSkip(r ackResult) bool { return r.hasForMe && r.forMe < fastMinForMe }
+
+// Fast-path thresholds (3.2). A wrong fast claim cancels the tool model
+// and ends the turn, so both floors must hold: they bind in different
+// regions (p=0.89 with runner-up 0.02 fails the floor; p=0.90 with
+// runner-up 0.10 fails the margin).
+const (
+	fastMinProb   = 0.90
+	fastMinMargin = 0.85
+)
+
+// ackFastConfident reports whether a thanks/bye result is confident
+// enough to claim the turn: the turbo (calibrated) model, no tie, the
+// winner at or above fastMinProb, and a margin over the runner-up —
+// the highest probability among every key of r.probs other than the
+// choice, none included — of at least fastMinMargin. The threshold is
+// on the calibrated probabilities, never on the confidence field.
+func ackFastConfident(cfg Config, r ackResult) bool {
+	if decisionModel(cfg) != AckTurboModel || r.tie {
+		return false
+	}
+	p := r.probs[r.choice]
+	if p < fastMinProb {
+		return false
+	}
+	runnerUp := 0.0
+	for k, v := range r.probs {
+		if k != r.choice && v > runnerUp {
+			runnerUp = v
+		}
+	}
+	return p-runnerUp >= fastMinMargin
+}
+
 func ackAnswerAck(body []byte) (*ackChoice, error) {
 	var env struct {
 		Answers struct {
@@ -344,6 +385,27 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (ackResult, error
 			logf("turn: clock sync before tls failed: %v", err)
 		}
 	}
+	questions := map[string]any{
+		"ack": map[string]any{
+			"type":         "choice",
+			"instructions": "Pick one label for this utterance.",
+			"criteria":     ackCriteria(cfg),
+		},
+	}
+	// The for_me question rides the SAME POST (3.4) — no extra request.
+	// runAck has already gated on decisionModelWorks, so the POST is only
+	// made for a model that can serve it; the works check is repeated
+	// here so postDecision stays correct standalone.
+	if cfg.AckSideTalk && decisionModelWorks(decisionModel(cfg)) {
+		questions["for_me"] = map[string]any{
+			"type":         "noul",
+			"instructions": "Is this utterance addressed to the assistant?",
+			"criteria": map[string]string{
+				"true":  "The person is speaking to the assistant.",
+				"false": "Side talk, or speech addressed to someone else.",
+			},
+		}
+	}
 	payload := map[string]any{
 		"model": decisionModel(cfg),
 		"state": []any{
@@ -355,13 +417,7 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (ackResult, error
 				},
 			},
 		},
-		"questions": map[string]any{
-			"ack": map[string]any{
-				"type":         "choice",
-				"instructions": "Pick one label for this utterance.",
-				"criteria":     ackCriteria(cfg),
-			},
-		},
+		"questions": questions,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -405,15 +461,87 @@ func postDecision(ctx context.Context, cfg Config, wav []byte) (ackResult, error
 	return res, nil
 }
 
+// Claim kinds (3.2). claimClip ends the turn with a played clip (the
+// fast path, phase 5); claimSkip ends it silently (side talk, 3.4).
+const (
+	claimClip = "clip"
+	claimSkip = "skip"
+)
+
 type ackGate struct {
 	mu      sync.Mutex
 	skip    bool
 	started bool
 	done    chan struct{}
+
+	// Claim state (3.2). answered is set by answerReturned: from then
+	// on no claim is possible. A claim already made survives
+	// answerReturned, so claimed() stays true and respond still takes
+	// the claimed branch when Decide returns the claim's cancel.
+	answered  bool
+	kind      string
+	end       bool
+	claimMade bool
 }
 
 func newAckGate() *ackGate {
 	return &ackGate{done: make(chan struct{})}
+}
+
+// answerReturned marks that Decide has returned: from here no claim is
+// possible. It never clears a claim already made.
+func (g *ackGate) answerReturned() {
+	g.mu.Lock()
+	g.answered = true
+	g.skip = true
+	g.mu.Unlock()
+}
+
+// claimed reports whether runAck claimed the turn (fast clip or skip).
+func (g *ackGate) claimed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.claimMade
+}
+
+// claimKind is the kind of the claim made, or "" when unclaimed.
+func (g *ackGate) claimKind() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.kind
+}
+
+// claimEnd reports whether the claim ends the session (bye), false when
+// unclaimed.
+func (g *ackGate) claimEnd() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.end
+}
+
+// claim records the turn-ending decision. It returns false when the
+// answer already returned (skip set), when a clip already started, when
+// answerReturned was called, or when busy reports a tool already
+// started. busy is consulted INSIDE claim, under the gate's mutex, so
+// the busy check and the claim are atomic with each other: a tool
+// cannot start between them. busy nil means "not busy". For claimClip
+// it sets started, so skipAndWait waits for the fast clip.
+func (g *ackGate) claim(kind string, end bool, busy func() bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.skip || g.started || g.answered {
+		return false
+	}
+	if busy != nil && busy() {
+		return false
+	}
+	g.claimMade = true
+	g.kind = kind
+	g.end = end
+	if kind == claimClip {
+		g.started = true
+	}
+	return true
 }
 
 func (g *ackGate) beginClip() bool {
@@ -450,21 +578,53 @@ func (g *ackGate) finishClip() {
 	}
 }
 
-func (s *session) runAck(ctx context.Context, cfg Config, wav []byte, gate *ackGate) {
+// runAck runs on its own goroutine from respond. The decision POST and
+// the prefetch run on postCtx (cancelled when the answer is ready or by
+// a claim); playback runs on playCtx, so a claim's cancel of the tool
+// model never cuts a clip that has already started (3.2).
+func (s *session) runAck(postCtx, playCtx context.Context, cfg Config, wav []byte, gate *ackGate, cancelDecide context.CancelFunc) {
 	if !decisionModelWorks(decisionModel(cfg)) {
 		logf("turn: decision: %s cannot read audio; no ack, side talk skip disabled", decisionModel(cfg))
 		return
 	}
-	res, err := postDecision(ctx, cfg, wav)
+	res, err := postDecision(postCtx, cfg, wav)
 	if err != nil {
-		if ctx.Err() != nil {
+		if postCtx.Err() != nil {
 			return
 		}
 		logf("turn: ack: %v", err)
 		return
 	}
 	if cfg.AckPrefetch && s.hooks.Prefetch != nil && res.choice == "lookup" {
-		s.hooks.Prefetch(ctx, res.choice)
+		s.hooks.Prefetch(postCtx, res.choice)
+	}
+	// Fast path (3.2): a confident thanks/bye IS the whole reply. The
+	// clip loads BEFORE claiming, and ToolBusy is passed INTO claim so
+	// the busy check and the claim take the same lock — a tool cannot
+	// start between them. Playback runs on playCtx, so the claim's
+	// cancelDecide cannot cut the clip.
+	if cfg.AckFastPath && (res.choice == "thanks" || res.choice == "bye") &&
+		ackFastConfident(cfg, res) {
+		pcm, err := loadAckPCM(cfg, res.choice) // load BEFORE claiming
+		if err == nil && len(pcm) > 0 &&
+			gate.claim(claimClip, res.choice == "bye", s.hooks.ToolBusy) {
+			defer gate.finishClip()
+			cancelDecide()
+			if err := s.playPCM(playCtx, pcm); err != nil && playCtx.Err() == nil {
+				logf("turn: fast clip: %v", err)
+			}
+			return
+		}
+	}
+	// Side-talk skip (3.4): the utterance was addressed to someone else.
+	// Claim, cancel the tool model so it must not hear it, and play
+	// nothing. ToolBusy is consulted inside claim, under the gate's
+	// mutex, so a skip never discards a call that already started.
+	if cfg.AckSideTalk && acksSkip(res) {
+		if gate.claim(claimSkip, false, s.hooks.ToolBusy) {
+			cancelDecide() // the tool model must not hear it
+			return
+		}
 	}
 	label := ackClipLabel(decisionModel(cfg), res.choice, res.tie)
 	if label == "" || s.endReq.Load() {
@@ -478,7 +638,7 @@ func (s *session) runAck(ctx context.Context, cfg Config, wav []byte, gate *ackG
 		return
 	}
 	defer gate.finishClip()
-	if err := s.playPCM(ctx, pcm); err != nil && ctx.Err() == nil {
+	if err := s.playPCM(playCtx, pcm); err != nil && playCtx.Err() == nil {
 		logf("turn: ack clip: %v", err)
 	}
 }

@@ -333,6 +333,7 @@ func main() {
 			Decide:    rt,
 			Prefetch:  rt.Prefetch,
 			TurnBegin: rt.TurnBegin,
+			ToolBusy:  rt.ToolBusy,
 			Follow: turn.FollowCfg{
 				Enabled:  true,
 				Timeout:  f.FollowTimeout(),

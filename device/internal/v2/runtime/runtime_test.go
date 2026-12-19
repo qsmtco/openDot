@@ -3452,3 +3452,101 @@ func TestPrefetchDiscardPrefetchGenCheck(t *testing.T) {
 		t.Fatal("turn N channel not closed by TurnBegin")
 	}
 }
+
+// --- Claim machinery (3.2): toolBusy and the Decide cancel ---
+
+func TestToolBusyFalseBeforeFirstToolTrueAfter(t *testing.T) {
+	// ToolBusy is false before the first tool call and true after it;
+	// TurnBegin clears it again (3.2). A no-call turn stays false:
+	// speakCalls sets the flag inside the loop, before each exec only.
+	rt, cfg, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		return []dav.Event{{Title: "Lunch"}}, nil
+	})
+	if rt.ToolBusy() {
+		t.Fatal("toolBusy true before any tool ran")
+	}
+	rt.speakCalls(context.Background(), cfg, nil, nil)
+	if rt.ToolBusy() {
+		t.Fatal("toolBusy true after a turn that ran no call")
+	}
+	rt.speakCalls(context.Background(), cfg, []llm.Call{{Name: "list_events", Args: `{}`}}, nil)
+	if !rt.ToolBusy() {
+		t.Fatal("toolBusy false after a tool ran")
+	}
+	rt.TurnBegin()
+	if rt.ToolBusy() {
+		t.Fatal("TurnBegin did not clear toolBusy")
+	}
+}
+
+func TestDecideRunsNoToolAfterCancel(t *testing.T) {
+	// A context cancelled before speakCalls starts no tool call at all
+	// (the speakCalls loop-top break, 3.2), and a claim landing between
+	// Hear and the first exec runs no call either.
+	rt, cfg, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		t.Fatal("a tool ran on a cancelled ctx")
+		return nil, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancelled before the first call starts
+	say, _ := rt.speakCalls(ctx, cfg, []llm.Call{{Name: "list_events", Args: `{}`}}, nil)
+	if say != "" {
+		t.Fatalf("speakCalls on a cancelled ctx returned %q, want no call run", say)
+	}
+	if rt.ToolBusy() {
+		t.Fatal("toolBusy set by a call that never started")
+	}
+}
+
+func TestDecideNormalisesACancel(t *testing.T) {
+	// A cancel during Hear returns context.Canceled, not llm's flattened
+	// "llm: ..."; a real failure with a live ctx keeps llm's message (3.2).
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-cancel-token"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done(): // the client cancelled
+		case <-release: // test over: let Close() finish
+		}
+	}))
+	defer blockSrv.Close()
+	defer close(release)
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		LLM: func(opendotcfg.File) *llm.Client {
+			return &llm.Client{Endpoint: blockSrv.URL, Token: cfg.Token, HTTP: blockSrv.Client()}
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	_, err := rt.Decide(ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during Hear: err = %v, want context.Canceled (normalised)", err)
+	}
+	// A real failure with a live ctx keeps llm's own message.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"nope"}`)
+	}))
+	defer failSrv.Close()
+	rt.LLM = func(opendotcfg.File) *llm.Client {
+		return &llm.Client{Endpoint: failSrv.URL, Token: cfg.Token, HTTP: failSrv.Client()}
+	}
+	_, err = rt.Decide(context.Background(), nil)
+	if err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("real failure: err = %v, want llm's own message, not a cancel", err)
+	}
+	if !strings.Contains(err.Error(), "llm:") {
+		t.Fatalf("real failure lost llm's message: %v", err)
+	}
+}
