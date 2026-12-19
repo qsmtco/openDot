@@ -2375,6 +2375,11 @@ func prefetchRuntime(t *testing.T, events func(ctx context.Context, start, end t
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := opendotcfg.Defaults()
+	// Prefetch skips the calendar read unless CalReady() (§8, audit #8);
+	// these tests exercise the configured path, so set the CalDAV fields.
+	cfg.V2.CalAccount = "a@b.example"
+	cfg.V2.CalPassword = "pw"
+	cfg.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -2421,7 +2426,7 @@ func TestPrefetchServesListRemindersAndTodayCalendar(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	ev := waitPrefetch(t, rt, ekey)
 	before := calls
 	outEv, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_events", Args: `{}`})
@@ -2445,6 +2450,9 @@ func TestPrefetchKeyMatchesTheWindowItRead(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	cfg := opendotcfg.Defaults()
 	cfg.V2.Timezone = "Europe/Berlin"
+	cfg.V2.CalAccount = "a@b.example"
+	cfg.V2.CalPassword = "pw"
+	cfg.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -2465,12 +2473,12 @@ func TestPrefetchKeyMatchesTheWindowItRead(t *testing.T) {
 	rt.Prefetch(context.Background(), "lookup")
 	day1 := time.Date(2026, 12, 17, 0, 0, 0, 0, loc)
 	day2 := day1.Add(24 * time.Hour)
-	key := "list_events|" + day1.Format(time.RFC3339) + "|" + day2.Format(time.RFC3339)
+	key := "list_events|" + day1.UTC().Format(time.RFC3339) + "|" + day2.UTC().Format(time.RFC3339)
 	waitPrefetch(t, rt, key)
 	if !gotStart.Equal(day1) || !gotEnd.Equal(day2) {
 		t.Fatalf("read window %s..%s, key names %s..%s", gotStart.Format(time.RFC3339), gotEnd.Format(time.RFC3339), day1.Format(time.RFC3339), day2.Format(time.RFC3339))
 	}
-	if gotStart.Format(time.RFC3339) != day1.Format(time.RFC3339) || gotEnd.Format(time.RFC3339) != day2.Format(time.RFC3339) {
+	if gotStart.UTC().Format(time.RFC3339) != day1.UTC().Format(time.RFC3339) || gotEnd.UTC().Format(time.RFC3339) != day2.UTC().Format(time.RFC3339) {
 		t.Fatalf("read strings %s|%s not byte-identical to key", gotStart.Format(time.RFC3339), gotEnd.Format(time.RFC3339))
 	}
 }
@@ -2479,6 +2487,9 @@ func TestPrefetchDropsErrorsAndTurnBeginClears(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := opendotcfg.Defaults()
+	cfg.V2.CalAccount = "a@b.example"
+	cfg.V2.CalPassword = "pw"
+	cfg.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -2500,7 +2511,7 @@ func TestPrefetchDropsErrorsAndTurnBeginClears(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	rt.mu.Lock()
 	if _, ok := rt.prefetch[ekey]; ok {
 		t.Fatal("error outcome cached at the real key")
@@ -2533,6 +2544,50 @@ func TestPrefetchDropsErrorsAndTurnBeginClears(t *testing.T) {
 	}
 }
 
+// §8: calendar not configured → Prefetch skips that read. rt.Events is set
+// (as wireTools always sets it), but the config has no CalDAV fields, so no
+// calendar read may happen and nothing is stored for it; the reminder read
+// is unaffected (audit #8).
+func TestPrefetchSkipsCalendarWhenCalDAVNotConfigured(t *testing.T) {
+	calls := 0
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults() // no CalDAV fields: CalReady() is false
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	book := &remind.Book{Path: filepath.Join(dir, "reminders.json")}
+	at := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	if _, err := book.Add("water the plants", at, 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		Remind:     book,
+		Events: func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+			calls++
+			return []dav.Event{{Title: "Lunch"}}, nil
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	// Reminders still prefetch (rt.Remind != nil is their configured check);
+	// wait for it so the calendar goroutine would have had its chance too.
+	waitPrefetch(t, rt, "list_reminders")
+	rt.mu.Lock()
+	if calls != 0 {
+		rt.mu.Unlock()
+		t.Fatalf("Events called %d times with no CalDAV config, want 0", calls)
+	}
+	for key := range rt.prefetch {
+		if strings.HasPrefix(key, "list_events|") {
+			rt.mu.Unlock()
+			t.Fatalf("calendar outcome stored under %q with no CalDAV config", key)
+		}
+	}
+	rt.mu.Unlock()
+}
+
 func TestPrefetchHitsWithANonLocalZone(t *testing.T) {
 	// No t.Parallel(): time.Local is a package-level var.
 	oldLocal := time.Local
@@ -2542,6 +2597,9 @@ func TestPrefetchHitsWithANonLocalZone(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config.json")
 	f := opendotcfg.Defaults()
 	f.V2.Timezone = "Europe/Berlin"
+	f.V2.CalAccount = "a@b.example"
+	f.V2.CalPassword = "pw"
+	f.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, f); err != nil {
 		t.Fatal(err)
 	}
@@ -2560,7 +2618,7 @@ func TestPrefetchHitsWithANonLocalZone(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, e, _ := rangeOrToday(rt.now(), berlin, "", "")
-	key := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	key := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	want := waitPrefetch(t, rt, key)
 	before := calls
 	out, err := rt.exec(context.Background(), opendotcfg.Read(cfgPath), llm.Call{Name: "list_events", Args: `{}`})
@@ -2681,7 +2739,7 @@ func TestPrefetchInvalidatedBySameTurnWrite(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(rt3.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	gen3 := rt3.prefetchGen()
 	rt3.mu.Lock()
 	rt3.prefetch = map[string]prefOutcome{ekey: {out: outcome{text: "Nothing on then.", exact: "Nothing on then.", log: "none", ok: true}, gen: gen3}}
@@ -2711,6 +2769,9 @@ func TestPrefetchNoSecondReadWhileInflight(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := opendotcfg.Defaults()
+	cfg.V2.CalAccount = "a@b.example"
+	cfg.V2.CalPassword = "pw"
+	cfg.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -2770,6 +2831,9 @@ func TestPrefetchInflightDiscardedAfterWrite(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := opendotcfg.Defaults()
+	cfg.V2.CalAccount = "a@b.example"
+	cfg.V2.CalPassword = "pw"
+	cfg.V2.CalURL = "https://cal.example"
 	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -2799,7 +2863,7 @@ func TestPrefetchInflightDiscardedAfterWrite(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	rt.mu.Lock()
 	rec, inflight := rt.prefDone[ekey]
 	doneCh := rec.ch
@@ -2925,7 +2989,7 @@ func TestPrefetchPanicRecover(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(evRt.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		evRt.mu.Lock()
@@ -3008,7 +3072,7 @@ func TestPrefetchDeleteEventInvalidates(t *testing.T) {
 		loc = time.Local
 	}
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ekey := "list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)
 	genS := rt.prefetchGen()
 	rt.mu.Lock()
 	rt.prefetch = map[string]prefOutcome{ekey: {out: outcome{text: "Stale", log: "list", ok: true}, gen: genS}}

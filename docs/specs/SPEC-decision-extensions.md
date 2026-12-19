@@ -1,6 +1,6 @@
 # SPEC: Decision-model extensions — faster turns from the audio decision model
 
-Date: 2026-12-17. Author: Supervisor. Status: Draft for implementation (rev 16).
+Date: 2026-12-17. Author: Supervisor. Status: Draft for implementation (rev 17).
 Depends on: SPEC-ack-clips.md (shipped, commits 9289943 and 5f91b82),
 SPEC-memory-speech.md §3.3 (end-session rule).
 Target branch: `feature/decision-extensions` from `main`.
@@ -570,7 +570,7 @@ func (rt *Runtime) Prefetch(ctx context.Context, label string) {
 	// D+1's events under the day D key. The RFC3339 strings are passed to
 	// listEvents, which parses them back to the same instants.
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
-	start, end := s.Format(time.RFC3339), e.Format(time.RFC3339)
+	start, end := s.UTC().Format(time.RFC3339), e.UTC().Format(time.RFC3339)
 	eKey := "list_events|" + start + "|" + end
 	gen := rt.prefetchGen()
 	if rt.Remind != nil {
@@ -740,13 +740,18 @@ stops it), when `cfg.AckPrefetch` and `res.choice == "lookup"` — not on `task`
 where a list call is unlikely and the extra calendar traffic is wasted.
 
 The prefetch map is `rt.prefetch` (3.2), keyed `"list_reminders"` or
-`"list_events|<start RFC3339>|<end RFC3339>"`.
+`"list_events|<start RFC3339 UTC>|<end RFC3339 UTC>"` — both ends formatted
+with `.UTC()` so the key names INSTANTS, not spellings (rev 17): the same
+instant written with a different zone offset must produce the same key.
 
 - `Prefetch` takes no `cfg` in its hook signature
   (`func(ctx context.Context, label string)`), so it reads the configuration
   itself with `cfg := rt.cfg()` (runtime.go:73-78). It runs each read **only
   when its client is configured** (`rt.Remind != nil` for reminders,
-  `rt.Events != nil` for the calendar) and in its own goroutine on `ctx`. It
+  `rt.Events != nil && cfg.CalReady()` for the calendar — `rt.Events` is
+  wired unconditionally in production, so `CalReady()` is the configured
+  check, rev 17; `CalAccount`/`CalPassword`/`CalURL` all non-empty) and in its
+  own goroutine on `ctx`. It
   stores an outcome only when `ok` is true, and the `ctx.Err() == nil` check
   is made **inside the same `rt.mu` critical section as the store** — the
   `storePrefetch` helper whose body is given in 3.2. A check before the lock
@@ -904,7 +909,7 @@ The prefetch map is `rt.prefetch` (3.2), keyed `"list_reminders"` or
   location `Prefetch` used** — and computes `s, e` with
   `rangeOrToday(rt.now(), loc, start, end)` — **the call's own arguments**,
   exactly as `listEvents` does (runtime.go:1250) — **before** the cache check,
-  builds the key `"list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)`,
+  builds the key `"list_events|" + s.UTC().Format(time.RFC3339) + "|" + e.UTC().Format(time.RFC3339)`,
   and checks `takePrefetch(key)`. `takePrefetch` deletes the entry so a second
   call cannot reuse it. An explicit-range call therefore computes a key that is
   not the prefetch's today-key and misses the cache — the §8 row. Both fall
@@ -1231,6 +1236,15 @@ f.V2.Timezone = "Europe/Berlin" // UTC+1 in December
   reminder + a stored `list_reminders` snapshot naming it → `fireReminders`
   → `exec list_reminders` must not speak it. Deleting the `invalidatePrefetch`
   after `Cancel` in `fireReminders` must fail this test.
+- `TestPrefetchSkipsCalendarWhenCalDAVNotConfigured` (rev 17) — `rt.Events` set
+  and counting calls, config bare `Defaults()` (no CalDAV): `calls == 0`, no
+  `list_events|` key stored, and `list_reminders` still prefetches. Fails if
+  the `cfg.CalReady()` guard is removed.
+- UTC key (rev 17) — the prefetch key is UTC-normalised: the same instant
+  written with a different offset yields the same key, so an explicit
+  today-range spelled in UTC hits. In the tree this is covered by the
+  hand-built `.UTC()` keys in the existing prefetch tests; deleting the
+  `.UTC()` from EITHER site (Prefetch or exec) fails them.
 - Turn-side hook tests (rev 14) — the phase-3 hooks have **zero** turn-side
   coverage today (`grep "Prefetch\|TurnBegin" internal/turn/*_test.go` is
   empty). In `device/internal/turn/ack_test.go`:
@@ -1343,8 +1357,9 @@ it lands last and only after 1–4 are green.
 | the device has the bake identity | `EnsureLabels` still writes `memory`/`confirm`/`thanks`/`bye` |
 | the device has a **non-bake** identity (custom voice) | `removeAck` runs; the four label clips and `labels.json` survive, because `removeAck` never touches them |
 | `AckSideTalk` on with a model not on `decisionModelWorks` | no POST, one log line names the inert switch, no skip |
-| calendar or reminders not configured | `Prefetch` skips that read; the tool call reports the existing error |
+| calendar or reminders not configured | `Prefetch` skips that read; the tool call reports the existing error. The calendar check is `cfg.CalReady()` (rev 17) — `rt.Events` is wired unconditionally |
 | `list_events` with an explicit non-today range | cache miss; the normal call runs |
+| an explicit TODAY range spelled in UTC (rev 17) | the prefetch key is UTC-normalised, so the same instant in any offset is the same key and hits |
 | `list_events` prefetched before local midnight and executed after | cache miss (the key embeds the date); the normal call runs — accepted, one turn per day at worst |
 | a same-turn write before the list (rev 14) | the write invalidates the prefetch cache, so the list re-reads and the write's confirmation is spoken, not the stale `"No reminders."` |
 | the prefetch is still in flight when `exec` runs (rev 14) | `exec` does not start a second read: it waits for the in-flight one (bounded by `ctx`) and consumes its outcome; only when that read stored nothing does `exec` read once itself — never two overlapping reads |
