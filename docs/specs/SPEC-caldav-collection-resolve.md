@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-19
 **Author:** Supervisor
-**Status:** Draft — for implementation (rev 4, audit rounds 1-3 folded in)
+**Status:** Draft — for implementation (rev 5, audit rounds 1-4 folded in)
 **Depends on:** `docs/spec-icloud-contacts.md` (CardDAV resolve, shipped)
 **Target branch:** main
 
@@ -364,7 +364,16 @@ the resolve in `dav`; leave `v2wire.calClient` to `go vet`.
 | R-2 | VTODO-only (Reminders) collections are not chosen | `…::TestCalendarCollectionSkipsVTodoOnly` | drop the VEVENT component filter | 2026-12-19 |
 | R-3 | `calCalendar` selects by displayname | `…::TestCalendarCollectionByName` | ignore `want` | 2026-12-19 |
 | R-4 | a path in calURL skips probing | `…::TestCalendarCollectionPassthrough` | remove the path early-return | 2026-12-19 |
-| R-5 | a 401 on resolve is ErrAuth, and a failed resolve stores no memo entry | `…::TestCalendarResolve401NoMemo` | store the memo before the error check (memo written on failure) | 2026-12-19 |
+| R-5 | a 401 on resolve is ErrAuth, and a failed resolve stores no memo entry | `…::TestCalendarResolve401NoMemo` | (a) store the memo before the error check **and** (b) drop the ErrAuth `Delete` | 2026-12-19 |
+
+**Why R-5's mutation needs both parts.** With only (a), the 401 path still
+hits the block's own `Delete` (it IS `ErrAuth`), so the memo ends empty and
+the mutant survives. Adding (b) leaves the stored `""` behind, the assertion
+fails, and the (otherwise inert) `Delete` gets a purpose. Alternative: keep
+mutation (a) alone and fixture the failure as a **403** in the node — the
+`Delete` does not fire there and the stale `""` is observable (and it pins
+the silent `resolved == ""` path). Pick one; do not use (a) alone with a 401
+fixture.
 
 **Note on R-1:** `device/cmd` is NOT host-testable — `internal/bindings/mic`
 is `//go:build server` only, so `package main` does not compile on the host
