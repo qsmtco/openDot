@@ -612,6 +612,239 @@ func TestResolvePaddedPrincipalHref(t *testing.T) {
 	}
 }
 
+// calServer serves the CalDAV resolve chain (SPEC-caldav-collection-resolve):
+// PROPFIND / depth 0 -> principal; PROPFIND principal -> calendar-home-set
+// (absolute href); PROPFIND home depth 1 -> homeXML (the caller supplies the
+// collection listing). REPORT -> 207 with event data on any path containing
+// "/calendars/", 403 elsewhere (the bare host, as iCloud does).
+func calServer(t *testing.T, rootHits *atomic.Int32, homeXML func(srvURL string) string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "resolve@ex.com" || pass != testPassword {
+			http.Error(w, "nope "+testPassword, 401)
+			return
+		}
+		home := srv.URL + "/9999/calendars/"
+		switch {
+		case r.Method == "PROPFIND" && r.URL.Path == "/" && r.Header.Get("Depth") == "0":
+			rootHits.Add(1)
+			io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:"><response><href>/</href><propstat><prop><current-user-principal><href>/9999/principal/</href></current-user-principal></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`)
+		case r.Method == "PROPFIND" && r.URL.Path == "/9999/principal/" && r.Header.Get("Depth") == "0":
+			io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:"><response><href>/9999/principal/</href><propstat><prop><calendar-home-set xmlns="urn:ietf:params:xml:ns:caldav"><href xmlns="DAV:">`+home+`</href></calendar-home-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`)
+		case r.Method == "PROPFIND" && r.URL.Path == "/9999/calendars/" && r.Header.Get("Depth") == "1":
+			io.WriteString(w, homeXML(srv.URL))
+		case r.Method == "REPORT" && strings.Contains(r.URL.Path, "/calendars/"):
+			io.WriteString(w, "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:lunch-1\r\nSUMMARY:Lunch\r\nDTSTART:20261220T120000Z\r\nDTEND:20261220T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+		case r.Method == "REPORT":
+			w.WriteHeader(403)
+			io.WriteString(w, "forbidden")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return srv
+}
+
+// calResponse renders one <response> for the home listing: href, displayname,
+// resourcetype locals, and supported-calendar-component-set comps.
+func calResponse(href, name string, rts, comps []string) string {
+	var rt strings.Builder
+	for _, x := range rts {
+		rt.WriteString("<" + x + "/>")
+	}
+	var cs strings.Builder
+	for _, x := range comps {
+		cs.WriteString("<comp name='" + x + "'/>")
+	}
+	return `<response><href>` + href + `</href><propstat><prop><resourcetype>` + rt.String() +
+		`</resourcetype><displayname>` + name + `</displayname><supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav">` +
+		cs.String() + `</supported-calendar-component-set></prop><status>HTTP/1.1 200 OK</status></propstat></response>`
+}
+
+// R-1: a bare calURL resolves to a calendar collection that REPORTs 207.
+func TestCalendarCollectionPicksVeventCalendar(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := calServer(t, &rootHits, func(srvURL string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:">` +
+			calResponse("/9999/calendars/", "", []string{"collection"}, []string{"VEVENT", "VTODO", "VFREEBUSY"}) +
+			calResponse("/9999/calendars/home/", "Home", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			calResponse("/9999/calendars/work/", "Work", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			`</multistatus>`
+	})
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	got, err := c.CalendarCollection(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := srv.URL + "/9999/calendars/home/"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	// The resolved client REPORTs on the collection (207) and lists the event.
+	clone := *c
+	clone.Base = got
+	events, err := clone.ListEvents(context.Background(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
+	if err != nil || len(events) != 1 || events[0].Title != "Lunch" {
+		t.Fatalf("ListEvents on resolved: %v %v", events, err)
+	}
+	// The unresolved client (REPORT on /) 403s — the failure this fixes.
+	if _, err := c.ListEvents(context.Background(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)); err == nil || errors.Is(err, ErrAuth) {
+		t.Fatalf("REPORT on / must be a non-auth error, got %v", err)
+	}
+	// Memo: a second resolve does not re-probe.
+	got2, err := c.CalendarCollection(context.Background(), "")
+	if err != nil || got2 != got {
+		t.Fatalf("memo: %q %v", got2, err)
+	}
+	if rootHits.Load() != 1 {
+		t.Fatalf("root hits = %d, want 1 (memo)", rootHits.Load())
+	}
+}
+
+// R-2: a VTODO-only calendar listed FIRST is skipped (components filter), as
+// are the schedule inbox/outbox (no <calendar> resourcetype).
+func TestCalendarCollectionSkipsVTodoOnly(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := calServer(t, &rootHits, func(srvURL string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:">` +
+			calResponse("/9999/calendars/reminders/", "Reminders", []string{"collection", "calendar"}, []string{"VTODO"}) +
+			calResponse("/9999/calendars/inbox/", "Inbox", []string{"schedule-inbox"}, []string{"VEVENT"}) +
+			calResponse("/9999/calendars/home/", "Home", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			`</multistatus>`
+	})
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	got, err := c.CalendarCollection(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := srv.URL + "/9999/calendars/home/"; got != want {
+		t.Fatalf("got %q want %q (VTODO-only/inbox must be skipped)", got, want)
+	}
+}
+
+// R-3: want selects by exact displayname; an unknown name errors.
+func TestCalendarCollectionByName(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := calServer(t, &rootHits, func(srvURL string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:">` +
+			calResponse("/9999/calendars/home/", "Home", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			calResponse("/9999/calendars/work/", "Work", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			`</multistatus>`
+	})
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	got, err := c.CalendarCollection(context.Background(), "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := srv.URL + "/9999/calendars/work/"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	// Unknown name: exact error, no memo entry under that key.
+	if _, err := c.CalendarCollection(context.Background(), "Nope"); err == nil || err.Error() != "dav: no calendar named Nope" {
+		t.Fatalf("unknown name: %v", err)
+	}
+	if _, ok := resolveMemo.Load(calResolveKey(c.Base, c.User, "Nope")); ok {
+		t.Fatal("failed named resolve must not memoise")
+	}
+}
+
+// R-4: a calURL with a path is used as-is, no probes.
+func TestCalendarCollectionPassthrough(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := calServer(t, &rootHits, func(srvURL string) string { return "" })
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/9999/calendars/home/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	got, err := c.CalendarCollection(context.Background(), "")
+	if err != nil || got != c.Base {
+		t.Fatalf("passthrough: %q %v", got, err)
+	}
+	if rootHits.Load() != 0 {
+		t.Fatalf("root hits = %d, want 0 (no probes)", rootHits.Load())
+	}
+}
+
+// R-5: a 401 on resolve is ErrAuth and stores no memo entry; the next call
+// probes again.
+func TestCalendarResolve401NoMemo(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rootHits.Add(1)
+		http.Error(w, "nope", 401)
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	if _, err := c.CalendarCollection(context.Background(), ""); !errors.Is(err, ErrAuth) {
+		t.Fatalf("want ErrAuth, got %v", err)
+	}
+	if _, ok := resolveMemo.Load(calResolveKey(c.Base, c.User, "")); ok {
+		t.Fatal("failed resolve must not store a memo entry")
+	}
+	// Next call probes again (no memoised failure to short-circuit it).
+	if _, err := c.CalendarCollection(context.Background(), ""); !errors.Is(err, ErrAuth) {
+		t.Fatalf("second: want ErrAuth, got %v", err)
+	}
+	if rootHits.Load() != 2 {
+		t.Fatalf("root hits = %d, want 2 (re-probe)", rootHits.Load())
+	}
+}
+
+// A 403 on PROPFIND is an ordinary error, not ErrAuth (spec §8).
+func TestCalendarResolve403NotAuth(t *testing.T) {
+	resetResolveMemo()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	if _, err := c.CalendarCollection(context.Background(), ""); err == nil || errors.Is(err, ErrAuth) {
+		t.Fatalf("403 must not be ErrAuth, got %v", err)
+	}
+}
+
+// InvalidateCalendarResolve drops calendar memo entries (any want) but
+// leaves the bare CardDAV key untouched.
+func TestInvalidateCalendarResolveReprobes(t *testing.T) {
+	resetResolveMemo()
+	var rootHits atomic.Int32
+	srv := calServer(t, &rootHits, func(srvURL string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:">` +
+			calResponse("/9999/calendars/home/", "Home", []string{"collection", "calendar"}, []string{"VEVENT"}) +
+			`</multistatus>`
+	})
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/", User: "resolve@ex.com", Password: testPassword, HTTP: srv.Client()}
+	if _, err := c.CalendarCollection(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CalendarCollection(context.Background(), "Home"); err != nil {
+		t.Fatal(err)
+	}
+	if rootHits.Load() != 2 {
+		t.Fatalf("hits = %d, want 2 (one per want key)", rootHits.Load())
+	}
+	// Seed a CardDAV entry under the bare key; invalidation must not touch it.
+	resolveMemo.Store(resolveKey(c.Base, c.User), "carddav-marker")
+	InvalidateCalendarResolve(c.Base, c.User)
+	if v, ok := resolveMemo.Load(resolveKey(c.Base, c.User)); !ok || v.(string) != "carddav-marker" {
+		t.Fatal("InvalidateCalendarResolve touched the CardDAV key")
+	}
+	if _, err := c.CalendarCollection(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if rootHits.Load() != 3 {
+		t.Fatalf("hits after invalidate = %d, want 3 (re-probe)", rootHits.Load())
+	}
+}
+
 func TestSearchWithCache500BodyNotClassified(t *testing.T) {
 	resetResolveMemo()
 	cachePath := filepath.Join(t.TempDir(), "contacts-cache.json")

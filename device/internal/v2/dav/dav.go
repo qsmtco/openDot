@@ -396,6 +396,164 @@ func (c *Client) ResolveCollection(ctx context.Context) (string, error) {
 	return resolved, nil
 }
 
+// calResolveKey is the memo key for a CalDAV resolve: the CardDAV key plus
+// "|cal|" and the wanted displayname, so the two never collide and a
+// different wanted calendar resolves separately (spec §2.1 pinned key).
+func calResolveKey(base, user, want string) string {
+	return resolveKey(base, user) + "|cal|" + want
+}
+
+// InvalidateCalendarResolve drops every memoised calendar collection for
+// base+user (any wanted displayname). The prefix ends in "|cal|", so the
+// bare CardDAV key never matches.
+func InvalidateCalendarResolve(base, user string) {
+	prefix := resolveKey(base, user) + "|cal|"
+	resolveMemo.Range(func(k, _ any) bool {
+		if s, ok := k.(string); ok && strings.HasPrefix(s, prefix) {
+			resolveMemo.Delete(k)
+		}
+		return true
+	})
+}
+
+// CalendarCollection resolves the CalDAV calendar collection for c, using
+// the configured displayname (want) when non-empty. It returns c.Base
+// unchanged when c.Base already names a collection (a non-empty path other
+// than "/"), and memoises the result under calResolveKey(c.Base, c.User,
+// want) — the CONFIGURED base and user, before c.Base is replaced.
+func (c *Client) CalendarCollection(ctx context.Context, want string) (string, error) {
+	if err := c.ready(); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(c.Base)
+	if err != nil {
+		return "", err
+	}
+	if u.Path != "" && u.Path != "/" {
+		return c.Base, nil
+	}
+	key := calResolveKey(c.Base, c.User, want)
+	if v, ok := resolveMemo.Load(key); ok {
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+	}
+	resolved, err := c.calendarChain(ctx, u, want)
+	if err != nil {
+		if errors.Is(err, ErrAuth) {
+			resolveMemo.Delete(key)
+		}
+		return "", err
+	}
+	resolveMemo.Store(key, resolved)
+	return resolved, nil
+}
+
+// calendarChain is the CalDAV twin of resolveChain: root PROPFIND ->
+// current-user-principal -> calendar-home-set -> PROPFIND home depth 1 ->
+// pick the calendar collection (spec §2.1 steps 4-7).
+func (c *Client) calendarChain(ctx context.Context, u *url.URL, want string) (string, error) {
+	origin := u.Scheme + "://" + u.Host
+	// Step A principal.
+	raw, err := c.propfind(ctx, origin+"/", propfind, "0")
+	if err != nil {
+		return "", err
+	}
+	var principalDoc struct {
+		HREFs []string `xml:"response>propstat>prop>current-user-principal>href"`
+	}
+	if err := xml.Unmarshal(raw, &principalDoc); err != nil {
+		return "", err
+	}
+	principalHref := ""
+	for _, h := range principalDoc.HREFs {
+		if t := strings.TrimSpace(h); t != "" {
+			principalHref = t
+			break
+		}
+	}
+	if principalHref == "" {
+		return "", errors.New("dav: no current-user-principal")
+	}
+	principalURL := absolute(origin, strings.TrimSpace(principalHref))
+	// Step B home-set.
+	homeBody := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>`
+	raw, err = c.propfind(ctx, principalURL, homeBody, "0")
+	if err != nil {
+		return "", err
+	}
+	var homeSetDoc struct {
+		HREFs []string `xml:"response>propstat>prop>calendar-home-set>href"`
+	}
+	if err := xml.Unmarshal(raw, &homeSetDoc); err != nil {
+		return "", err
+	}
+	homeHref := ""
+	for _, h := range homeSetDoc.HREFs {
+		if t := strings.TrimSpace(h); t != "" {
+			homeHref = t
+			break
+		}
+	}
+	if homeHref == "" {
+		return "", errors.New("dav: no calendar-home-set")
+	}
+	homeSetURL := absolute(principalURL, strings.TrimSpace(homeHref))
+	// Step C collections, with supported-calendar-component-set.
+	collBody := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/></d:prop></d:propfind>`
+	raw, err = c.propfind(ctx, homeSetURL, collBody, "1")
+	if err != nil {
+		return "", err
+	}
+	var collDoc collectionDoc
+	if err := xml.Unmarshal(raw, &collDoc); err != nil {
+		return "", err
+	}
+	// Pick: resourcetype contains "calendar" AND components contain
+	// "VEVENT". The schedule inbox/outbox/notification carry no <calendar>
+	// resourcetype; a VTODO-only calendar (Reminders) carries no VEVENT.
+	has := func(xs []string, name string) bool {
+		for _, x := range xs {
+			if x == name {
+				return true
+			}
+		}
+		return false
+	}
+	var first string
+	sawVevent := false
+	for _, r := range collDoc.Responses {
+		href := strings.TrimSpace(r.HREF)
+		if href == "" {
+			continue
+		}
+		if absolute(homeSetURL, href) == homeSetURL {
+			continue
+		}
+		if !has(r.ResourceTypes, "calendar") || !has(r.Components, "VEVENT") {
+			continue
+		}
+		resolved := absolute(homeSetURL, href)
+		if want != "" {
+			if r.DisplayName == want {
+				return resolved, nil
+			}
+			continue
+		}
+		if !sawVevent {
+			first = resolved
+			sawVevent = true
+		}
+	}
+	if want != "" {
+		return "", errors.New("dav: no calendar named " + want)
+	}
+	if sawVevent {
+		return first, nil
+	}
+	return "", errors.New("dav: no calendar collection")
+}
+
 func (c *Client) resolveChain(ctx context.Context, u *url.URL) (string, error) {
 	origin := u.Scheme + "://" + u.Host
 	// Step A principal.
@@ -473,11 +631,14 @@ func (c *Client) resolveChain(ctx context.Context, u *url.URL) (string, error) {
 // collectionDoc: the '*' wildcard child match is unproven in Go's
 // encoding/xml for nested slice fields, so ResourceTypes uses a custom
 // UnmarshalXML collecting resourcetype child local names (spec §2.2 fallback).
+// Components carries the supported-calendar-component-set names (CalDAV
+// resolve, SPEC-caldav-collection-resolve §2.1 step 6).
 type collectionDoc struct {
 	Responses []struct {
 		HREF          string
 		ResourceTypes []string
 		DisplayName   string
+		Components    []string
 	} `xml:"response"`
 }
 
@@ -495,7 +656,7 @@ func (d *collectionDoc) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) e
 				}
 				continue
 			}
-			href, rts, dn, err := decodeResponse(dec)
+			href, rts, dn, comps, err := decodeResponse(dec)
 			if err != nil {
 				return err
 			}
@@ -503,7 +664,8 @@ func (d *collectionDoc) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) e
 				HREF          string
 				ResourceTypes []string
 				DisplayName   string
-			}{HREF: href, ResourceTypes: rts, DisplayName: dn})
+				Components    []string
+			}{HREF: href, ResourceTypes: rts, DisplayName: dn, Components: comps})
 		case xml.EndElement:
 			if t.Name.Local == start.Name.Local {
 				return nil
@@ -512,18 +674,18 @@ func (d *collectionDoc) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) e
 	}
 }
 
-func decodeResponse(dec *xml.Decoder) (string, []string, string, error) {
+func decodeResponse(dec *xml.Decoder) (string, []string, string, []string, error) {
 	var href, dn string
-	var rts []string
+	var rts, comps []string
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return href, rts, dn, err
+			return href, rts, dn, comps, err
 		}
 		el, ok := tok.(xml.StartElement)
 		if !ok {
 			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "response" {
-				return href, rts, dn, nil
+				return href, rts, dn, comps, nil
 			}
 			continue
 		}
@@ -531,70 +693,72 @@ func decodeResponse(dec *xml.Decoder) (string, []string, string, error) {
 		case "href":
 			var v string
 			if err := dec.DecodeElement(&v, &el); err != nil {
-				return href, rts, dn, err
+				return href, rts, dn, comps, err
 			}
 			href = v
 		case "propstat":
-			r2, d2, err := decodePropstat(dec)
+			r2, d2, c2, err := decodePropstat(dec)
 			if err != nil {
-				return href, rts, dn, err
+				return href, rts, dn, comps, err
 			}
 			rts = append(rts, r2...)
+			comps = append(comps, c2...)
 			if d2 != "" {
 				dn = d2
 			}
 		default:
 			if err := dec.Skip(); err != nil {
-				return href, rts, dn, err
+				return href, rts, dn, comps, err
 			}
 		}
 	}
 }
 
-func decodePropstat(dec *xml.Decoder) ([]string, string, error) {
-	var rts []string
+func decodePropstat(dec *xml.Decoder) ([]string, string, []string, error) {
+	var rts, comps []string
 	var dn string
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return rts, dn, err
+			return rts, dn, comps, err
 		}
 		el, ok := tok.(xml.StartElement)
 		if !ok {
 			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "propstat" {
-				return rts, dn, nil
+				return rts, dn, comps, nil
 			}
 			continue
 		}
 		if el.Name.Local != "prop" {
 			if err := dec.Skip(); err != nil {
-				return rts, dn, err
+				return rts, dn, comps, err
 			}
 			continue
 		}
-		r2, d2, err := decodeProp(dec)
+		r2, d2, c2, err := decodeProp(dec)
 		if err != nil {
-			return rts, dn, err
+			return rts, dn, comps, err
 		}
 		rts = append(rts, r2...)
+		comps = append(comps, c2...)
 		if d2 != "" {
 			dn = d2
 		}
 	}
 }
 
-func decodeProp(dec *xml.Decoder) ([]string, string, error) {
-	var rts []string
+func decodeProp(dec *xml.Decoder) ([]string, string, []string, error) {
+	var rts, comps []string
 	var dn string
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return rts, dn, err
+			return rts, dn, comps, err
 		}
 		el, ok := tok.(xml.StartElement)
 		if !ok {
 			if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "prop" {
-				return rts, dn, nil
+				return rts, dn, comps, nil
 			}
 			continue
 		}
@@ -602,18 +766,54 @@ func decodeProp(dec *xml.Decoder) ([]string, string, error) {
 		case "resourcetype":
 			r2, err := decodeResourceType(dec)
 			if err != nil {
-				return rts, dn, err
+				return rts, dn, comps, err
 			}
 			rts = append(rts, r2...)
 		case "displayname":
 			var v string
 			if err := dec.DecodeElement(&v, &el); err != nil {
-				return rts, dn, err
+				return rts, dn, comps, err
 			}
 			dn = v
+		case "supported-calendar-component-set":
+			c2, err := decodeCompSet(dec)
+			if err != nil {
+				return rts, dn, comps, err
+			}
+			comps = append(comps, c2...)
 		default:
 			if err := dec.Skip(); err != nil {
-				return rts, dn, err
+				return rts, dn, comps, err
+			}
+		}
+	}
+}
+
+// decodeCompSet reads <comp name='...'> attribute values from a
+// supported-calendar-component-set element until its end tag (spec §2.1
+// step 6 body, verbatim).
+func decodeCompSet(dec *xml.Decoder) ([]string, error) {
+	var out []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return out, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local == "comp" {
+				for _, a := range t.Attr {
+					if a.Name.Local == "name" {
+						out = append(out, a.Value)
+					}
+				}
+			}
+			if err := dec.Skip(); err != nil {
+				return out, err
+			}
+		case xml.EndElement:
+			if t.Name.Local == "supported-calendar-component-set" {
+				return out, nil
 			}
 		}
 	}
