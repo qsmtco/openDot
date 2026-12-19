@@ -47,15 +47,30 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 	}()
 	decisionCtx, cancelDecision := context.WithCancel(turnCtx)
 	defer cancelDecision()
+	decideCtx, cancelDecide := context.WithCancel(turnCtx)
+	defer cancelDecide()
 	if s.hooks.TurnBegin != nil {
-		s.hooks.TurnBegin()
+		s.hooks.TurnBegin() // clears the prefetch cache for this turn
 	}
 	gate := newAckGate()
-	go s.runAck(decisionCtx, cfg, wav, gate)
+	go s.runAck(decisionCtx, turnCtx, cfg, wav, gate, cancelDecide)
 
-	d, err := s.hooks.Decide.Decide(turnCtx, wav)
+	d, err := s.hooks.Decide.Decide(decideCtx, wav)
+	gate.answerReturned() // from here no claim is possible
 	if s.endReq.Load() {
 		return true
+	}
+	if gate.claimed() { // the decision model answered the turn
+		// Decide normalises a cancel to context.Canceled (3.2), so this
+		// test is exact: a cancel is not logged, a real failure is.
+		if err != nil && !errors.Is(err, context.Canceled) {
+			logf("turn: tools: %v", err) // real failures stay visible
+		}
+		if gate.claimKind() == claimClip {
+			gate.skipAndWait(turnCtx)
+		}
+		s.markSpeaking()
+		return gate.claimEnd()
 	}
 	if err != nil {
 		logf("turn: tools: %v", err)

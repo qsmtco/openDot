@@ -58,6 +58,7 @@ type Runtime struct {
 	prefetch    map[string]prefOutcome
 	prefGen     uint64
 	prefDone    map[string]prefRecord
+	toolBusy    bool
 }
 
 // prefRecord is one in-flight prefetch, owned by the generation that
@@ -107,11 +108,22 @@ func (rt *Runtime) TurnBegin() {
 	rt.mu.Lock()
 	rt.prefetch = nil
 	rt.prefGen++
+	rt.toolBusy = false
 	for _, rec := range rt.prefDone {
 		close(rec.ch)
 	}
 	rt.prefDone = nil
 	rt.mu.Unlock()
+}
+
+// ToolBusy reports whether a tool call has started this turn. speakCalls sets
+// it before each exec (inside the loop, so a turn that runs no call stays
+// false); TurnBegin clears it. It takes rt.mu, so a caller holding the gate
+// mutex acquires rt.mu (never the other way round).
+func (rt *Runtime) ToolBusy() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.toolBusy
 }
 
 // invalidatePrefetch drops every prefetched outcome, closes every in-flight
@@ -383,7 +395,19 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	}
 	msg, err := client.Hear(ctx, model, rt.hearingSystem(cfg, interrupted), hist, wav, rt.visible(cfg))
 	if err != nil {
-		return turn.Decision{}, err
+		// llm.Hear flattens its error ("llm: ..."), so a cancel of ctx
+		// during the request is indistinguishable from a real failure
+		// by value. ctx.Err() still tells the truth here, inside Decide:
+		// a cancel that caused the failure returns context.Canceled,
+		// and a real failure with a live ctx keeps llm's own message
+		// (3.2).
+		if ctx.Err() != nil {
+			return turn.Decision{}, context.Canceled // the cancel caused it
+		}
+		return turn.Decision{}, err // a real failure: keep the message
+	}
+	if ctx.Err() != nil {
+		return turn.Decision{}, context.Canceled // Hear returned, but the turn was claimed
 	}
 	heard, answer, ok := splitHeardAnswer(msg.Content)
 	if !ok && len(msg.Calls) == 0 {
@@ -426,6 +450,12 @@ func (rt *Runtime) speakCalls(ctx context.Context, cfg opendotcfg.File, calls []
 	var lastExact, endExact string
 	anyEnd := false
 	for _, call := range calls {
+		if ctx.Err() != nil {
+			break // the turn was claimed (or barged): start no further call
+		}
+		rt.mu.Lock()
+		rt.toolBusy = true // ToolBusy() is true from here on this turn
+		rt.mu.Unlock()
 		started := time.Now()
 		out, err := rt.exec(ctx, cfg, call)
 		ms := time.Since(started).Milliseconds()
