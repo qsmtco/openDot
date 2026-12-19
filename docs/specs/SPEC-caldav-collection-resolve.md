@@ -363,7 +363,7 @@ the resolve in `dav`; leave `v2wire.calClient` to `go vet`.
 | R-1 | a bare calURL resolves to a calendar collection that REPORTs 207 (unresolved REPORTs 403) | `device/internal/v2/dav/dav_test.go::TestCalendarCollectionPicksVeventCalendar` | return `c.Base` before probing (drop the resolve) | 2026-12-19 |
 | R-2 | VTODO-only (Reminders) collections are not chosen | `…::TestCalendarCollectionSkipsVTodoOnly` | drop the VEVENT component filter | 2026-12-19 |
 | R-3 | `calCalendar` selects by displayname | `…::TestCalendarCollectionByName` | ignore `want` | 2026-12-19 |
-| R-4 | a path in calURL skips probing | `…::TestCalendarCollectionPassthrough` | remove the path early-return | 2026-12-19 |
+| R-4 | a path in calURL skips probing | `…::TestCalendarCollectionPassthrough` | remove the path early-return **in `CalendarCollection`** (the same two lines also sit in `ResolveCollection` :379-381 — mutate the `CalendarCollection` one only) | 2026-12-19 |
 | R-5 | a 401 on resolve is ErrAuth, and a failed resolve stores no memo entry | `…::TestCalendarResolve401NoMemo` | (a) store the memo before the error check **and** (b) drop the ErrAuth `Delete` | 2026-12-19 |
 
 **Why R-5's mutation needs both parts.** With only (a), the 401 path still

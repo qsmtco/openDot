@@ -108,15 +108,21 @@ func cardClient(ctx context.Context) (*dav.Client, string, string, error) {
 	return c, f.V2.CardURL, f.V2.CardAccount, nil
 }
 
-func calClient(ctx context.Context) (*dav.Client, error) {
+func calClient(ctx context.Context) (*dav.Client, string, string, error) {
 	f := opendotcfg.Read(opendotcfg.Path)
 	if !f.CalReady() {
-		return nil, errors.New("calendar is not set up")
+		return nil, "", "", errors.New("calendar is not set up")
 	}
 	if err := dav.ValidateBase(f.V2.CalURL); err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
-	return &dav.Client{Base: f.V2.CalURL, User: f.V2.CalAccount, Password: f.V2.CalPassword, HTTP: dav.DefaultClient()}, nil
+	c := &dav.Client{Base: f.V2.CalURL, User: f.V2.CalAccount, Password: f.V2.CalPassword, HTTP: dav.DefaultClient()}
+	resolved, err := c.CalendarCollection(ctx, f.V2.CalCalendar)
+	if err != nil {
+		return nil, "", "", err
+	}
+	c.Base = resolved
+	return c, f.V2.CalURL, f.V2.CalAccount, nil
 }
 
 func searchContacts(ctx context.Context, name string) ([]dav.Person, error) {
@@ -146,7 +152,7 @@ func putContact(ctx context.Context, p dav.Person) error {
 }
 
 func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) {
-	c, err := calClient(ctx)
+	c, base, user, err := calClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +162,7 @@ func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) 
 		return events, nil
 	}
 	if errors.Is(err, dav.ErrAuth) {
+		dav.InvalidateCalendarResolve(base, user)
 		return nil, err
 	}
 	var cached []dav.Event
@@ -177,19 +184,31 @@ func listEvents(ctx context.Context, start, end time.Time) ([]dav.Event, error) 
 }
 
 func putEvent(ctx context.Context, e dav.Event) error {
-	c, err := calClient(ctx)
+	c, base, user, err := calClient(ctx)
 	if err != nil {
 		return err
 	}
-	return c.PutEvent(ctx, e)
+	if err := c.PutEvent(ctx, e); err != nil {
+		if errors.Is(err, dav.ErrAuth) {
+			dav.InvalidateCalendarResolve(base, user)
+		}
+		return err
+	}
+	return nil
 }
 
 func deleteEvent(ctx context.Context, uid string) error {
-	c, err := calClient(ctx)
+	c, base, user, err := calClient(ctx)
 	if err != nil {
 		return err
 	}
-	return c.DeleteEvent(ctx, uid)
+	if err := c.DeleteEvent(ctx, uid); err != nil {
+		if errors.Is(err, dav.ErrAuth) {
+			dav.InvalidateCalendarResolve(base, user)
+		}
+		return err
+	}
+	return nil
 }
 
 func writeJSON(path string, v any) error {
