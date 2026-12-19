@@ -87,8 +87,8 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 	}
 	spoke := false
 	if d.Say == "" {
-		cancelDecision()
 		gate.skipAndWait(turnCtx)
+		cancelDecision()
 	} else {
 		src, err := exchangeSay(turnCtx, cfg, d.Say)
 		if err != nil {
@@ -101,8 +101,8 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 			s.markSpeaking()
 			return false
 		}
-		cancelDecision()
 		gate.skipAndWait(turnCtx)
+		cancelDecision()
 		if s.endReq.Load() || turnCtx.Err() != nil {
 			src.Close()
 			return true

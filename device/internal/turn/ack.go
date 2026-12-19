@@ -196,6 +196,38 @@ const fastMinForMe = 0.10
 // missing for_me never skips.
 func acksSkip(r ackResult) bool { return r.hasForMe && r.forMe < fastMinForMe }
 
+// Fast-path thresholds (3.2). A wrong fast claim cancels the tool model
+// and ends the turn, so both floors must hold: they bind in different
+// regions (p=0.89 with runner-up 0.02 fails the floor; p=0.90 with
+// runner-up 0.10 fails the margin).
+const (
+	fastMinProb   = 0.90
+	fastMinMargin = 0.85
+)
+
+// ackFastConfident reports whether a thanks/bye result is confident
+// enough to claim the turn: the turbo (calibrated) model, no tie, the
+// winner at or above fastMinProb, and a margin over the runner-up —
+// the highest probability among every key of r.probs other than the
+// choice, none included — of at least fastMinMargin. The threshold is
+// on the calibrated probabilities, never on the confidence field.
+func ackFastConfident(cfg Config, r ackResult) bool {
+	if decisionModel(cfg) != AckTurboModel || r.tie {
+		return false
+	}
+	p := r.probs[r.choice]
+	if p < fastMinProb {
+		return false
+	}
+	runnerUp := 0.0
+	for k, v := range r.probs {
+		if k != r.choice && v > runnerUp {
+			runnerUp = v
+		}
+	}
+	return p-runnerUp >= fastMinMargin
+}
+
 func ackAnswerAck(body []byte) (*ackChoice, error) {
 	var env struct {
 		Answers struct {
@@ -565,6 +597,24 @@ func (s *session) runAck(postCtx, playCtx context.Context, cfg Config, wav []byt
 	}
 	if cfg.AckPrefetch && s.hooks.Prefetch != nil && res.choice == "lookup" {
 		s.hooks.Prefetch(postCtx, res.choice)
+	}
+	// Fast path (3.2): a confident thanks/bye IS the whole reply. The
+	// clip loads BEFORE claiming, and ToolBusy is passed INTO claim so
+	// the busy check and the claim take the same lock — a tool cannot
+	// start between them. Playback runs on playCtx, so the claim's
+	// cancelDecide cannot cut the clip.
+	if cfg.AckFastPath && (res.choice == "thanks" || res.choice == "bye") &&
+		ackFastConfident(cfg, res) {
+		pcm, err := loadAckPCM(cfg, res.choice) // load BEFORE claiming
+		if err == nil && len(pcm) > 0 &&
+			gate.claim(claimClip, res.choice == "bye", s.hooks.ToolBusy) {
+			defer gate.finishClip()
+			cancelDecide()
+			if err := s.playPCM(playCtx, pcm); err != nil && playCtx.Err() == nil {
+				logf("turn: fast clip: %v", err)
+			}
+			return
+		}
 	}
 	// Side-talk skip (3.4): the utterance was addressed to someone else.
 	// Claim, cancel the tool model so it must not hear it, and play
