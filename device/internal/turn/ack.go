@@ -463,6 +463,9 @@ func (s *session) runAck(ctx context.Context, cfg Config, wav []byte, gate *ackG
 		logf("turn: ack: %v", err)
 		return
 	}
+	if cfg.AckPrefetch && s.hooks.Prefetch != nil && res.choice == "lookup" {
+		s.hooks.Prefetch(ctx, res.choice)
+	}
 	label := ackClipLabel(decisionModel(cfg), res.choice, res.tie)
 	if label == "" || s.endReq.Load() {
 		return

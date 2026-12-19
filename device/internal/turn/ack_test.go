@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -981,6 +982,188 @@ func TestEnsureLabelsPartialBuildFailureCleansUp(t *testing.T) {
 		if _, err := loadAckPCM(cfg, label); err == nil {
 			t.Fatalf("loadAckPCM(%q) succeeded after partial-build cleanup", label)
 		}
+	}
+}
+
+// prefetchAckBody builds a decision response naming choice as the unique
+// winner, so runAck's Prefetch gate sees exactly that label.
+func prefetchAckBody(choice string) string {
+	probs := map[string]float64{"task": 0.02, "lookup": 0.02, "none": 0.02, "memory": 0.02, "confirm": 0.02}
+	probs[choice] = 0.92
+	raw := map[string]any{"task": probs["task"], "lookup": probs["lookup"], "none": probs["none"], "memory": probs["memory"], "confirm": probs["confirm"]}
+	body := map[string]any{"answers": map[string]any{"ack": map[string]any{"type": "choice", "choice": choice, "probabilities": raw}}}
+	b, _ := json.Marshal(body)
+	return string(b)
+}
+
+func TestRunAckPrefetchesOnLookupOnly(t *testing.T) {
+	useTempAckDir(t)
+	for _, tc := range []struct {
+		name       string
+		choice     string
+		prefetchOn bool
+		haveHook   bool
+		want       int
+	}{
+		{"lookup on", "lookup", true, true, 1},
+		{"task on", "task", true, true, 0},
+		{"none on", "none", true, true, 0},
+		{"lookup off", "lookup", false, true, 0},
+		{"lookup nil hook", "lookup", true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var labels []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, prefetchAckBody(tc.choice))
+			}))
+			defer srv.Close()
+			prevURL := decisionURL
+			decisionURL = srv.URL
+			defer func() { decisionURL = prevURL }()
+			s := &session{ctx: context.Background(), spk: &memSpeaker{}, ring: &recRing{}}
+			if tc.haveHook {
+				s.hooks.Prefetch = func(ctx context.Context, label string) {
+					calls.Add(1)
+					labels = append(labels, label)
+				}
+			}
+			cfg := Config{Token: "tok", DecisionModel: AckTurboModel, AckPrefetch: tc.prefetchOn}
+			s.runAck(context.Background(), cfg, []byte("wav"), newAckGate())
+			if got := int(calls.Load()); got != tc.want {
+				t.Fatalf("Prefetch calls = %d, want %d", got, tc.want)
+			}
+			if tc.want == 1 && (len(labels) != 1 || labels[0] != "lookup") {
+				t.Fatalf("labels = %v, want [lookup]", labels)
+			}
+		})
+	}
+}
+
+func TestRespondCallsTurnBeginBeforeRunAck(t *testing.T) {
+	useTempAckDir(t)
+	var mu sync.Mutex
+	var order []string
+	seenAtDecide := -1
+	posted := make(chan struct{}, 1)
+	record := func(s string) {
+		mu.Lock()
+		order = append(order, s)
+		mu.Unlock()
+	}
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(bytesOf(4096))
+	}))
+	defer speech.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("post")
+		select {
+		case posted <- struct{}{}:
+		default:
+		}
+		_, _ = io.WriteString(w, prefetchAckBody("none"))
+	}))
+	defer srv.Close()
+	prevURL := decisionURL
+	decisionURL = srv.URL
+	defer func() { decisionURL = prevURL }()
+	decider := &decideObserver{order: &order, mu: &mu, seen: &seenAtDecide}
+	s := &session{
+		ctx:  context.Background(),
+		spk:  &memSpeaker{},
+		ring: &recRing{},
+		cfg: func() Config {
+			return Config{SpeechEndpoint: speech.URL, Token: "tok", Model: "m", DecisionModel: AckTurboModel}
+		},
+		hooks: Hooks{
+			Decide: decider,
+			TurnBegin: func() {
+				// With the correct order TurnBegin runs before `go s.runAck`,
+				// so no ack POST can arrive while this hook runs. If
+				// TurnBegin is called after `go s.runAck` (the mutant), the
+				// goroutine posts and this wait sees it.
+				select {
+				case <-posted:
+					record("turnbegin-after-post")
+				case <-time.After(200 * time.Millisecond):
+					record("turnbegin")
+				}
+			},
+		},
+	}
+	s.respond(s.cfg(), []byte("wav"))
+	mu.Lock()
+	defer mu.Unlock()
+	// Deterministic: seenAtDecide is sampled synchronously in Decide, on
+	// respond's goroutine, after respond has issued both TurnBegin and
+	// go s.runAck. The mutant (TurnBegin after go s.runAck) leaves
+	// seenAtDecide == 0.
+	if seenAtDecide != 1 {
+		t.Fatalf("at Decide time %d TurnBegin record(s) seen, want 1: order = %v", seenAtDecide, order)
+	}
+	if len(order) == 0 || order[0] != "turnbegin" {
+		t.Fatalf("order = %v, want TurnBegin first (before the ack POST)", order)
+	}
+	for _, v := range order {
+		if v == "turnbegin-after-post" {
+			t.Fatalf("TurnBegin ran after runAck was launched: order = %v", order)
+		}
+	}
+}
+
+// decideObserver records "decide" and snapshots, under mu, how many
+// "turnbegin" entries exist at that synchronous moment.
+type decideObserver struct {
+	order *[]string
+	mu    *sync.Mutex
+	seen  *int
+}
+
+func (d *decideObserver) Decide(context.Context, []byte) (Decision, error) {
+	d.mu.Lock()
+	n := 0
+	for _, v := range *d.order {
+		if v == "turnbegin" {
+			n++
+		}
+	}
+	*d.seen = n
+	*d.order = append(*d.order, "decide")
+	d.mu.Unlock()
+	return Decision{Say: "hello"}, nil
+}
+
+func TestPrefetchGetsThePostCtx(t *testing.T) {
+	useTempAckDir(t)
+	got := make(chan context.Context, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, prefetchAckBody("lookup"))
+	}))
+	defer srv.Close()
+	prevURL := decisionURL
+	decisionURL = srv.URL
+	defer func() { decisionURL = prevURL }()
+	s := &session{
+		ctx:   context.Background(),
+		spk:   &memSpeaker{},
+		ring:  &recRing{},
+		hooks: Hooks{Prefetch: func(ctx context.Context, label string) { got <- ctx }},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := Config{Token: "tok", DecisionModel: AckTurboModel, AckPrefetch: true}
+	s.runAck(ctx, cfg, []byte("wav"), newAckGate())
+	select {
+	case pctx := <-got:
+		if pctx.Err() != nil {
+			t.Fatal("prefetch ctx already cancelled before cancel")
+		}
+		cancel()
+		if pctx.Err() == nil {
+			t.Fatal("prefetch ctx not cancelled by the post ctx's cancel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Prefetch hook never called")
 	}
 }
 

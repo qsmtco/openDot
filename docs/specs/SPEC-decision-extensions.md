@@ -1,6 +1,6 @@
 # SPEC: Decision-model extensions — faster turns from the audio decision model
 
-Date: 2026-12-17. Author: Supervisor. Status: Draft for implementation (rev 13).
+Date: 2026-12-17. Author: Supervisor. Status: Draft for implementation (rev 16).
 Depends on: SPEC-ack-clips.md (shipped, commits 9289943 and 5f91b82),
 SPEC-memory-speech.md §3.3 (end-session rule).
 Target branch: `feature/decision-extensions` from `main`.
@@ -532,13 +532,25 @@ func (rt *Runtime) ToolBusy() bool {
 	return rt.toolBusy
 }
 
-// TurnBegin starts a turn: it clears the prefetch cache and the busy flag.
+// TurnBegin starts a turn: it clears the prefetch cache and detaches any
+// in-flight records (their stores are discarded by the generation check).
 // respond calls it before launching runAck, so the clear is ordered before
-// the prefetch store (see 3.3).
+// the prefetch store (3.3).
 func (rt *Runtime) TurnBegin() {
 	rt.mu.Lock()
 	rt.prefetch = nil
-	rt.toolBusy = false
+	rt.prefGen++
+	rt.prefDone = nil
+	rt.mu.Unlock()
+}
+
+// invalidatePrefetch drops every prefetched outcome and bumps the generation
+// so a prefetch that started earlier and stores later is discarded. A call
+// that commits a reminder/calendar change invokes it (3.3 rev 14).
+func (rt *Runtime) invalidatePrefetch() {
+	rt.mu.Lock()
+	rt.prefetch = nil
+	rt.prefGen++
 	rt.mu.Unlock()
 }
 
@@ -560,35 +572,76 @@ func (rt *Runtime) Prefetch(ctx context.Context, label string) {
 	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
 	start, end := s.Format(time.RFC3339), e.Format(time.RFC3339)
 	eKey := "list_events|" + start + "|" + end
+	gen := rt.prefetchGen()
 	if rt.Remind != nil {
+		rt.beginPrefetch("list_reminders")
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					rt.logTool("list_reminders", "panicked", false)
+					rt.discardPrefetch("list_reminders")
+				}
+			}()
 			out, err := rt.listReminders()
-			rt.storePrefetch(ctx, "list_reminders", out, err)
+			rt.storePrefetchGen(ctx, "list_reminders", out, err, gen)
 		}()
 	}
 	if rt.Events != nil {
+		rt.beginPrefetch(eKey)
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					rt.logTool("list_events", "panicked", false)
+					rt.discardPrefetch(eKey)
+				}
+			}()
 			out, err := rt.listEvents(ctx, cfg, start, end)
-			rt.storePrefetch(ctx, eKey, out, err)
+			rt.storePrefetchGen(ctx, eKey, out, err, gen)
 		}()
 	}
 }
 
-// storePrefetch keeps an outcome only when the read succeeded (ok) and the
-// ctx is still live; the check and the store share one rt.mu critical section
-// so a cancelled prefetch cannot store after cancelDecision().
-func (rt *Runtime) storePrefetch(ctx context.Context, key string, out outcome, err error) {
-	if err != nil || !out.ok {
+// storePrefetchGen keeps an outcome only when the read succeeded (ok), the
+// ctx is still live, and the generation still matches the one captured at
+// Prefetch start — a same-turn write (or TurnBegin) bumps it, discarding a
+// snapshot that would otherwise store after the write (3.3 rev 14). All
+// checks share one rt.mu critical section with the store. The in-flight
+// record is always closed so a waiter unblocks.
+func (rt *Runtime) storePrefetchGen(ctx context.Context, key string, out outcome, err error, gen uint64) {
+	rt.mu.Lock()
+	if done, ok := rt.prefDone[key]; ok {
+		delete(rt.prefDone, key)
+		close(done)
+	}
+	if err != nil || !out.ok || ctx == nil || ctx.Err() != nil || gen != rt.prefGen {
+		rt.mu.Unlock()
 		return
 	}
-	rt.mu.Lock()
-	if ctx.Err() == nil {
-		if rt.prefetch == nil {
-			rt.prefetch = map[string]outcome{}
-		}
-		rt.prefetch[key] = out
+	if rt.prefetch == nil {
+		rt.prefetch = map[string]outcome{}
 	}
+	rt.prefetch[key] = out
 	rt.mu.Unlock()
+}
+
+// waitPrefetch waits for key's in-flight prefetch (bounded by ctx) and then
+// consumes its outcome. It reports false when no prefetch is in flight, when
+// ctx ends during the wait, or when the prefetch stored nothing — the caller
+// then does its own read, which cannot overlap the finished prefetch.
+func (rt *Runtime) waitPrefetch(ctx context.Context, key string) (outcome, bool) {
+	if out, ok := rt.takePrefetch(key); ok {
+		return out, true
+	}
+	done, ok := rt.inflightPrefetch(key)
+	if !ok {
+		return outcome{}, false
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return outcome{}, false
+	}
+	return rt.takePrefetch(key)
 }
 
 // takePrefetch consumes a prefetched outcome. It takes rt.mu: storePrefetch
@@ -606,12 +659,20 @@ func (rt *Runtime) takePrefetch(key string) (outcome, bool) {
 }
 ```
 
-  `Runtime` gains `toolBusy bool` and `prefetch map[string]outcome`, both
-  guarded by `mu`. `toolBusy` is cleared by `TurnBegin` (turn-scoped, like the
+  (Plus the helpers `prefetchGen`, `beginPrefetch`, `discardPrefetch`,
+  `inflightPrefetch`, and `storePrefetch` as a thin wrapper over
+  `storePrefetchGen` for tests. `waitPrefetch` never holds `rt.mu` across the
+  wait: `storePrefetchGen` needs the lock to close the channel.)
+
+  `Runtime` gains `toolBusy bool`, `prefetch map[string]outcome`,
+  `prefGen uint64` and `prefDone map[string]chan struct{}`, all guarded by
+  `mu`. `toolBusy` (phase 5) is cleared by `TurnBegin` (turn-scoped, like the
   prefetch clear) — not by `Decide`, which runs concurrently with `runAck`.
   **The `rt.toolBusy = true` set stays inside the `speakCalls` loop**, after the
   `ctx.Err()` break: hoisted above the loop it would mark a turn busy that ran
-  no call at all, and the fast path could never claim it.
+  no call at all, and the fast path could never claim it. Phase 3 ships the
+  prefetch bodies above WITHOUT `toolBusy` (it is not a field yet); phase 5
+  adds the `rt.toolBusy = false` line back into `TurnBegin`.
 
   `Prefetch` ignores the `label` argument: the caller has already checked it is
   `"lookup"` (3.3). `listEvents` and `listReminders` are the existing methods
@@ -696,6 +757,138 @@ The prefetch map is `rt.prefetch` (3.2), keyed `"list_reminders"` or
   once each, and only on a device with those tools configured. The switch
   defaults `false` (§4), so no device pays this until the user turns it on; the
   phase-3 measurement decides whether the default later flips to `true`.
+- **A prefetched outcome is a SNAPSHOT (rev 14).** It was read at ack time;
+  the tool model answers ~1 s later. Serving it to a turn that already changed
+  the data in this turn speaks the pre-change state — and because `speakCalls`
+  lets the **last** non-empty `exact` win (runtime.go:256-259), the stale
+  list's `exact` (`"No reminders."`, runtime.go:1452; `"Nothing on then."`,
+  runtime.go:1349) **overwrites** the write's own confirmation
+  (`"I'll remind you: …"`, runtime.go:1440). Measured: `set_reminder` then
+  `list_reminders` in one turn with a stored prefetch speaks `"No reminders."`
+  where the same turn with the prefetch off speaks `"I'll remind you: call the
+  dentist."` Same for `cancel_reminder`, `create_event`, `update_event`,
+  `delete_event`, and a reminder the ticker cancels between prefetch and exec
+  (start.go:190-210).
+
+  **Rule:** a call that can change reminders or calendar data invalidates the
+  prefetch cache, so a later list in the same turn re-reads. Invalidate at the
+  point the change **commits**, not at `stage` time: `set_reminder`
+  (runtime.go:1424) and `cancel_reminder` (runtime.go:1455) write immediately;
+  `create_event`/`update_event`/`delete_event` stage and commit inside
+  `confirm`'s `p.run` (runtime.go:680), so the invalidation belongs where the
+  write happens, not in the staged readback. Invalidating both entries (the
+  reminder key and the calendar today-key) is acceptable; it is cheaper than
+  tracking which tool touches which store, and the miss re-read is then
+  bounded by the one-read rule below.
+
+  **The ticker is a writer too (rev 14).** `fireReminders` (start.go:190-210)
+  calls `rt.Remind.Cancel`/`Add` straight on the `Book`, never through
+  `cancelReminder`/`setReminder`, so it does not invalidate. It is reachable
+  inside a turn: `turn.Say` succeeds whenever the voice session is idle
+  (`!playing && !capturing`, say.go:8-11), which holds during the ack clip and
+  the `Hear` round trip. A reminder fired there is invisible to a prefetch
+  that already stored — the list speaks a reminder that has just been
+  cancelled. **Rule:** `fireReminders` calls `rt.invalidatePrefetch()` after
+  the `Cancel` and any repeating `Add` it commits (one call after the block;
+  the `Cancel` alone must invalidate). The gate is `sayLine(ctx, it.Text)`,
+  a package-level `var sayLine = turn.Say` so the test can drive
+  `fireReminders` without a voice session (same idiom as `openWake`/`newVAD`,
+  listen.go:47-51).
+- **A miss must not start a second, overlapping read (rev 14).** §3.3's "at
+  most one calendar read per `lookup` turn" is a hard requirement. The rev-13
+  code broke it: `exec` checked `takePrefetch(key)`, missed because the
+  goroutine had not stored yet, and called `listEvents` itself — measured
+  **2 reads** for one lookup turn at 1500 ms CalDAV latency, with the two
+  requests **always overlapping** (6/6 at 50/200/800 ms). The overlap also
+  lets both paths write `/data/opendot/calendar-cache.json` concurrently
+  (`v2wire.go:155` → `atomicfile.Write`, whose temp path is a FIXED
+  `path+".tmp"`, atomicfile.go:24 → 7.6 % of rounds left the cache
+  unparseable). **Rule:** `exec` must not issue its own read while the key's
+  prefetch is still in flight. It **waits for the in-flight prefetch**
+  (`waitPrefetch`: a per-key `chan struct{}` in `prefDone`, closed when the
+  store attempt finishes, wait bounded by `ctx` and never holding `rt.mu`)
+  and consumes the outcome; only when that read stored nothing does `exec`
+  read once itself. Never both at once. The same applies to `list_reminders`.
+- **Invalidation covers an in-flight prefetch too (rev 14).** A prefetch that
+  started before a same-turn write and stores after it is stale in the same
+  way. Invalidating a key must therefore also stop a later store for that key
+  (a generation counter or a discarded entry), or the write-then-list turn
+  re-reads and then serves the older snapshot.
+- **An in-flight record is OWNED by its turn (rev 15).** `prefDone` is a
+  plain `map[string]chan struct{}`, and `TurnBegin` sets it to `nil` **without
+  closing the channels**. So a turn-N goroutine that is still running closes
+  and deletes **turn N+1's** record (measured: `THEFT: turn N's goroutine
+  closed turn N+1's channel`), and a waiter on turn N's orphaned channel
+  blocks until its ctx. Turn N+1's `exec` then finds no record and starts a
+  second read while its own prefetch is still running — the round-1 overlap
+  re-opened across turns. `listReminders` takes no ctx, so its goroutine
+  always outlives its turn.
+  **Rule:** the record carries its generation —
+  `prefDone map[string]prefRecord` with `type prefRecord struct { ch chan struct{}; gen uint64 }`.
+  `storePrefetchGen`/`discardPrefetch` close and delete **only the record
+  whose `gen` equals their captured gen** (a record with a different gen
+  belongs to a later turn — leave it alone). `TurnBegin` and
+  `invalidatePrefetch` close every channel they drop, so a waiter is always
+  released.
+- **A wait that times out must not leave the goroutine running (rev 15).**
+  `waitPrefetch` returns `false` on `ctx.Done()` while the prefetch goroutine
+  still runs; `exec` then reads on its own — a real overlap (measured:
+  `reads=2 overlap=true` after a cancelled wait). **Rule:** on the `ctx.Done()`
+  branch the waiter must not start a second read: wait for the record to close
+  (it closes when the goroutine stores or panics), then **consume** whatever
+  landed — `takePrefetch(key)` and report it when ok. Do NOT return `false`
+  straight after the wait: that leaves the landed outcome in `rt.prefetch` for
+  the NEXT lookup to take (a stale hit), and sends `exec` to read on a dead
+  ctx — measured: the calendar's re-read on the cancelled ctx speaks
+  `"I cannot reach the calendar."`. Note `listReminders` ignores ctx entirely,
+  so "cancel it" cannot be relied on for the reminder path — waiting for the
+  record to close and then consuming it is the general fix.
+- **The record is stamped with the CAPTURED generation (rev 16).** `Prefetch`
+  captures `gen := rt.prefetchGen()` (runtime.go:142) and then registers the
+  records (runtime.go:144/157); `beginPrefetch` stamps `rec.gen = rt.prefGen`
+  **at registration time** (runtime.go:187). If `prefGen` moves in that window
+  — a 1-second ticker calls `fireReminders` → `invalidatePrefetch`
+  (start.go:187, 215) — the record carries the LATER gen while the goroutine
+  holds the OLD gen, so `storePrefetchGen`'s `rec.gen == gen` and
+  `discardPrefetch`'s both fail to close. **Measured: 9 orphaned records in
+  3000 real `Prefetch` calls with a racing invalidation.** And `waitPrefetch`
+  blocks on a bare `<-rec.ch` with no escape (runtime.go:285), so the next
+  `exec` on that key waits forever — the voice loop wedges permanently, and
+  nothing can close the orphan (the next `TurnBegin` can never run).
+  **Rule:** `beginPrefetch(key, gen)` takes the captured gen and stamps
+  `rec.gen = gen`. `storePrefetchGen` must still **close** the record when
+  `gen != rt.prefGen` (it stores nothing, but it releases the waiter). Give
+  the `ctx.Done()` branch a bounded escape so a waiter can never block
+  forever — shipped as `prefetchWaitBound = 30 * time.Second` (a backstop;
+  with the captured-gen stamp and close-on-replace the goroutine always
+  closes its record). Also: `beginPrefetch` must not overwrite a live record
+  without closing it (measured: the live channel is orphaned — a waiter on it
+  blocks); close the existing record before replacing it. Measured after the
+  fix: **0 still-open records in 3000 racing `Prefetch` calls** (was 9).
+- **`waitPrefetch` consumes only its own generation's outcome (rev 16).**
+  The ctx-done fall-through calls `takePrefetch(key)`, which has no gen check
+  — measured: a waiter on gen 1 consumed turn N+1's outcome (`"NEXT TURN
+  DATA"`). **Rule:** the stored outcome carries the gen that produced it
+  (`map[string]prefOutcome{out, gen}` or equivalent); `waitPrefetch` consumes
+  only when it matches the gen of the record it waited on, and discards a
+  mismatched entry (or leaves it — but never returns it).
+- **The prefetch ctx must outlive the exec (rev 15, design note).** `runAck`
+  calls `Prefetch(decisionCtx, …)` (ack.go:467) and `respond` cancels
+  `decisionCtx` at respond.go:75/89, **after** `Decide` returns. `exec` runs
+  inside `Decide` on `turnCtx`, so on the normal ordering the prefetch is
+  still alive and is consumed (measured: 1 read). But the window is not
+  closed by construction: if `Decide` ever returns before the prefetch
+  finishes, `cancelDecision()` kills it. Do not widen the wait's bounds by
+  relying on `turnCtx` alone; the waiter's `ctx` is the tool call's.
+- **Load-bearing assertions must not be vacuous (rev 14).**
+  `TestPrefetchDropsErrorsAndTurnBeginClears` used to check
+  `rt.prefetch["list_events|anything"]`, a key the code never writes:
+  replacing the `out.ok` guard in `storePrefetch` with `err == nil` left that
+  test **green** (verified). The assertion now uses the real computed
+  today-key, and removing the `out.ok` guard fails it (verified).
+  `TestPrefetchKeyMatchesTheWindowItRead` **is** discriminating: passing
+  `("", "")` to `listEvents` makes it fail (verified), so its "two clock
+  reads" claim stands.
 - **The key and the read use ONE `rangeOrToday` call.** `Prefetch` computes
   `s, e, _ := rangeOrToday(rt.now(), loc, "", "")`, formats both with
   `time.RFC3339`, and passes those strings to `listEvents(ctx, cfg, start,
@@ -1007,6 +1200,99 @@ f.V2.Timezone = "Europe/Berlin" // UTC+1 in December
   `exec` runs **no** call (the `speakCalls` loop-top break).
 - `TestToolBusyFalseBeforeFirstToolTrueAfter` — `ToolBusy()` is false before
   the first tool and true after it; `TurnBegin` clears it again.
+- `TestPrefetchInvalidatedBySameTurnWrite` (rev 14) — store a prefetch, then
+  run `set_reminder` followed by `list_reminders` in **one** `speakCalls`, and
+  assert the spoken text is the write's confirmation
+  (`"I'll remind you: …"`), not `"No reminders."`. A second case with
+  `cancel_reminder`, and one with a staged `create_event` committed by
+  `confirm` then `list_events`. Without the invalidation this test speaks the
+  stale list's `exact`.
+- `TestPrefetchNoSecondReadWhileInflight` (rev 14) — an `Events` stub that
+  blocks until released and counts calls: `Prefetch` then `exec` for the same
+  today-key must issue **one** read total (the in-flight one), and a release
+  must let the outcome be consumed. A stub counter of 2 fails this test. Same
+  shape for `list_reminders` — `TestPrefetchInflightRemindersWaited` (rev 14).
+- `TestPrefetchErrorNotCachedAtTheRealKey` (rev 14) — the existing error case
+  must assert on the **computed** today-key, not the literal
+  `"list_events|anything"`; removing `storePrefetch`'s `out.ok` guard must make
+  it fail. (In the tree this is folded into
+  `TestPrefetchDropsErrorsAndTurnBeginClears`.)
+- `TestPrefetchInflightRemindersWaited` (rev 14) — the `list_reminders`
+  in-flight branch: `beginPrefetch`, an `exec` that blocks on the wait, then a
+  store whose outcome must be consumed. Removing `waitPrefetch` here (back to
+  `takePrefetch`) must fail it.
+- `TestFireRemindersInvalidatesPrefetch` (rev 14) — **must drive
+  `fireReminders` itself**, not call `rt.invalidatePrefetch()` from the test:
+  a test that calls the invalidation helper directly leaves the `start.go`
+  call sites uncovered (verified: deleting both lines there still passes such
+  a test). The ticker's `turn.Say` gate needs a test seam — a package-level
+  `var sayLine = turn.Say` in `start.go` (same idiom as `openWake`/`newVAD`,
+  listen.go:47-51) — replaced in the test to return true. Then: a due
+  reminder + a stored `list_reminders` snapshot naming it → `fireReminders`
+  → `exec list_reminders` must not speak it. Deleting the `invalidatePrefetch`
+  after `Cancel` in `fireReminders` must fail this test.
+- Turn-side hook tests (rev 14) — the phase-3 hooks have **zero** turn-side
+  coverage today (`grep "Prefetch\|TurnBegin" internal/turn/*_test.go` is
+  empty). In `device/internal/turn/ack_test.go`:
+  - `TestRunAckPrefetchesOnLookupOnly` — `Prefetch` is called exactly once for
+    `choice == "lookup"` with `AckPrefetch` on; **not** for `task`, `none`, or
+    with `AckPrefetch` off; a nil hook is safe.
+  - `TestRespondCallsTurnBeginBeforeRunAck` — `TurnBegin` runs once per
+    `respond`, and is ordered before the ack POST (record both in one slice).
+  - `TestPrefetchGetsThePostCtx` — the ctx handed to `Prefetch` is the `runAck`
+    ctx, so `cancelDecision()` cancels it.
+- **Guard tests (rev 15)** — audit round 2 mutated 26 production lines and 8
+  survived; each was a *guard*, not a happy path. Add one test per guard and
+  confirm the named mutant fails:
+  - **`TestPrefetchNoOrphanOnRacingInvalidation` (rev 16)** — capture the gen,
+    then invalidate, then `beginPrefetch`: the record's `gen` must equal the
+    CAPTURED gen, and the goroutine's `storePrefetchGen` must close it (no
+    orphan; a waiter is released). Also assert `waitPrefetch` returns (never
+    blocks) on an orphaned record. Mutant: `beginPrefetch` stamps
+    `rt.prefGen` instead of the captured gen (measured: 9 orphans in 3000
+    racing Prefetch calls).
+  - **`TestPrefetchConsumesOnlyOwnGen` (rev 16)** — a waiter on gen N must
+    not return an outcome stored by gen N+1 (measured: returned
+    `"NEXT TURN DATA"`).
+  - **`TestPrefetchBeginPrefetchClosesLiveRecord` (rev 16)** — a second
+    `beginPrefetch` for a key with a live record must close the first
+    channel (measured: orphaned, a waiter blocked).
+  - **`TestPrefetchDiscardPrefetchGenCheck` (rev 16)** — `discardPrefetch`
+    must close only its own gen's record (the one mutant that survived round
+    3; no test touches `discardPrefetch` today).
+  - `TestPrefetchCrossTurnRecordOwnership` — turn N's goroutine outliving its
+    turn must not close turn N+1's record or channel, and turn N's waiter is
+    released. Mutant: `TurnBegin` nils `prefDone` without closing, or a
+    store closes a record whose gen differs.
+  - `TestPrefetchCtxDoneDoesNotOverlap` — the waiter's ctx ends before the
+    store; no second read while the goroutine runs. Mutant: `waitPrefetch`
+    returns `false` on `ctx.Done()` and the caller reads anyway.
+  - `TestPrefetchPanicRecover` — a panicking `Events`/`Remind` read is logged
+    `"panicked"` and stores nothing. Mutants: the `recover()` in either
+    prefetch goroutine (C1/C2) — neither is covered today
+    (`grep "panicked\|recover" runtime_test.go` is empty).
+  - `TestPrefetchDeleteEventInvalidates` — `delete_event` at commit
+    invalidates (A4).
+  - `TestPrefetchTurnBeginBumpsGeneration` — `TurnBegin` must bump `prefGen`
+    (A6): without it a late store from the last turn lands in the new one.
+  - `TestPrefetchNilCtxGuard` — `storePrefetchGen` with a nil ctx stores
+    nothing and does not panic (C3); it is currently dead code in production.
+  - **Prefetch tests must call `TurnBegin()` before `Prefetch`** (rev 16):
+    production does this on every turn (`respond.go:50-52`), so `prefGen ≥ 1`.
+    Without it the head-take (`takePrefetch`'s ungenned read) is never
+    exercised, and the mutant "make the head-take gen-checked" survives — it
+    would be a second read in production. Verified: adding `TurnBegin` kills
+    that mutant.
+  - **`TestRespondCallsTurnBeginBeforeRunAck` must be deterministic (F4).**
+    It currently records `"post"` from `runAck`'s goroutine, so the ordering
+    passes by luck; the mutation (call `TurnBegin` *after* `go s.runAck`)
+    survives. A `Decide`-time sample is **not** enough either: the mutant
+    still runs `TurnBegin` before `Decide`, so `seenAtDecide` is 1. The test
+    must make the ack POST observable *inside* the `TurnBegin` hook: the ack
+    server sends on a `posted` channel, and the hook waits on it briefly —
+    correct order means no POST can arrive during the hook (record
+    `"turnbegin"` after a short timeout); the mutant lets the goroutine post
+    and the hook records `"turnbegin-after-post"`, which fails.
 
 Setup/opendotcfg:
 - `TestAckSwitchesRoundTrip` (opendotcfg) — the three keys save, load, and
@@ -1060,6 +1346,15 @@ it lands last and only after 1–4 are green.
 | calendar or reminders not configured | `Prefetch` skips that read; the tool call reports the existing error |
 | `list_events` with an explicit non-today range | cache miss; the normal call runs |
 | `list_events` prefetched before local midnight and executed after | cache miss (the key embeds the date); the normal call runs — accepted, one turn per day at worst |
+| a same-turn write before the list (rev 14) | the write invalidates the prefetch cache, so the list re-reads and the write's confirmation is spoken, not the stale `"No reminders."` |
+| the prefetch is still in flight when `exec` runs (rev 14) | `exec` does not start a second read: it waits for the in-flight one (bounded by `ctx`) and consumes its outcome; only when that read stored nothing does `exec` read once itself — never two overlapping reads |
+| a prefetch started before a same-turn write stores after it (rev 14) | the invalidation discards that store too; the list re-reads the post-write state |
+| the reminder ticker fires while a prefetch is stored (rev 14) | `fireReminders` invalidates after its `Cancel`/`Add`, so the list re-reads and does not speak a reminder just fired |
+| a prefetch goroutine outlives its turn (rev 15) | it closes only its own generation's record; turn N+1's in-flight record and channel are untouched, and turn N's waiter is released |
+| an invalidation lands between `Prefetch`'s gen capture and `beginPrefetch` (rev 16) | the record is stamped with the CAPTURED gen, so the goroutine closes it; no orphan, no deadlock |
+| a waiter outlives its own generation (rev 16) | it consumes only an outcome of its own gen; a later turn's stored outcome is not returned |
+| the calendar hangs past `prefetchWaitBound` (rev 16) | the ctx-done wait expires after 30 s while the goroutine still runs, and `exec` reads itself — an overlap. The DAV resolve chain is 3 propfinds + 1 REPORT, each capped at 15 s (dav.go:73), so the budget can exceed the bound. Accepted: this needs a hung calendar AND a ctx that already ended; the `ctx.Done()` branch is the only bounded path (the normal branch has no timeout) |
+| the waiter's ctx ends before the prefetch stores (rev 15) | the waiter does not start a second read while the prefetch goroutine still runs |
 | prefetch still running when the answer is ready | `cancelDecision()` stops it; nothing is stored |
 | `labels.json` from an older model/voice | clips fail the identity check and rebuild on the next `EnsureLabels` |
 | `memory.json` | unchanged: no clip text and no label is stored |

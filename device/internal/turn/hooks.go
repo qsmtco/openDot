@@ -36,9 +36,11 @@ type FollowCfg struct {
 
 // Hooks is the Version 2 seam. A zero value leaves the voice loop as it was.
 type Hooks struct {
-	Decide   Decider
-	Follow   FollowCfg
-	Announce func() string
-	OnClose  func(reason string)
-	OnBarge  func()
+	Decide    Decider
+	Follow    FollowCfg
+	Announce  func() string
+	OnClose   func(reason string)
+	OnBarge   func()
+	Prefetch  func(ctx context.Context, label string)
+	TurnBegin func()
 }

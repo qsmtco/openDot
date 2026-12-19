@@ -13,6 +13,11 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/v2/update"
 )
 
+// sayLine speaks one fired reminder line. Tests replace it (the
+// fireReminders invalidation test returns true without a voice session).
+// Same seam idiom as openWake/newVAD in turn's listen.go.
+var sayLine = turn.Say
+
 // Start runs the weekly update check, Sunday memory rollover, reminder
 // timers, and the daemon boot check. It returns when ctx is cancelled.
 // audioOK and networkOK are the boot-check probes. Nil probes fail the check
@@ -200,13 +205,14 @@ func (rt *Runtime) fireReminders(ctx context.Context) {
 		if it.At.After(now) {
 			continue
 		}
-		if !turn.Say(ctx, it.Text) {
+		if !sayLine(ctx, it.Text) {
 			continue
 		}
 		_, _ = rt.Remind.Cancel(it.ID)
 		if it.Left > 0 && it.Every > 0 {
 			_, _ = rt.Remind.Add(it.Text, now.Add(it.Every), it.Left-1, it.Every)
 		}
+		rt.invalidatePrefetch()
 	}
 }
 
