@@ -47,6 +47,9 @@ func (s *session) respond(cfg Config, wav []byte) bool {
 	}()
 	decisionCtx, cancelDecision := context.WithCancel(turnCtx)
 	defer cancelDecision()
+	if s.hooks.TurnBegin != nil {
+		s.hooks.TurnBegin()
+	}
 	gate := newAckGate()
 	go s.runAck(decisionCtx, cfg, wav, gate)
 

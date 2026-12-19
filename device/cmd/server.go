@@ -330,7 +330,9 @@ func main() {
 			go turn.RebuildAck(f.AsTurn())
 		}
 		go turn.RunHooks(ctx, microphone, pcmSpeaker, s, opendotcfg.Current, asm, sink, turn.Hooks{
-			Decide: rt,
+			Decide:    rt,
+			Prefetch:  rt.Prefetch,
+			TurnBegin: rt.TurnBegin,
 			Follow: turn.FollowCfg{
 				Enabled:  true,
 				Timeout:  f.FollowTimeout(),

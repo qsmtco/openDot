@@ -55,6 +55,27 @@ type Runtime struct {
 	thisTurn    bool
 	after       func()
 	interrupted bool
+	prefetch    map[string]prefOutcome
+	prefGen     uint64
+	prefDone    map[string]prefRecord
+}
+
+// prefRecord is one in-flight prefetch, owned by the generation that
+// started it (3.3 rev 15). A goroutine from an earlier turn must close
+// only its own record: a record whose gen differs belongs to a later
+// turn and is left alone.
+type prefRecord struct {
+	ch  chan struct{}
+	gen uint64
+}
+
+// prefOutcome is a stored prefetch result together with the generation
+// that produced it (3.3 rev 16). A waiter consumes an outcome only when
+// its gen matches the record it waited on, so a waiter can never return
+// a later turn's data.
+type prefOutcome struct {
+	out outcome
+	gen uint64
 }
 
 type staged struct {
@@ -75,6 +96,247 @@ func (rt *Runtime) cfg() opendotcfg.File {
 		return opendotcfg.Defaults()
 	}
 	return opendotcfg.Read(rt.ConfigPath)
+}
+
+// TurnBegin starts a turn: it clears the prefetch cache and closes any
+// in-flight records it drops, so a waiter on the old turn is always
+// released (3.3 rev 15). Their stores are discarded by the generation
+// check. respond calls it before launching runAck, so the clear is ordered
+// before the prefetch store (3.3).
+func (rt *Runtime) TurnBegin() {
+	rt.mu.Lock()
+	rt.prefetch = nil
+	rt.prefGen++
+	for _, rec := range rt.prefDone {
+		close(rec.ch)
+	}
+	rt.prefDone = nil
+	rt.mu.Unlock()
+}
+
+// invalidatePrefetch drops every prefetched outcome, closes every in-flight
+// record it drops (releasing its waiter, 3.3 rev 15), and bumps the
+// generation so a prefetch that started earlier and stores later is
+// discarded. A call that commits a reminder/calendar change invokes it
+// (3.3 rev 14).
+func (rt *Runtime) invalidatePrefetch() {
+	rt.mu.Lock()
+	rt.prefetch = nil
+	rt.prefGen++
+	for _, rec := range rt.prefDone {
+		close(rec.ch)
+	}
+	rt.prefDone = nil
+	rt.mu.Unlock()
+}
+
+// Prefetch starts the no-argument lookups for a lookup turn. It reads the
+// config itself (rt.cfg()) because the hook signature carries no cfg. It does
+// not block: each read runs in its own goroutine, and an outcome is stored
+// only when ok is true and the ctx is still live — the ctx check is inside the
+// same rt.mu critical section as the store (3.3).
+func (rt *Runtime) Prefetch(ctx context.Context, label string) {
+	cfg := rt.cfg()
+	loc, err := cfg.Zone()
+	if err != nil {
+		loc = time.Local
+	}
+	// ONE rangeOrToday call: the key and the read must come from the same
+	// computation, or a turn that straddles local midnight would store day
+	// D+1's events under the day D key. The RFC3339 strings are passed to
+	// listEvents, which parses them back to the same instants.
+	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
+	start, end := s.Format(time.RFC3339), e.Format(time.RFC3339)
+	eKey := "list_events|" + start + "|" + end
+	gen := rt.prefetchGen()
+	if rt.Remind != nil {
+		rt.beginPrefetch("list_reminders", gen)
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					rt.logTool("list_reminders", "panicked", false)
+					rt.discardPrefetch("list_reminders", gen)
+				}
+			}()
+			out, err := rt.listReminders()
+			rt.storePrefetchGen(ctx, "list_reminders", out, err, gen)
+		}()
+	}
+	if rt.Events != nil {
+		rt.beginPrefetch(eKey, gen)
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					rt.logTool("list_events", "panicked", false)
+					rt.discardPrefetch(eKey, gen)
+				}
+			}()
+			out, err := rt.listEvents(ctx, cfg, start, end)
+			rt.storePrefetchGen(ctx, eKey, out, err, gen)
+		}()
+	}
+}
+
+// prefetchGen reads the current prefetch generation.
+func (rt *Runtime) prefetchGen() uint64 {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.prefGen
+}
+
+// beginPrefetch registers an in-flight record for key, stamped with the
+// CAPTURED generation gen — the one the goroutine will store under
+// (3.3 rev 16). Stamping rt.prefGen here instead would orphan the record
+// whenever an invalidation lands between Prefetch's gen capture and this
+// registration: the goroutine's gen would never match, nobody would ever
+// close the channel, and a waiter would block forever. A live record for
+// the key is closed before it is replaced, so its waiter is released
+// rather than orphaned (3.3 rev 16). exec waits on the record's channel
+// instead of starting a second, overlapping read (3.3 rev 14).
+func (rt *Runtime) beginPrefetch(key string, gen uint64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.prefDone == nil {
+		rt.prefDone = map[string]prefRecord{}
+	}
+	if old, ok := rt.prefDone[key]; ok {
+		close(old.ch)
+	}
+	rt.prefDone[key] = prefRecord{ch: make(chan struct{}), gen: gen}
+}
+
+// storePrefetch keeps an outcome only when the read succeeded (ok) and the
+// ctx is still live, in a direct store with no generation to check. The
+// prefetch goroutines use storePrefetchGen.
+func (rt *Runtime) storePrefetch(ctx context.Context, key string, out outcome, err error) {
+	rt.storePrefetchGen(ctx, key, out, err, rt.prefetchGen())
+}
+
+// storePrefetchGen keeps an outcome only when the read succeeded (ok), the
+// ctx is still live, and the generation still matches the one captured at
+// Prefetch start — a same-turn write (or TurnBegin) bumps it, discarding a
+// snapshot that would otherwise store after the write (3.3 rev 14). All
+// checks share one rt.mu critical section with the store, so a cancelled or
+// invalidated prefetch cannot store late. Only the record whose gen equals
+// the captured gen is closed and deleted: a record with a different gen
+// belongs to a later turn — closing it would release that turn's waiter
+// early and let exec start a second read (3.3 rev 15). The record is
+// closed even when this store is stale (gen != rt.prefGen): it stores
+// nothing, but the waiter must be released or it blocks forever
+// (3.3 rev 16).
+func (rt *Runtime) storePrefetchGen(ctx context.Context, key string, out outcome, err error, gen uint64) {
+	rt.mu.Lock()
+	if rec, ok := rt.prefDone[key]; ok && rec.gen == gen {
+		delete(rt.prefDone, key)
+		close(rec.ch)
+	}
+	if err != nil || !out.ok || ctx == nil || ctx.Err() != nil || gen != rt.prefGen {
+		rt.mu.Unlock()
+		return
+	}
+	if rt.prefetch == nil {
+		rt.prefetch = map[string]prefOutcome{}
+	}
+	rt.prefetch[key] = prefOutcome{out: out, gen: gen}
+	rt.mu.Unlock()
+}
+
+// discardPrefetch closes and drops key's in-flight record without storing
+// (the prefetch goroutine panicked), but only when the record's gen equals
+// the captured gen — a later turn's record is left alone (3.3 rev 15).
+func (rt *Runtime) discardPrefetch(key string, gen uint64) {
+	rt.mu.Lock()
+	if rec, ok := rt.prefDone[key]; ok && rec.gen == gen {
+		delete(rt.prefDone, key)
+		close(rec.ch)
+	}
+	rt.mu.Unlock()
+}
+
+// prefetchWaitBound bounds the ctx-done escape in waitPrefetch: a waiter
+// whose ctx has ended still waits for the record to close (so it never
+// starts a second, overlapping read), but never longer than this. With the
+// captured-gen stamp and close-on-replace, the goroutine always closes its
+// record when it finishes; the bound is only a backstop against a record
+// nothing can close (3.3 rev 16).
+const prefetchWaitBound = 30 * time.Second
+
+// takePrefetch consumes a prefetched outcome. It takes rt.mu: storePrefetch
+// writes the same map, and an unsynchronised read would be a Go "concurrent
+// map read and map write" panic, not a wrong answer. The delete is what makes
+// the entry single-use. With genCheck, an outcome whose stored gen differs
+// is left in place and reported as a miss — a waiter consumes only its own
+// generation's outcome (3.3 rev 16).
+func (rt *Runtime) takePrefetch(key string) (outcome, bool) {
+	return rt.takePrefetchGen(key, 0, false)
+}
+
+func (rt *Runtime) takePrefetchGen(key string, gen uint64, genCheck bool) (outcome, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	po, ok := rt.prefetch[key]
+	if !ok {
+		return outcome{}, false
+	}
+	if genCheck && po.gen != gen {
+		return outcome{}, false
+	}
+	delete(rt.prefetch, key)
+	return po.out, true
+}
+
+// inflightPrefetch returns key's in-flight record, if any. The caller waits
+// on its channel WITHOUT holding rt.mu (storePrefetch needs the lock to
+// close it).
+func (rt *Runtime) inflightPrefetch(key string) (prefRecord, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rec, ok := rt.prefDone[key]
+	return rec, ok
+}
+
+// waitPrefetch waits for key's in-flight prefetch and then consumes its
+// outcome. It reports false when no prefetch is in flight, or when the
+// prefetch stored nothing — the caller then does its own read, which cannot
+// overlap the finished prefetch. When ctx ends during the wait it still
+// waits for the record to close before consuming (3.3 rev 15): listReminders
+// ignores ctx, so cancelling cannot be relied on to stop the goroutine, and
+// returning early would let exec start a second read while the prefetch is
+// still running. That post-ctx wait is BOUNDED (prefetchWaitBound) so a
+// waiter can never block forever on a record nothing closes (3.3 rev 16).
+// The outcome is consumed only when its stored gen matches the record
+// waited on — never a later turn's data (3.3 rev 16).
+func (rt *Runtime) waitPrefetch(ctx context.Context, key string) (outcome, bool) {
+	if out, ok := rt.takePrefetch(key); ok {
+		return out, true
+	}
+	rec, ok := rt.inflightPrefetch(key)
+	if !ok {
+		return outcome{}, false
+	}
+	select {
+	case <-rec.ch:
+	case <-ctx.Done():
+		// The wait must not start a second read while the goroutine runs,
+		// and it must not report a miss while an outcome is landing: wait
+		// for the record to close (bounded — see prefetchWaitBound), then
+		// fall through and consume what the goroutine stored (3.3 rev 15).
+		// Returning false at once would leave the landed outcome for the
+		// NEXT lookup to take (a stale hit), and would send exec to read
+		// on a dead ctx.
+		timer := time.NewTimer(prefetchWaitBound)
+		select {
+		case <-rec.ch:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	// The record closed (or the bound expired): consume only this gen's
+	// outcome. A store from an older gen stored nothing (gen check in
+	// storePrefetchGen), and TurnBegin/invalidatePrefetch close the channel
+	// without storing — the gen-checked take then misses (or leaves a later
+	// turn's entry untouched) and the caller re-reads.
+	return rt.takePrefetchGen(key, rec.gen, true)
 }
 
 // CancelPending drops an unanswered confirmation. Silence and the button call it.
@@ -164,13 +426,15 @@ func (rt *Runtime) speakCalls(ctx context.Context, cfg opendotcfg.File, calls []
 	var lastExact, endExact string
 	anyEnd := false
 	for _, call := range calls {
+		started := time.Now()
 		out, err := rt.exec(ctx, cfg, call)
+		ms := time.Since(started).Milliseconds()
 		if err != nil {
 			safe := redact.Apply(err.Error(), secrets)
-			rt.logTool(call.Name, safe, false)
+			rt.logTool(call.Name, safe, false, ms)
 			return safe, anyEnd
 		}
-		rt.logTool(call.Name, out.log, out.ok)
+		rt.logTool(call.Name, out.log, out.ok, ms)
 		if out.end {
 			anyEnd = true
 			if out.exact != "" {
@@ -415,7 +679,19 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 	case "update_contact":
 		return rt.updateContact(ctx, arg(call.Args, "name"), arg(call.Args, "email"), arg(call.Args, "phone"))
 	case "list_events":
-		return rt.listEvents(ctx, cfg, arg(call.Args, "start"), arg(call.Args, "end"))
+		start, end := arg(call.Args, "start"), arg(call.Args, "end")
+		loc, lerr := cfg.Zone()
+		if lerr != nil {
+			loc = time.Local
+		}
+		s, e, rerr := rangeOrToday(rt.now(), loc, start, end)
+		if rerr == nil {
+			key := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+			if out, ok := rt.waitPrefetch(ctx, key); ok {
+				return out, nil
+			}
+		}
+		return rt.listEvents(ctx, cfg, start, end)
 	case "create_event", "update_event":
 		return rt.createEvent(arg(call.Args, "title"), arg(call.Args, "start"), arg(call.Args, "end"), arg(call.Args, "alarm_minutes"))
 	case "delete_event":
@@ -423,6 +699,9 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 	case "set_reminder":
 		return rt.setReminder(cfg, arg(call.Args, "text"), arg(call.Args, "when"))
 	case "list_reminders":
+		if out, ok := rt.waitPrefetch(ctx, "list_reminders"); ok {
+			return out, nil
+		}
 		return rt.listReminders()
 	case "cancel_reminder":
 		return rt.cancelReminder(arg(call.Args, "text"))
@@ -1305,6 +1584,7 @@ func (rt *Runtime) createEvent(title, start, end, alarm string) (outcome, error)
 		if err := rt.PutEvent(ctx, ev); err != nil {
 			return "I could not save the event.", err
 		}
+		rt.invalidatePrefetch()
 		if mins > 0 {
 			rt.noteAlert(uid, title, st.Add(-ev.Alarm))
 		}
@@ -1327,6 +1607,7 @@ func (rt *Runtime) deleteEvent(uid, title string) (outcome, error) {
 		if err := rt.DelEvent(ctx, uid); err != nil {
 			return "I could not delete that.", err
 		}
+		rt.invalidatePrefetch()
 		return "Deleted " + label + ".", nil
 	}, nil), nil
 }
@@ -1347,14 +1628,19 @@ func (rt *Runtime) setReminder(cfg opendotcfg.File, text, when string) (outcome,
 	if err != nil {
 		return outcome{}, err
 	}
+	rt.invalidatePrefetch()
 	return outcome{text: "Reminder set: " + item.Text, exact: "I'll remind you: " + withFullStop(item.Text), log: "set", ok: true}, nil
 }
+
+// remindList reads the reminder book. Tests replace it to panic (the
+// prefetch panic-recover guard). Same seam idiom as sayLine in start.go.
+var remindList = func(b *remind.Book) ([]remind.Item, error) { return b.List() }
 
 func (rt *Runtime) listReminders() (outcome, error) {
 	if rt.Remind == nil {
 		return outcome{}, errors.New("reminders are not available")
 	}
-	items, err := rt.Remind.List()
+	items, err := remindList(rt.Remind)
 	if err != nil {
 		return outcome{}, err
 	}
@@ -1376,6 +1662,7 @@ func (rt *Runtime) cancelReminder(text string) (outcome, error) {
 	if err != nil {
 		return outcome{text: err.Error(), log: "failed", ok: false}, err
 	}
+	rt.invalidatePrefetch()
 	return outcome{text: "Cancelled " + it.Text, exact: "Cancelled " + withFullStop(it.Text), log: "cancel", ok: true}, nil
 }
 
@@ -1478,12 +1765,16 @@ func (rt *Runtime) writeAlerts(all []alert) {
 	_ = os.WriteFile(rt.AlertsPath, append(raw, '\n'), 0o600)
 }
 
-func (rt *Runtime) logTool(name, summary string, ok bool) {
+func (rt *Runtime) logTool(name, summary string, ok bool, ms ...int64) {
 	if rt.LogPath == "" {
 		return
 	}
 	summary = redact.Apply(summary, rt.cfg().Secrets())
-	line := fmt.Sprintf("{\"at\":%q,\"tool\":%q,\"ok\":%t,\"summary\":%q}\n", rt.now().Format(time.RFC3339), name, ok, summary)
+	var elapsed int64
+	if len(ms) > 0 {
+		elapsed = ms[0]
+	}
+	line := fmt.Sprintf("{\"at\":%q,\"tool\":%q,\"ok\":%t,\"summary\":%q,\"ms\":%d}\n", rt.now().Format(time.RFC3339), name, ok, summary, elapsed)
 	f, err := os.OpenFile(rt.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return

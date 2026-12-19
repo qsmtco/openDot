@@ -522,6 +522,9 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	next.WakeModel = f.Get("wakeModel")
 	next.MemoryOn = f.Get("memoryOn") == "1"
+	next.AckPrefetch = f.Get("ackPrefetch") == "1"
+	next.AckSideTalk = f.Get("ackSideTalk") == "1"
+	next.AckFastPath = f.Get("ackFastPath") == "1"
 	if n, err := strconv.Atoi(f.Get("recentTurns")); err == nil {
 		if n < 10 {
 			n = 10
@@ -592,6 +595,9 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("system", a.System != b.System)
 	add("wakeModel", a.WakeModel != b.WakeModel)
 	add("memoryOn", a.MemoryOn != b.MemoryOn)
+	add("ackPrefetch", a.AckPrefetch != b.AckPrefetch)
+	add("ackSideTalk", a.AckSideTalk != b.AckSideTalk)
+	add("ackFastPath", a.AckFastPath != b.AckFastPath)
 	add("recentTurns", a.RecentTurns != b.RecentTurns)
 	add("volume", a.Volume != b.Volume)
 	return out

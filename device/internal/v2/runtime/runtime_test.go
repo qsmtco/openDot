@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -20,6 +21,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/v2/dav"
 	"github.com/wilbowes/EchoMuse/internal/v2/llm"
 	"github.com/wilbowes/EchoMuse/internal/v2/mem"
+	"github.com/wilbowes/EchoMuse/internal/v2/remind"
 )
 
 func TestConfirmBeforeSendAndPhoneHidden(t *testing.T) {
@@ -2349,5 +2351,1104 @@ func TestUpdateContactPrefersUniqueExactMatch(t *testing.T) {
 	text, err = rt.pending.run(ctx)
 	if err == nil || text != "I could not save the contact." || puts != 0 {
 		t.Fatalf("no exact: %q %v puts=%d", text, err, puts)
+	}
+}
+
+func waitPrefetch(t *testing.T, rt *Runtime, key string) outcome {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rt.mu.Lock()
+		po, ok := rt.prefetch[key]
+		rt.mu.Unlock()
+		if ok {
+			return po.out
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("prefetch %q never stored", key)
+	return outcome{}
+}
+
+func prefetchRuntime(t *testing.T, events func(ctx context.Context, start, end time.Time) ([]dav.Event, error)) (*Runtime, opendotcfg.File, *remind.Book) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	book := &remind.Book{Path: filepath.Join(dir, "reminders.json")}
+	at := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	if _, err := book.Add("water the plants", at, 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		Remind:     book,
+		Events:     events,
+	}
+	return rt, opendotcfg.Read(cfgPath), book
+}
+
+func TestPrefetchServesListRemindersAndTodayCalendar(t *testing.T) {
+	calls := 0
+	rt, cfg, book := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		calls++
+		return []dav.Event{{Title: "Lunch", Start: time.Now()}}, nil
+	})
+	rt.TurnBegin() // production calls TurnBegin before runAck (respond.go:50)
+	rt.Prefetch(context.Background(), "lookup")
+	rem := waitPrefetch(t, rt, "list_reminders")
+	// Change the book after the prefetch is stored: a cache hit returns rem
+	// (no "call mum"); a miss re-reads and would contain it. This is what
+	// distinguishes a hit from a byte-identical re-read.
+	if _, err := book.Add("call mum", time.Now().Add(48*time.Hour).Truncate(time.Second), 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+	if err != nil || out != rem || !strings.Contains(out.text, "water the plants") || strings.Contains(out.text, "call mum") {
+		t.Fatalf("list_reminders exec: %+v %v want %+v (no call mum)", out, err, rem)
+	}
+	// Single-use: the second call re-reads the book and now sees call mum.
+	out2, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+	if err != nil || !strings.Contains(out2.text, "call mum") || !strings.Contains(out2.text, "water the plants") {
+		t.Fatalf("second list_reminders: %+v %v", out2, err)
+	}
+	loc, lerr := cfg.Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	ev := waitPrefetch(t, rt, ekey)
+	before := calls
+	outEv, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_events", Args: `{}`})
+	if err != nil || outEv != ev || calls != before {
+		t.Fatalf("list_events exec: %+v %v calls=%d want %d", outEv, err, calls, before)
+	}
+	// Consumed: a further call hits the calendar again.
+	outEv2, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_events", Args: `{}`})
+	if err != nil || calls != before+1 || !strings.Contains(outEv2.text, "Lunch") {
+		t.Fatalf("second list_events: %+v %v calls=%d", outEv2, err, calls)
+	}
+}
+
+func TestPrefetchKeyMatchesTheWindowItRead(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var gotStart, gotEnd time.Time
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "Europe/Berlin"
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		Now: func() time.Time {
+			n++
+			if n == 1 {
+				return time.Date(2026, 12, 17, 23, 59, 59, 900_000_000, loc)
+			}
+			return time.Date(2026, 12, 18, 0, 0, 0, 100_000_000, loc)
+		},
+		Events: func(_ context.Context, start, end time.Time) ([]dav.Event, error) {
+			gotStart, gotEnd = start, end
+			return []dav.Event{{Title: "Lunch"}}, nil
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	day1 := time.Date(2026, 12, 17, 0, 0, 0, 0, loc)
+	day2 := day1.Add(24 * time.Hour)
+	key := "list_events|" + day1.Format(time.RFC3339) + "|" + day2.Format(time.RFC3339)
+	waitPrefetch(t, rt, key)
+	if !gotStart.Equal(day1) || !gotEnd.Equal(day2) {
+		t.Fatalf("read window %s..%s, key names %s..%s", gotStart.Format(time.RFC3339), gotEnd.Format(time.RFC3339), day1.Format(time.RFC3339), day2.Format(time.RFC3339))
+	}
+	if gotStart.Format(time.RFC3339) != day1.Format(time.RFC3339) || gotEnd.Format(time.RFC3339) != day2.Format(time.RFC3339) {
+		t.Fatalf("read strings %s|%s not byte-identical to key", gotStart.Format(time.RFC3339), gotEnd.Format(time.RFC3339))
+	}
+}
+
+func TestPrefetchDropsErrorsAndTurnBeginClears(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Error outcome: not cached, so exec falls through to the real call.
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		Events: func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+			return nil, errors.New("calendar down")
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	// Give the goroutine a chance to (not) store, then store a good one directly.
+	time.Sleep(20 * time.Millisecond)
+	// Assert on the REAL computed today-key (3.3 rev 14): removing
+	// storePrefetchGen's out.ok guard would cache the error outcome under
+	// this key and fail here.
+	loc, lerr := rt.cfg().Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	rt.mu.Lock()
+	if _, ok := rt.prefetch[ekey]; ok {
+		t.Fatal("error outcome cached at the real key")
+	}
+	rt.mu.Unlock()
+	rt.storePrefetch(context.Background(), "list_reminders", outcome{text: "x", ok: true}, nil)
+	rt.TurnBegin()
+	rt.mu.Lock()
+	if len(rt.prefetch) != 0 {
+		t.Fatalf("TurnBegin left %d entries", len(rt.prefetch))
+	}
+	rt.mu.Unlock()
+	// ok:false is dropped too.
+	rt.storePrefetch(context.Background(), "list_reminders", outcome{text: "x", ok: false}, nil)
+	rt.mu.Lock()
+	_, ok := rt.prefetch["list_reminders"]
+	rt.mu.Unlock()
+	if ok {
+		t.Fatal("ok:false outcome cached")
+	}
+	// Cancelled ctx: nothing stored even on success.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rt.storePrefetch(cctx, "list_reminders", outcome{text: "x", ok: true}, nil)
+	rt.mu.Lock()
+	_, ok = rt.prefetch["list_reminders"]
+	rt.mu.Unlock()
+	if ok {
+		t.Fatal("cancelled prefetch stored")
+	}
+}
+
+func TestPrefetchHitsWithANonLocalZone(t *testing.T) {
+	// No t.Parallel(): time.Local is a package-level var.
+	oldLocal := time.Local
+	time.Local = time.FixedZone("TEST", 0)
+	t.Cleanup(func() { time.Local = oldLocal })
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	f := opendotcfg.Defaults()
+	f.V2.Timezone = "Europe/Berlin"
+	if err := opendotcfg.Save(cfgPath, f); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		Now:        func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.Local) },
+		Events: func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+			calls++
+			return []dav.Event{{Title: "Lunch"}}, nil
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, e, _ := rangeOrToday(rt.now(), berlin, "", "")
+	key := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	want := waitPrefetch(t, rt, key)
+	before := calls
+	out, err := rt.exec(context.Background(), opendotcfg.Read(cfgPath), llm.Call{Name: "list_events", Args: `{}`})
+	if err != nil || out != want || calls != before {
+		t.Fatalf("exec: %+v %v calls=%d want %d (key %s)", out, err, calls, before, key)
+	}
+}
+
+func TestLogToolLineCarriesMs(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "tool.log")
+	// A tool that actually takes time, so a zeroed ms cannot pass: the stub
+	// sleeps 60ms and the assertion floor is 30ms (half the sleep, generous
+	// margin against scheduling jitter shortening the measured elapsed).
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    logPath,
+		Events: func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+			time.Sleep(60 * time.Millisecond)
+			return []dav.Event{{Title: "Lunch"}}, nil
+		},
+	}
+	rt.speakCalls(context.Background(), rt.cfg(), []llm.Call{{Name: "list_events", Args: `{}`}}, nil)
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var msVal *float64
+	for _, ln := range lines {
+		if ln == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(ln), &m); err != nil {
+			t.Fatalf("log line not JSON: %v (%s)", err, ln)
+		}
+		if v, ok := m["ms"].(float64); ok {
+			msVal = &v
+		}
+	}
+	if msVal == nil {
+		t.Fatalf("no ms field in %q", string(raw))
+	}
+	if *msVal < 30 {
+		t.Fatalf("ms=%v, want >=30 for a 60ms-sleeping tool (a zeroed measurement must fail)", *msVal)
+	}
+	// Existing fields preserved.
+	var m map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"at", "tool", "ok", "summary"} {
+		if _, ok := m[k]; !ok {
+			t.Fatalf("missing %q in %v", k, m)
+		}
+	}
+}
+
+func TestPrefetchInvalidatedBySameTurnWrite(t *testing.T) {
+	when := time.Now().Add(2 * time.Hour).Format(time.RFC3339)
+	// set_reminder then list_reminders in one turn: the write invalidates
+	// the stored snapshot, so the list re-reads and the confirmation wins.
+	rt, cfg, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		return []dav.Event{{Title: "Lunch"}}, nil
+	})
+	// Empty the seed reminder so the prefetched snapshot says "No reminders.".
+	gen1 := rt.prefetchGen()
+	rt.mu.Lock()
+	rt.prefetch = map[string]prefOutcome{"list_reminders": {out: outcome{text: "No reminders.", exact: "No reminders.", log: "none", ok: true}, gen: gen1}}
+	rt.mu.Unlock()
+	say, _ := rt.speakCalls(context.Background(), cfg, []llm.Call{
+		{Name: "set_reminder", Args: `{"text":"call the dentist","when":"` + when + `"}`},
+		{Name: "list_reminders", Args: `{}`},
+	}, nil)
+	if say != "I'll remind you: call the dentist." {
+		t.Fatalf("set+list spoke %q, want the write confirmation", say)
+	}
+	// cancel_reminder then list_reminders: same rule.
+	rt2, cfg2, book2 := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		return nil, nil
+	})
+	// The snapshot is the book's real list (one item, no exact), so a stale
+	// hit leaves the cancel's exact as the spoken text while a fresh read
+	// speaks the empty list's exact.
+	snap2, err := rt2.listReminders()
+	if err != nil || !strings.Contains(snap2.text, "water the plants") {
+		t.Fatalf("snapshot %+v %v", snap2, err)
+	}
+	gen2 := rt2.prefetchGen()
+	rt2.mu.Lock()
+	rt2.prefetch = map[string]prefOutcome{"list_reminders": {out: snap2, gen: gen2}}
+	rt2.mu.Unlock()
+	say2, _ := rt2.speakCalls(context.Background(), cfg2, []llm.Call{
+		{Name: "cancel_reminder", Args: `{"text":"water"}`},
+		{Name: "list_reminders", Args: `{}`},
+	}, nil)
+	if say2 != "No reminders." {
+		t.Fatalf("cancel+list spoke %q, want the fresh empty list", say2)
+	}
+	_ = book2
+	// Staged create_event committed by confirm, then list_events.
+	var puts int
+	rt3, cfg3, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		if puts == 0 {
+			return nil, nil
+		}
+		return []dav.Event{{Title: "Dentist"}}, nil
+	})
+	rt3.PutEvent = func(context.Context, dav.Event) error { puts++; return nil }
+	loc, lerr := cfg3.Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(rt3.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	gen3 := rt3.prefetchGen()
+	rt3.mu.Lock()
+	rt3.prefetch = map[string]prefOutcome{ekey: {out: outcome{text: "Nothing on then.", exact: "Nothing on then.", log: "none", ok: true}, gen: gen3}}
+	rt3.mu.Unlock()
+	start := time.Now().Add(time.Hour).Format(time.RFC3339)
+	if _, err := rt3.createEvent("Dentist", start, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// stage() marks thisTurn; a real next turn (Decide) clears it before
+	// confirm_action is allowed.
+	rt3.mu.Lock()
+	rt3.thisTurn = false
+	rt3.mu.Unlock()
+	if _, err := rt3.confirm(context.Background(), "yes"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := rt3.exec(context.Background(), cfg3, llm.Call{Name: "list_events", Args: `{}`})
+	if err != nil || !strings.Contains(out.text, "Dentist") || out.text == "Nothing on then." {
+		t.Fatalf("create+list_events: %+v %v puts=%d", out, err, puts)
+	}
+}
+
+func TestPrefetchNoSecondReadWhileInflight(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	calls := 0
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		Events: func(ctx context.Context, start, end time.Time) ([]dav.Event, error) {
+			calls++
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return []dav.Event{{Title: "Lunch"}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	<-entered
+	// exec must wait for the in-flight read, not start a second one.
+	done := make(chan outcome, 1)
+	go func() {
+		out, err := rt.exec(context.Background(), rt.cfg(), llm.Call{Name: "list_events", Args: `{}`})
+		if err != nil {
+			done <- outcome{text: "ERR:" + err.Error()}
+			return
+		}
+		done <- out
+	}()
+	select {
+	case out := <-done:
+		t.Fatalf("exec returned early (%+v) while the prefetch was in flight — second read?", out)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d while in flight, want 1", calls)
+	}
+	close(release)
+	select {
+	case out := <-done:
+		if !strings.Contains(out.text, "Lunch") {
+			t.Fatalf("exec out %+v, want Lunch", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("exec never consumed the in-flight prefetch")
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d total, want 1 (no second read)", calls)
+	}
+}
+
+func TestPrefetchInflightDiscardedAfterWrite(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	book := &remind.Book{Path: filepath.Join(dir, "reminders.json")}
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		Remind:     book,
+		Events: func(ctx context.Context, start, end time.Time) ([]dav.Event, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return []dav.Event{{Title: "Stale"}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	rt.Prefetch(context.Background(), "lookup")
+	<-entered
+	// Grab the real today-key's done channel before the write, so the test
+	// waits for the store attempt itself rather than polling a literal key.
+	loc, lerr := rt.cfg().Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	rt.mu.Lock()
+	rec, inflight := rt.prefDone[ekey]
+	doneCh := rec.ch
+	rt.mu.Unlock()
+	if !inflight {
+		t.Fatalf("no in-flight record for %s", ekey)
+	}
+	// A same-turn write commits while the prefetch is still in flight.
+	if _, err := rt.setReminder(opendotcfg.Read(cfgPath), "call the dentist", time.Now().Add(2*time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight record never closed after the write")
+	}
+	// The store attempt is over: nothing is cached under the real key.
+	rt.mu.Lock()
+	_, cached := rt.prefetch[ekey]
+	rt.mu.Unlock()
+	if cached {
+		t.Fatal("in-flight snapshot stored after the write (generation check missing)")
+	}
+	// And the real list re-reads rather than serving the stale snapshot.
+	out, err := rt.exec(context.Background(), rt.cfg(), llm.Call{Name: "list_reminders", Args: `{}`})
+	if err != nil || !strings.Contains(out.text, "call the dentist") {
+		t.Fatalf("list after write: %+v %v", out, err)
+	}
+}
+
+func TestPrefetchInflightRemindersWaited(t *testing.T) {
+	rt, cfg, _ := prefetchRuntime(t, nil)
+	// An in-flight reminder prefetch whose store has not landed yet.
+	rt.beginPrefetch("list_reminders", rt.prefetchGen())
+	done := make(chan outcome, 1)
+	go func() {
+		out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+		if err != nil {
+			done <- outcome{text: "ERR:" + err.Error()}
+			return
+		}
+		done <- out
+	}()
+	select {
+	case out := <-done:
+		t.Fatalf("exec returned early (%+v) while the reminder prefetch was in flight — second read?", out)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// The prefetch lands: exec must consume its outcome, not read the book.
+	rt.storePrefetchGen(context.Background(), "list_reminders",
+		outcome{text: "in-flight reminder list", log: "list", ok: true}, nil, rt.prefetchGen())
+	select {
+	case out := <-done:
+		if !strings.Contains(out.text, "in-flight reminder list") {
+			t.Fatalf("exec out %+v, want the in-flight prefetch outcome", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("exec never consumed the in-flight reminder prefetch")
+	}
+}
+
+func TestFireRemindersInvalidatesPrefetch(t *testing.T) {
+	rt, cfg, book := prefetchRuntime(t, nil)
+	// sayLine seam (start.go): the ticker's turn.Say gate, replaced so the
+	// due reminder "fires" without a voice session.
+	prevSay := sayLine
+	sayLine = func(context.Context, string) bool { return true }
+	t.Cleanup(func() { sayLine = prevSay })
+	// Both clocks past the seeded reminder's At (now+24h): rt.now() decides
+	// due-ness in fireReminders, book.Now validated the seed's Add. With
+	// only one pinned the reminder is not due and nothing is cancelled.
+	due := time.Now().Add(25 * time.Hour).Truncate(time.Second)
+	book.Now = func() time.Time { return due }
+	rt.Now = func() time.Time { return due }
+	// Seed snapshot names the soon-to-fire reminder.
+	genT := rt.prefetchGen()
+	rt.mu.Lock()
+	rt.prefetch = map[string]prefOutcome{"list_reminders": {out: outcome{text: "water the plants at X\n", log: "list", ok: true}, gen: genT}}
+	rt.mu.Unlock()
+	rt.fireReminders(context.Background())
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.text, "water the plants") {
+		t.Fatalf("list after ticker fire spoke the fired reminder %q (snapshot served)", out.text)
+	}
+	if out.text != "No reminders." {
+		t.Fatalf("list after ticker fire = %q, want the re-read %q", out.text, "No reminders.")
+	}
+}
+
+// firedLogLines returns the LogPath lines containing "panicked", polling
+// briefly because the prefetch goroutine logs before it discards.
+func firedLogLines(t *testing.T, path string) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, _ := os.ReadFile(path)
+		var hits []string
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(line, "panicked") {
+				hits = append(hits, line)
+			}
+		}
+		if len(hits) > 0 || time.Now().After(deadline) {
+			return hits
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPrefetchPanicRecover(t *testing.T) {
+	// Events panics (C2): logged "panicked", nothing stored.
+	evRt, _, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		panic("boom")
+	})
+	evRt.Prefetch(context.Background(), "lookup")
+	// The other key's day window names the key the events goroutine used.
+	loc, lerr := evRt.cfg().Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(evRt.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		evRt.mu.Lock()
+		_, inflight := evRt.prefDone[ekey]
+		evRt.mu.Unlock()
+		if !inflight {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("events prefetch record never discarded after panic")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	evRt.mu.Lock()
+	_, cached := evRt.prefetch[ekey]
+	evRt.mu.Unlock()
+	if cached {
+		t.Fatal("panicking events prefetch stored an outcome")
+	}
+	hits := firedLogLines(t, evRt.LogPath)
+	found := false
+	for _, h := range hits {
+		if strings.Contains(h, `"list_events"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no panicked log line for list_events in %v", hits)
+	}
+	// Remind panics (C1), via the remindList seam: logged, nothing stored.
+	remRt, _, _ := prefetchRuntime(t, nil)
+	prevList := remindList
+	remindList = func(*remind.Book) ([]remind.Item, error) { panic("boom") }
+	t.Cleanup(func() { remindList = prevList })
+	remRt.Prefetch(context.Background(), "lookup")
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		remRt.mu.Lock()
+		_, inflight := remRt.prefDone["list_reminders"]
+		remRt.mu.Unlock()
+		if !inflight {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("reminders prefetch record never discarded after panic")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	remRt.mu.Lock()
+	_, cached = remRt.prefetch["list_reminders"]
+	remRt.mu.Unlock()
+	if cached {
+		t.Fatal("panicking reminders prefetch stored an outcome")
+	}
+	hits = firedLogLines(t, remRt.LogPath)
+	found = false
+	for _, h := range hits {
+		if strings.Contains(h, `"list_reminders"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no panicked log line for list_reminders in %v", hits)
+	}
+}
+
+func TestPrefetchDeleteEventInvalidates(t *testing.T) {
+	// delete_event at commit invalidates (A4): stage, seed a stale
+	// snapshot, confirm yes, then the list must re-read (no stale title).
+	var dels int
+	rt, cfg, _ := prefetchRuntime(t, func(context.Context, time.Time, time.Time) ([]dav.Event, error) {
+		if dels == 0 {
+			return []dav.Event{{Title: "Stale"}}, nil
+		}
+		return []dav.Event{{Title: "Fresh"}}, nil
+	})
+	rt.DelEvent = func(context.Context, string) error { dels++; return nil }
+	loc, lerr := cfg.Zone()
+	if lerr != nil {
+		loc = time.Local
+	}
+	s, e, _ := rangeOrToday(rt.now(), loc, "", "")
+	ekey := "list_events|" + s.Format(time.RFC3339) + "|" + e.Format(time.RFC3339)
+	genS := rt.prefetchGen()
+	rt.mu.Lock()
+	rt.prefetch = map[string]prefOutcome{ekey: {out: outcome{text: "Stale", log: "list", ok: true}, gen: genS}}
+	rt.mu.Unlock()
+	if _, err := rt.deleteEvent("uid-1", "Stale"); err != nil {
+		t.Fatal(err)
+	}
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	if _, err := rt.confirm(context.Background(), "yes"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_events", Args: `{}`})
+	if err != nil || !strings.Contains(out.text, "Fresh") {
+		t.Fatalf("list after delete commit: %+v %v dels=%d", out, err, dels)
+	}
+}
+
+func TestPrefetchTurnBeginBumpsGeneration(t *testing.T) {
+	// TurnBegin must bump prefGen (A6): a store carrying the pre-TurnBegin
+	// gen is discarded even when it lands after the new turn began.
+	rt, _, _ := prefetchRuntime(t, nil)
+	genN := rt.prefetchGen()
+	rt.beginPrefetch("list_reminders", genN)
+	rt.TurnBegin()
+	rt.mu.Lock()
+	genNow := rt.prefGen
+	rt.mu.Unlock()
+	if genNow == genN {
+		t.Fatalf("TurnBegin did not bump prefGen (still %d)", genN)
+	}
+	rt.storePrefetchGen(context.Background(), "list_reminders",
+		outcome{text: "stale from turn N", log: "list", ok: true}, nil, genN)
+	rt.mu.Lock()
+	_, cached := rt.prefetch["list_reminders"]
+	rt.mu.Unlock()
+	if cached {
+		t.Fatal("late store from the previous turn landed in the new one")
+	}
+}
+
+func TestPrefetchNilCtxGuard(t *testing.T) {
+	// storePrefetchGen with a nil ctx stores nothing and does not panic (C3).
+	rt, _, _ := prefetchRuntime(t, nil)
+	rt.beginPrefetch("list_reminders", rt.prefetchGen())
+	rt.storePrefetchGen(nil, "list_reminders",
+		outcome{text: "x", log: "list", ok: true}, nil, rt.prefetchGen())
+	rt.mu.Lock()
+	_, cached := rt.prefetch["list_reminders"]
+	rt.mu.Unlock()
+	if cached {
+		t.Fatal("nil-ctx store cached an outcome")
+	}
+}
+
+func TestPrefetchCrossTurnRecordOwnership(t *testing.T) {
+	// Turn N's goroutine outliving its turn must not close turn N+1's
+	// record/channel, and turn N's waiter is released (rev 15 HIGH).
+	rt, cfg, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	// Turn N: an in-flight record, and a waiter blocked on it.
+	genN := rt.prefetchGen()
+	rt.beginPrefetch(key, genN)
+	rt.mu.Lock()
+	recN, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("turn N: no in-flight record")
+	}
+	waiterDone := make(chan struct{})
+	go func() {
+		defer close(waiterDone)
+		_, _ = rt.waitPrefetch(context.Background(), key)
+	}()
+	select {
+	case <-waiterDone:
+		t.Fatal("turn N waiter returned before its in-flight read finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Turn N+1 begins: TurnBegin closes N's channel (releasing N's waiter)
+	// and the new turn's Prefetch registers its own record.
+	rt.TurnBegin()
+	select {
+	case <-waiterDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn N waiter not released by TurnBegin closing its channel")
+	}
+	select {
+	case <-recN.ch:
+	default:
+		t.Fatal("turn N channel not closed when TurnBegin dropped it")
+	}
+	genN1 := rt.prefetchGen()
+	rt.beginPrefetch(key, genN1)
+	if genN1 == genN {
+		t.Fatal("gen did not change across TurnBegin")
+	}
+	rt.mu.Lock()
+	recN1, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("turn N+1: no in-flight record")
+	}
+	// Turn N's goroutine finally finishes and stores with its captured gen.
+	rt.storePrefetchGen(context.Background(), key,
+		outcome{text: "turn N stale", log: "list", ok: true}, nil, genN)
+	// Turn N+1's record and channel must be untouched.
+	rt.mu.Lock()
+	rec, present := rt.prefDone[key]
+	_, cachedN := rt.prefetch[key]
+	rt.mu.Unlock()
+	if !present || rec.ch != recN1.ch {
+		t.Fatalf("turn N store stole turn N+1's record (present=%v same=%v)", present, rec.ch == recN1.ch)
+	}
+	if cachedN {
+		t.Fatal("turn N goroutine stored into turn N+1's turn")
+	}
+	select {
+	case <-recN1.ch:
+		t.Fatal("turn N goroutine closed turn N+1's channel")
+	default:
+	}
+	// Turn N+1's exec still waits on its own in-flight read (no overlap),
+	// then consumes its outcome.
+	done := make(chan outcome, 1)
+	go func() {
+		out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+		if err != nil {
+			done <- outcome{text: "ERR:" + err.Error()}
+			return
+		}
+		done <- out
+	}()
+	select {
+	case out := <-done:
+		t.Fatalf("turn N+1 exec returned (%+v) while its prefetch was in flight — second read?", out)
+	case <-time.After(50 * time.Millisecond):
+	}
+	rt.storePrefetchGen(context.Background(), key,
+		outcome{text: "turn N+1 fresh", log: "list", ok: true}, nil, genN1)
+	select {
+	case out := <-done:
+		if !strings.Contains(out.text, "turn N+1 fresh") {
+			t.Fatalf("turn N+1 exec out %+v, want its own prefetch outcome", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn N+1 exec never consumed its prefetch")
+	}
+}
+
+func TestPrefetchCtxDoneDoesNotOverlap(t *testing.T) {
+	// The waiter's ctx ends before the store: no second read while the
+	// goroutine runs (rev 15 MEDIUM). listReminders ignores ctx, so the
+	// waiter must wait for the record to close.
+	rt, cfg, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	gen := rt.prefetchGen()
+	rt.beginPrefetch(key, gen)
+	release := make(chan struct{})
+	goroutineDone := make(chan struct{})
+	var mu sync.Mutex
+	var reads int
+	var overlap bool
+	// The "goroutine": blocked in its read until released, then stores.
+	go func() {
+		defer close(goroutineDone)
+		<-release
+		rt.storePrefetchGen(context.Background(), key,
+			outcome{text: "prefetched", log: "list", ok: true}, nil, gen)
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // ctx is already done before the wait starts
+	done := make(chan outcome, 1)
+	go func() {
+		out, ok := rt.waitPrefetch(ctx, key)
+		mu.Lock()
+		reads++
+		select {
+		case <-goroutineDone:
+		default:
+			overlap = true
+		}
+		mu.Unlock()
+		if !ok {
+			done <- outcome{text: "fallback-read"}
+			return
+		}
+		done <- out
+	}()
+	select {
+	case out := <-done:
+		mu.Lock()
+		r, ov := reads, overlap
+		mu.Unlock()
+		t.Fatalf("waitPrefetch returned early (%+v reads=%d overlap=%v) while the goroutine still ran", out, r, ov)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitPrefetch never returned after the goroutine stored")
+	}
+	mu.Lock()
+	r, ov := reads, overlap
+	mu.Unlock()
+	if ov {
+		t.Fatal("overlap: caller proceeded while the prefetch goroutine was still running")
+	}
+	if r != 1 {
+		t.Fatalf("reads=%d, want exactly 1 (no second read while in flight)", r)
+	}
+	// And exec itself, with a done ctx, does not start a second read
+	// while a fresh prefetch is in flight.
+	gen2 := rt.prefetchGen()
+	rt.beginPrefetch(key, gen2)
+	release2 := make(chan struct{})
+	go func() {
+		<-release2
+		rt.storePrefetchGen(context.Background(), key,
+			outcome{text: "prefetched2", log: "list", ok: true}, nil, gen2)
+	}()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	execDone := make(chan outcome, 1)
+	go func() {
+		out, err := rt.exec(ctx2, cfg, llm.Call{Name: "list_reminders", Args: `{}`})
+		if err != nil {
+			execDone <- outcome{text: "ERR:" + err.Error()}
+			return
+		}
+		execDone <- out
+	}()
+	select {
+	case out := <-execDone:
+		t.Fatalf("exec returned (%+v) while the prefetch was still in flight — second read started", out)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release2)
+	select {
+	case out := <-execDone:
+		// The waiter waited for the record to close and consumed the landed
+		// outcome: no second read, and no read on the dead ctx (which would
+		// speak "I cannot reach the calendar.").
+		if !strings.Contains(out.text, "prefetched2") {
+			t.Fatalf("exec out %+v, want the landed prefetch outcome", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("exec never returned after the prefetch finished")
+	}
+}
+
+func TestPrefetchNoOrphanOnRacingInvalidation(t *testing.T) {
+	// Capture gen, invalidate (the ticker racing Prefetch), THEN
+	// beginPrefetch: the record must carry the CAPTURED gen, the stale
+	// store must still close it, and a waiter must never block (rev 16).
+	rt, _, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	gen := rt.prefetchGen()
+	rt.invalidatePrefetch()
+	rt.beginPrefetch(key, gen)
+	rt.mu.Lock()
+	rec, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("no in-flight record after beginPrefetch")
+	}
+	if !ok || rec.gen != gen {
+		t.Fatalf("rec.gen = %d, want the captured gen %d (stamping rt.prefGen orphans the record)", rec.gen, gen)
+	}
+	// A waiter on the record must be released by the stale store.
+	waiterDone := make(chan struct{})
+	go func() {
+		defer close(waiterDone)
+		_, _ = rt.waitPrefetch(context.Background(), key)
+	}()
+	select {
+	case <-waiterDone:
+		t.Fatal("waiter returned before the store closed the record")
+	case <-time.After(50 * time.Millisecond):
+	}
+	// The goroutine's store: gen != rt.prefGen, so nothing is stored —
+	// but the record MUST close (3.3 rev 16).
+	rt.storePrefetchGen(context.Background(), key,
+		outcome{text: "stale", log: "list", ok: true}, nil, gen)
+	select {
+	case <-rec.ch:
+	default:
+		t.Fatal("stale store did not close the record — orphan")
+	}
+	select {
+	case <-waiterDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DEADLOCK: waitPrefetch blocked forever on the orphaned record")
+	}
+	rt.mu.Lock()
+	_, cached := rt.prefetch[key]
+	rt.mu.Unlock()
+	if cached {
+		t.Fatal("stale store cached its outcome")
+	}
+}
+
+func TestPrefetchConsumesOnlyOwnGen(t *testing.T) {
+	// A waiter on gen N must not return an outcome stored by gen N+1
+	// (measured: it returned "NEXT TURN DATA") (rev 16).
+	rt, _, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	genN := rt.prefetchGen()
+	rt.beginPrefetch(key, genN)
+	// The gen-N waiter blocks on the live record.
+	type res struct {
+		out outcome
+		ok  bool
+	}
+	waiterDone := make(chan res, 1)
+	go func() {
+		out, ok := rt.waitPrefetch(context.Background(), key)
+		waiterDone <- res{out, ok}
+	}()
+	select {
+	case r := <-waiterDone:
+		t.Fatalf("gen-N waiter returned (%+v) before its record closed", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Turn N+1 begins: TurnBegin closes gen N's record, releasing the
+	// waiter with a miss (nothing of gen N was stored).
+	rt.TurnBegin()
+	select {
+	case r := <-waiterDone:
+		if r.ok {
+			t.Fatalf("gen-N waiter consumed %q, want a miss", r.out.text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("gen-N waiter never released by TurnBegin")
+	}
+	// Turn N+1's prefetch lands under the same key.
+	genN1 := rt.prefetchGen()
+	rt.beginPrefetch(key, genN1)
+	rt.storePrefetchGen(context.Background(), key,
+		outcome{text: "NEXT TURN DATA", log: "list", ok: true}, nil, genN1)
+	// The gen-checked take against the mismatched entry must miss AND
+	// leave the entry in place (this is the assertion the mutant dies on:
+	// without the gen check it returns "NEXT TURN DATA" to gen N).
+	out2, ok2 := rt.takePrefetchGen(key, genN, true)
+	if ok2 {
+		t.Fatalf("takePrefetchGen(gen N) returned gen N+1's outcome %q", out2.text)
+	}
+	// The gen-N+1 waiter (a fresh exec) still gets its own outcome.
+	out3, ok3 := rt.takePrefetchGen(key, genN1, true)
+	if !ok3 || out3.text != "NEXT TURN DATA" {
+		t.Fatalf("gen N+1 waiter got %+v ok=%v, want its own outcome", out3, ok3)
+	}
+}
+
+func TestPrefetchBeginPrefetchClosesLiveRecord(t *testing.T) {
+	// A second beginPrefetch for a key with a live record must close the
+	// first channel — a waiter on it must be released, not orphaned
+	// (rev 16).
+	rt, _, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	gen := rt.prefetchGen()
+	rt.beginPrefetch(key, gen)
+	rt.mu.Lock()
+	first, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("no live record after first beginPrefetch")
+	}
+	// Replace the record (a second Prefetch for the same key).
+	rt.beginPrefetch(key, gen)
+	select {
+	case <-first.ch:
+	default:
+		t.Fatal("second beginPrefetch did not close the live record — waiter orphaned")
+	}
+	rt.mu.Lock()
+	second, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok || second.ch == first.ch {
+		t.Fatalf("replacement record missing or aliased (ok=%v same=%v)", ok, second.ch == first.ch)
+	}
+}
+
+func TestPrefetchDiscardPrefetchGenCheck(t *testing.T) {
+	// discardPrefetch must close only its own gen's record (rev 16): a
+	// stale-gen discard leaves the live record untouched; a matching-gen
+	// discard closes it.
+	rt, _, _ := prefetchRuntime(t, nil)
+	key := "list_reminders"
+	genN := rt.prefetchGen()
+	rt.beginPrefetch(key, genN)
+	rt.mu.Lock()
+	recN, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("no in-flight record (turn N)")
+	}
+	// Turn N+1's record replaces N's (beginPrefetch closes N's channel,
+	// releasing N's waiter — covered by the beginPrefetch test above).
+	rt.TurnBegin()
+	genN1 := rt.prefetchGen()
+	rt.beginPrefetch(key, genN1)
+	rt.mu.Lock()
+	recN1, ok := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !ok {
+		t.Fatal("no in-flight record (turn N+1)")
+	}
+	// Stale discard (gen N): must NOT close N+1's channel.
+	rt.discardPrefetch(key, genN)
+	select {
+	case <-recN1.ch:
+		t.Fatal("stale discardPrefetch closed turn N+1's channel")
+	default:
+	}
+	rt.mu.Lock()
+	_, present := rt.prefDone[key]
+	rt.mu.Unlock()
+	if !present {
+		t.Fatal("stale discardPrefetch deleted turn N+1's record")
+	}
+	// Matching discard (gen N+1): closes and deletes its own record.
+	rt.discardPrefetch(key, genN1)
+	select {
+	case <-recN1.ch:
+	default:
+		t.Fatal("matching discardPrefetch did not close its own record")
+	}
+	rt.mu.Lock()
+	_, present = rt.prefDone[key]
+	rt.mu.Unlock()
+	if present {
+		t.Fatal("matching discardPrefetch left the record in the map")
+	}
+	// And turn N's record was closed by TurnBegin, untouched by all this.
+	select {
+	case <-recN.ch:
+	default:
+		t.Fatal("turn N channel not closed by TurnBegin")
 	}
 }
