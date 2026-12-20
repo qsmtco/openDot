@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-20
 **Author:** Supervisor
-**Status:** Draft — for implementation (rev 3, audit rounds 1-2 folded in)
+**Status:** Draft — for implementation (rev 4, audit rounds 1-3 folded in)
 **Depends on:** `docs/specs/SPEC-caldav-collection-resolve.md` (shipped, v0.1.10)
 **Target branch:** main
 
@@ -266,9 +266,10 @@ Binary grows ~400 KB with `time/tzdata` (host build measured: 2,552,922 →
 - [ ] `DTSTART:…Z` and `DTSTART;VALUE=DATE:20261219` still parse.
 - [ ] An unknown TZID falls back to UTC, no error.
 - [ ] `ListEvents` keeps the event when the window is the local day.
-- [ ] `time/tzdata` is imported in `dav` (a test asserts
-      `time.LoadLocation("America/Los_Angeles")` resolves, so the import
-      cannot be dropped with CI still green).
+- [ ] `time/tzdata` is imported in `dav` (a **source scan** of the package's
+      non-test `.go` files asserts the `_ "time/tzdata"` import is present —
+      CI-killable; a `LoadLocation` assertion is NOT, because CI has
+      zoneinfo. See R-5 and the §8 note).
 - [ ] gofmt clean, vet clean, the five packages pass.
 
 ---
@@ -281,7 +282,7 @@ Binary grows ~400 KB with `time/tzdata` (host build measured: 2,552,922 →
 | R-2 | a TZID floating DTSTART is read in its zone (07:00Z) | `…::TestParseEventsTZIDInstant` | treat the floating time as UTC | 2026-12-20 |
 | R-3 | a VTIMEZONE DTSTART does not overwrite the event | `…::TestParseEventsStopsAtEndVevent` | remove the END:VEVENT break | 2026-12-20 |
 | R-4 | an unknown TZID falls back to UTC, no error | `…::TestParseEventsUnknownTZIDFallsBack` | drop the fallback (return zero) | 2026-12-20 |
-| R-5 | the zone database is embedded in the binary | NOT CI-KILLABLE — CI has `/usr/share/zoneinfo`, so `LoadLocation` succeeds with or without the import. Guard: a comment on the import, and a test that fails when the import is absent **only on a host with no zoneinfo**. Do not claim a green CI run proves it. | — | 2026-12-20 |
+| R-5 | the zone database is embedded in the binary | a **source scan** of `dav`'s non-test `.go` files for the `_ "time/tzdata"` import (`…::TestTZDataImportPresent`) | remove the import from the source | 2026-12-20 |
 
 ---
 
@@ -300,16 +301,19 @@ Binary grows ~400 KB with `time/tzdata` (host build measured: 2,552,922 →
 | plain body / no Depth | iCloud returns nothing — the reason for the filter |
 | Depth:1 with no filter | iCloud 500 — do not send that |
 
-**Design note (rev 3).** The `time/tzdata` import is **load-bearing and NOT
-CI-covered**: CI runs on `ubuntu-24.04`, which has on-disk zoneinfo, so
-`LoadLocation` succeeds there with or without the import. Omit the import and
-CI stays green while the Dot (no `/usr/share/zoneinfo`, no `/data/misc/zoneinfo`)
-silently falls back to UTC and drops the event. Measured on this host with
-zoneinfo masked: without the import `unknown time zone America/Los_Angeles`;
-with it, 07:00:00Z. Cost ~405 KB and ~9 µs per call. Add a test that reads the
-import is present (e.g. assert `time.LoadLocation("America/Los_Angeles")` is
-non-nil in the package, or a `go:build`-free check) — or state in the commit
-message that the import must stay.
+**Design note (rev 4).** The `time/tzdata` import is **load-bearing and NOT
+runtime-covered by CI**: CI runs on `ubuntu-24.04`, which has on-disk
+zoneinfo, so `LoadLocation` succeeds there with or without the import. Omit
+the import and CI stays green while the Dot (no `/usr/share/zoneinfo`, no
+`/data/misc/zoneinfo`) silently falls back to UTC and drops the event.
+Measured on this host with zoneinfo masked: without the import `unknown time
+zone America/Los_Angeles`; with it, 07:00:00Z. Cost ~405 KB and ~9 µs per
+call. **Guard (must be implemented):** a source scan of `dav`'s non-test
+`.go` files for the `_ "time/tzdata"` import (R-5). Do NOT rely on a
+`LoadLocation`-resolves test — it passes with the import absent on any host
+that has zoneinfo. Note: `time/tzdata` registration is process-global, so an
+import in `main` also works; the scan is stricter than reality and that is
+deliberate (this package owns the parse).
 
 **Design note (rev 2).** The TZID must be honoured: reading the floating time
 as UTC gives 23:00Z instead of 07:00Z, and the server's own time-range match
