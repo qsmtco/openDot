@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-20
 **Author:** Supervisor
-**Status:** Draft — for implementation
+**Status:** Draft — for implementation (rev 2, audit round 1 folded in)
 **Depends on:** `docs/specs/SPEC-caldav-collection-resolve.md` (shipped, v0.1.10)
 **Target branch:** main
 
@@ -13,76 +13,81 @@
 - Read `device/internal/v2/dav/dav.go`:
   - `ListEvents(ctx, start, end)` :228-251 — sends ONE `REPORT` to `c.Base`
     with the **plain** body (no `<c:filter>`, no time-range) via
-    `c.do(ctx, "REPORT", c.Base, body)` :236. `do()` :906 **never sets a
-    Depth header** (only `propfind` :329 sets `Depth`).
-  - `parseEvents(s)` :966-1007 — splits on `BEGIN:VEVENT`; for each block
-    loops over `unfold(b)`; `splitProp(ln)` returns the key with params cut
-    (`DTSTART;TZID=X:…` → key `DTSTART`, value `20261219T230000` — no `Z`);
+    `c.do(ctx, "REPORT", c.Base, body)` :236. `do()` :906 **never sets a Depth
+    header** (only `propfind` :329 sets `Depth`; and it is `Discover` :134 and
+    `propfind` :338 — `do()` has none).
+  - `ListEvents` also filters client-side :242-248:
+    `if e.Start.Before(end) && e.End.After(start)`.
+  - `parseEvents(s)` :966-1007 — splits on `BEGIN:VEVENT`; `unfold(b)`;
+    `splitProp(ln)` returns the key with params cut (`DTSTART;TZID=X:…` →
+    key `DTSTART`, value `20261219T230000` — the TZID is **discarded**);
     `case "DTSTART": e.Start, _ = parseICSTime(v)` :993; keeps the event only
     when `e.Title != "" && !e.Start.IsZero()` :1004.
   - `parseICSTime(v)` :1059-1065 — accepts ONLY `20060102T150405Z` and
-    `20060102`. A floating time `20261219T230000` (no `Z`) returns an error
-    and a zero `time.Time`.
-  - `unfold(s)` :1009-1031 — decodes `&#13;`, unfolds continuation lines,
-    splits `\n`. It does NOT stop at `END:VEVENT`.
-  - `splitProp(ln)` :1033-1057 — cuts the key at the first `;`, so the TZID
-    parameter value is discarded.
-  - `Client` has no timezone field. `opendotcfg.File.Zone()` (v2.go:127) is
-    the configured zone; the device has **no zoneinfo** on disk
-    (`/data/misc/zoneinfo` is empty, `/usr/share/zoneinfo` absent) and the
-    binary does not embed `time/tzdata`.
-- **Live evidence (the Dot's own account, 2026-12-20, the event the PM made
-  on the iPhone 06:51 UTC):**
-  - `REPORT <collection>` with the plain body, **no Depth** → 207, 67 bytes:
-    `<multistatus xmlns='DAV:'/>` — **zero** events. This is what the Dot
-    sends today (`tool.log`: `list_events ok:true summary:none ms:1158`).
+    `20060102`; a floating `20261219T230000` errors and is zero.
+  - `unfold(s)` :1011-1031 — decodes `&#13;`, unfolds, splits `\n`. It does
+    NOT stop at `END:VEVENT`.
+  - `splitProp(ln)` :1033-1055 — cuts the key at the first `;` (params lost).
+  - `Event` :40-50 has a `TZ string` field, set only by `PutEvent` :262.
+  - No `time/tzdata` import anywhere in `device/`; `opendotcfg.File.Zone()`
+    (v2.go:127) is the configured zone. The Dot has **no zoneinfo**: `/data/misc/zoneinfo`
+    is empty and `/usr/share/zoneinfo` absent; `date` → GMT, no `TZ`.
+- **Live evidence (the Dot's own account, 2026-12-20, the event made on the
+  iPhone at 06:51 UTC):**
+  - Plain body, no Depth → 207, 67 bytes `<multistatus xmlns='DAV:'/>` —
+    **0 events**. That is what the Dot sends today (`tool.log`
+    `list_events ok:true summary:none ms:1158`).
   - Plain body + `Depth: 1` → **500**.
-  - `<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter
-    name="VEVENT"><c:time-range start="20261219T000000Z"
-    end="20261222T000000Z"/></c:comp-filter></c:comp-filter></c:filter>` +
-    **`Depth: 1`** → **207, 3892 bytes, 1 VEVENT**.
-  - The same filter body with no Depth, or `Depth: 0` → 207, 67 bytes, 0.
-  - The returned `calendar-data` is CDATA-wrapped and its lines are CRLF
-    (`\r\n`), with `DTSTART;TZID=America/Los_Angeles:20261219T230000`,
-    `DTEND;TZID=…:20261220T000000`, `SUMMARY:Tattoo butterfly ` (trailing
-    space), `UID:…`.
-  - The block ALSO contains `BEGIN:VTIMEZONE … BEGIN:STANDARD/DAYLIGHT`
-    with **17 more `DTSTART` lines** (`18831118T120702` … `20071104T020000`)
-    after the event's `END:VEVENT`.
-- **Architecture owner:** `dav` owns the ICS parse and the REPORT. No other
-  package reads the event fields.
+  - `<c:filter>` with a VEVENT `<c:time-range>` + **`Depth: 1`** → **207,
+    3892 bytes, 1 VEVENT**.
+  - Same filter, no Depth or Depth 0 → 207 67 bytes 0; Depth 1 with no
+    filter → 500.
+  - **The server matches the true instant.** `time-range
+    20261220T000000Z..20261221T000000Z` → 1 event; `20261219T220000Z..
+    20261219T235959Z` (the shifted/floating window) → **0 events**.
+  - The event: `DTSTART;TZID=America/Los_Angeles:20261219T230000`,
+    `DTEND;TZID=America/Los_Angeles:20261220T000000`,
+    `SUMMARY:Tattoo butterfly ` (trailing space), `UID:…`. Its true instant
+    is **2026-12-20T07:00:00Z**.
+  - The response is CDATA-wrapped, CRLF lines, and contains a `BEGIN:VTIMEZONE`
+    block with **17 more `DTSTART` lines** after `END:VEVENT`.
+  - Artifacts: `/tmp/raw_response.xml`, `/tmp/live_caldata.txt`.
+- **Architecture owner:** `dav` owns the ICS parse and the REPORT;
+  `runtime.listEvents` :1577 formats `ev.Start.In(loc)` where `loc` is
+  `cfg.Zone()` (GMT on the Dot).
 
 ---
 
 ## 1. Overview
 
 **Problem.** `list_events` returns `ok:true` and `"Nothing on then."` on a
-calendar that has an event. Two independent causes:
+calendar that has an event. Three independent causes, all verified live:
 
 1. **The query asks for nothing.** `ListEvents` sends a calendar-query with
-   no filter and no `Depth`, which iCloud answers with an empty multistatus.
-2. **The parser drops what comes back.** `parseICSTime` cannot read a
-   floating (TZID) time, so `e.Start` is zero and the event is filtered out.
-   And the VTIMEZONE block that follows `END:VEVENT` holds 17 more `DTSTART`
-   lines that would overwrite the event's own start if the parse ever
-   reached them (it currently does — `unfold` does not stop at `END:VEVENT`).
+   no filter and no `Depth`; iCloud answers an empty multistatus.
+2. **The parser drops the event.** `parseICSTime` rejects a floating
+   (`TZID=`) time, so `e.Start` is zero and the event is filtered out.
+3. **The parse loses the zone.** Even with a floating parse, reading
+   `20261219T230000` as UTC gives **23:00Z** instead of the true **07:00Z** —
+   outside the client's range check :246 and outside the server's own
+   time-range match (measured). **The event is still dropped.**
 
-**Solution.**
+**Solution (rev 2).** Parse the TZID properly, not as UTC:
 
-1. `ListEvents` sends a `<c:filter>` with a `VEVENT` `time-range` built from
-   its `start`/`end` (UTC, `20060102T150405Z`), and sends **`Depth: 1`**.
-2. `parseICSTime` accepts the floating form `20060102T150405`, read as UTC
-   (a fixed zone, `time.UTC`) — the event instant is stored and compared as
-   an instant; the display already converts to the Dot's zone.
-3. `parseEvents` stops each event block at `END:VEVENT` so VTIMEZONE
-   `DTSTART` lines never overwrite the event's own.
+1. `ListEvents` sends a `<c:filter>` time-range from `start`/`end` (UTC) and
+   `Depth: 1`.
+2. `splitProp` also returns the parameters; `parseEvents` reads the `TZID`
+   param and `parseICSTime` uses `time.ParseInLocation` with that zone.
+3. Import `time/tzdata` into the `dav` package so the zone names resolve on
+   the device (no zoneinfo there). ~400 KB.
+4. `parseEvents` stops at `END:VEVENT`.
 
 | In scope | Out of scope |
 |---|---|
-| `ListEvents` filter + `Depth: 1` | TZID/DST-exact local times (see §8) |
-| `parseICSTime` floating form | `PutEvent`/`DeleteEvent` |
-| `parseEvents` stop at `END:VEVENT` | a timezone database on the device |
-| tests for the three | the CardDAV `REPORT` path (unchanged) |
+| `ListEvents` filter + `Depth: 1` | `PutEvent`/`DeleteEvent` |
+| TZID-aware time parse + `time/tzdata` | the CardDAV `REPORT` path |
+| `parseEvents` stop at `END:VEVENT` | the VTIMEZONE block parse |
+| tests for the four | a timezone database on disk |
 
 ---
 
@@ -90,75 +95,137 @@ calendar that has an event. Two independent causes:
 
 ### 2.1 `device/internal/v2/dav/dav.go`
 
-**a. `ListEvents` :236 — the filter and the Depth.**
+**a. Imports — embed the zone database.**
+
+```go
+import (
+	...
+	"time"
+	_ "time/tzdata"
+)
+```
+
+**b. `ListEvents` :228-251 — filter + `Depth: 1`.**
 
 ```go
 	q := `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="` +
 		start.UTC().Format("20060102T150405Z") + `" end="` + end.UTC().Format("20060102T150405Z") + `"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`
-	raw, err := c.do(ctx, "REPORT", c.Base, []byte(q))
+	raw, err := c.doDepth(ctx, "REPORT", c.Base, []byte(q), "1")
 ```
 
-`c.do` must send `Depth: 1` for this call. `do` is shared with the CardDAV
-`SearchContacts` REPORT :188 and the PUT/DELETE calls; do **not** add a
-blanket Depth to `do`. Add a small variant, `doDepth(ctx, method, url, body,
-depth string)`, that sets the header when `depth != ""`, and make `do` call
-it with `""`. `ListEvents` calls `doDepth(…, "1")`.
+**c. `doDepth` — a Depth-carrying twin of `do` :906.**
 
-**b. `parseICSTime` :1059 — the floating form.**
+`do` is shared with the CardDAV REPORT :188 and PUT/DELETE :223/:278/:290;
+do not give it a blanket Depth. Add:
 
 ```go
-func parseICSTime(v string) (time.Time, error) {
-	v = strings.TrimSpace(v)
-	if t, err := time.Parse("20060102T150405Z", v); err == nil {
-		return t, nil
+func (c *Client) do(ctx context.Context, method, urlStr string, body []byte) ([]byte, error) {
+	return c.doDepth(ctx, method, urlStr, body, "")
+}
+
+func (c *Client) doDepth(ctx context.Context, method, urlStr string, body []byte, depth string) ([]byte, error) {
+	// ...the existing do() body, plus:
+	if depth != "" {
+		req.Header.Set("Depth", depth)
 	}
-	if t, err := time.Parse("20060102T150405", v); err == nil {
-		return t, nil // floating time: read as UTC (no zoneinfo on the device)
-	}
-	return time.Parse("20060102", v)
 }
 ```
 
-`time.Parse` without a zone returns UTC, so the instant is stored as UTC.
+**d. `splitProp` :1033 — return the params too.**
 
-**c. `parseEvents` :965 — stop at `END:VEVENT`.**
+Change the signature to `splitProp(line string) (key string, params map[string]string, value string, ok bool)`:
+cut `line` at the first `:` (unchanged), then split the left part on `;`,
+take the first token as the key and each `NAME=VALUE` after it into
+`params`. The dot-strip and upper-casing stay. Update both call sites
+(`parseCards` :944 and `parseEvents` :981).
 
-The block is split on `BEGIN:VEVENT`, so the text after the event's
-`END:VEVENT` is the VTIMEZONE. Break the inner loop on `END:VEVENT`:
+**e. `parseICSTime` :1059 — take a location.**
 
 ```go
-		for _, ln := range unfold(b) {
-			if strings.HasPrefix(ln, "END:VEVENT") {
-				break
-			}
-			if strings.HasPrefix(ln, "BEGIN:VALARM") {
+func parseICSTime(v string, loc *time.Location) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	if t, err := time.Parse("20060102T150405Z", v); err == nil {
+		return t, nil // absolute: the Z form
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	if t, err := time.ParseInLocation("20060102T150405", v, loc); err == nil {
+		return t, nil // floating with TZID (or UTC when no TZID)
+	}
+	return time.ParseInLocation("20060102", v, loc)
+}
 ```
 
-Keep the existing `BEGIN:VALARM`/`END:VALARM` lines above it.
+**f. `parseEvents` :966 — break at `END:VEVENT`, pass the TZID zone.**
 
-### 2.2 Files NOT changed
+`parseEvents(s string)` keeps its signature. A package helper resolves the
+zone from the params:
 
-- `device/internal/v2/dav/dav.go` `SearchContacts` :188 and `propfind`
-  :329 — CardDAV and PROPFIND already set Depth correctly.
-- `PutEvent` :254, `DeleteEvent` :283 — write paths, not the query.
-- `device/internal/v2/runtime/runtime.go` `listEvents` — it reads `[]dav.Event`
-  and the fields are unchanged.
-- `device/internal/v2/dav/dav_test.go` existing tests — untouched; new tests
-  go in a new block.
+```go
+func zoneOf(params map[string]string) *time.Location {
+	if tz := params["TZID"]; tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return time.UTC
+}
+```
+
+```go
+	for _, ln := range unfold(b) {
+		if strings.HasPrefix(ln, "END:VEVENT") {
+			break
+		}
+		...existing BEGIN:VALARM / END:VALARM lines...
+		k, params, v, ok := splitProp(ln)
+		...
+		case "DTSTART":
+			e.Start, _ = parseICSTime(v, zoneOf(params))
+		case "DTEND":
+			e.End, _ = parseICSTime(v, zoneOf(params))
+		...
+```
+
+No caller changes: `parseEvents(string(raw))` :240 stays as it is.
+
+**g. `Event.TZ`.**
+
+Set `e.TZ = params["TZID"]` when the DTSTART carries one. It has no reader
+today; it makes the JSON cache self-describing.
+
+### 2.2 `device/internal/v2/dav/dav_test.go`
+
+New test block only; existing tests untouched.
+
+### Files NOT changed
+
+- `device/internal/v2/dav/dav.go` `SearchContacts` :179 — uses `do()` with
+  no Depth; that is correct for the CardDAV addressbook-query and must not
+  change. `Discover` :134 and `propfind` :338 are the only Depth setters.
+- `PutEvent` :254, `DeleteEvent` :283 — write paths.
+- `device/internal/v2/runtime/runtime.go` — it reads `[]dav.Event`; `Start`
+  is still a `time.Time` instant, now the correct one.
+- `device/cmd/v2wire.go` `listEvents` :154 — passes `start`/`end` through
+  and its cache fallback :173 re-filters `e.Start.Before(end) && e.End.After(start)`
+  on the same instants; it becomes correct once the parse returns the true
+  instant. No edit.
 
 ---
 
 ## 3. Data Flow
 
-`list_events` tool → `v2wire.listEvents` → `calClient` → `CalendarCollection`
-(resolve) → `c.ListEvents(ctx, start, end)`:
-1. `ListEvents` builds the filter body with `start`/`end` in UTC.
-2. `doDepth(..., "1")` sends `REPORT <collection>` with `Depth: 1` → 207 with
-   `calendar-data` (CDATA, CRLF).
-3. `parseEvents`: split `BEGIN:VEVENT` → `unfold` → `splitProp` →
-   `parseICSTime` (now reads `20261219T230000`) → break at `END:VEVENT`.
-4. The range filter in `ListEvents` drops events outside `start`..`end`.
-5. `writeJSON` the cache; `runtime.listEvents` speaks the titles.
+`list_events` → `v2wire.listEvents` → `calClient` → `CalendarCollection` →
+`c.ListEvents(ctx, start, end)`:
+1. Filter body with `start`/`end` in UTC; `doDepth(..., "1")` → 207,
+   `calendar-data` CDATA/CRLF.
+2. `parseEvents(loc)`: split `BEGIN:VEVENT` → `unfold` → `splitProp` (key,
+   params, value) → `zoneOf(TZID)` → `parseICSTime(v, loc)` →
+   `2026-12-20T07:00:00Z` → break at `END:VEVENT`.
+3. Client range check :246 compares the true instant → kept.
+4. `writeJSON` cache; `runtime` formats `ev.Start.In(cfg.Zone())` → GMT
+   07:00 on the Dot.
 
 ---
 
@@ -166,33 +233,35 @@ Keep the existing `BEGIN:VALARM`/`END:VALARM` lines above it.
 
 | File | Change | Lines (est.) | Risk |
 |---|---|---|---|
-| `device/internal/v2/dav/dav.go` | filter+Depth, floating time, END:VEVENT | ~45 | low |
-| `device/internal/v2/dav/dav_test.go` | new tests | ~120 | low |
+| `device/internal/v2/dav/dav.go` | filter+Depth, doDepth, splitProp params, TZID parse, tzdata, END:VEVENT | ~80 | medium |
+| `device/internal/v2/dav/dav_test.go` | new tests | ~150 | low |
+
+Binary grows ~400 KB with `time/tzdata` (host build measured: 2,552,922 →
+2,967,170 bytes).
 
 ---
 
 ## 5. Implementation Order
 
-1. `parseICSTime` floating form.
-2. `parseEvents` break at `END:VEVENT`.
-3. `doDepth` + the `ListEvents` filter body and `Depth: 1`.
-4. Tests (below).
-5. `gofmt`, `go vet`, `go test ./internal/v2/dav/... ./internal/turn/...
+1. `time/tzdata` import.
+2. `splitProp` params + both call sites.
+3. `parseICSTime(v, loc)` + `zoneOf`; `parseEvents` break at `END:VEVENT`.
+4. `doDepth` + the `ListEvents` filter body and `Depth: 1`.
+5. Tests.
+6. `gofmt`, `go vet`, `go test ./internal/v2/dav/... ./internal/turn/...
    ./internal/v2/runtime/... ./internal/opendotcfg/... ./internal/setup/...`.
 
 ---
 
 ## 6. Acceptance Criteria
 
-- [ ] A fixture whose REPORT answers **only** to the filter+Depth:1 shape
-      returns the event; the current plain body gets an empty multistatus so
-      the test fails on the old code.
-- [ ] A `DTSTART;TZID=…:20261219T230000` line yields a non-zero start
-      `2026-12-19T23:00:00Z`.
-- [ ] A VTIMEZONE block after `END:VEVENT` does not overwrite the event's
-      start.
-- [ ] A `DTSTART:20261219T230000Z` (Z form) and `DTSTART;VALUE=DATE:20261219`
-      still parse.
+- [ ] The REPORT body carries the VEVENT time-range filter and sends `Depth: 1`.
+- [ ] `DTSTART;TZID=America/Los_Angeles:20261219T230000` parses to
+      **2026-12-20T07:00:00Z**.
+- [ ] A VTIMEZONE `DTSTART` after `END:VEVENT` does not overwrite the event.
+- [ ] `DTSTART:…Z` and `DTSTART;VALUE=DATE:20261219` still parse.
+- [ ] An unknown TZID falls back to UTC, no error.
+- [ ] `ListEvents` keeps the event when the window is the local day.
 - [ ] gofmt clean, vet clean, the five packages pass.
 
 ---
@@ -201,9 +270,10 @@ Keep the existing `BEGIN:VALARM`/`END:VALARM` lines above it.
 
 | Row | Claim | Node | Mutation | Registered |
 |---|---|---|---|---|
-| R-1 | the query carries the time-range filter and Depth:1 | `dav_test.go::TestListEventsSendsFilterAndDepth` | drop Depth:1 or the filter | 2026-12-20 |
-| R-2 | a TZID floating DTSTART parses as UTC | `…::TestParseEventsFloatingDTSTART` | remove the floating branch in parseICSTime | 2026-12-20 |
+| R-1 | the query carries the time-range filter and Depth:1 | `dav_test.go::TestListEventsSendsFilterAndDepth` | drop Depth:1, or drop the filter | 2026-12-20 |
+| R-2 | a TZID floating DTSTART is read in its zone (07:00Z) | `…::TestParseEventsTZIDInstant` | treat the floating time as UTC | 2026-12-20 |
 | R-3 | a VTIMEZONE DTSTART does not overwrite the event | `…::TestParseEventsStopsAtEndVevent` | remove the END:VEVENT break | 2026-12-20 |
+| R-4 | an unknown TZID falls back to UTC, no error | `…::TestParseEventsUnknownTZIDFallsBack` | drop the fallback (return zero) | 2026-12-20 |
 
 ---
 
@@ -211,22 +281,22 @@ Keep the existing `BEGIN:VALARM`/`END:VALARM` lines above it.
 
 | Case | Expected |
 |---|---|
-| `DTSTART` with `TZID=` (floating) | read as UTC; the instant is off by the zone offset — **accepted**, see below |
-| `DTSTART:…Z` | UTC, as today |
-| `DTSTART;VALUE=DATE:20261219` | `20060102` still parses (all-day) |
+| `DTSTART;TZID=America/Los_Angeles:20261219T230000` | 2026-12-20T07:00:00Z (TZID resolved via tzdata) |
+| `DTSTART:…Z` | UTC, absolute |
+| `DTSTART;VALUE=DATE:20261219` | all-day, midnight in `loc` |
+| unknown TZID | fall back to UTC, no error (parse still succeeds) |
+| no TZID, floating | UTC |
 | VTIMEZONE after `END:VEVENT` | ignored (break) |
-| VALARM inside the VEVENT | still parsed (trigger before the break) |
-| empty calendar | 207 empty multistatus → 0 events, `"Nothing on then."` |
+| VALARM inside the VEVENT | parsed (trigger before the break) |
+| empty calendar | 207 empty multistatus → 0 events |
 | plain body / no Depth | iCloud returns nothing — the reason for the filter |
-| Depth:1 with no filter on iCloud | 500 — do not send that |
+| Depth:1 with no filter | iCloud 500 — do not send that |
 
-**Accepted limitation (stated, not fixed).** iCloud sends
-`DTSTART;TZID=America/Los_Angeles:20261219T230000`. The device has no
-zoneinfo and `parseICSTime` discards the TZID, so the floating time is read
-as UTC: the event shows at **23:00** local-less instead of 23:00 PDT — a
-7–8 hour error in the spoken time. Reading the TZID properly needs either
-the VTIMEZONE block parsed or an embedded `time/tzdata` (~450 KB); both are
-a separate change. This spec records the limitation; R-2 pins the UTC read.
+**Design note (rev 2).** The TZID must be honoured: reading the floating time
+as UTC gives 23:00Z instead of 07:00Z, and the server's own time-range match
+proves it filters on the true instant — so a UTC read is **dropped**, not
+merely mis-displayed. `time/tzdata` is imported into `dav` so
+`time.LoadLocation` works on the Dot (no zoneinfo on disk).
 
 ---
 
