@@ -251,7 +251,7 @@ Binary grows ~400 KB with `time/tzdata` (host build measured: 2,552,922 →
 2. `splitProp` params + both call sites.
 3. `parseICSTime(v, loc)` + `zoneOf`; `parseEvents` break at `END:VEVENT`.
 4. `doDepth` + the `ListEvents` filter body and `Depth: 1`.
-5. Tests.
+5. Tests — including `TestTZDataImportPresent` (R-5, the source scan).
 6. `gofmt`, `go vet`, `go test ./internal/v2/dav/... ./internal/turn/...
    ./internal/v2/runtime/... ./internal/opendotcfg/... ./internal/setup/...`.
 
