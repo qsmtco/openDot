@@ -3,12 +3,16 @@ package dav
 import (
 	"context"
 	"errors"
+	"go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1059,5 +1063,510 @@ func TestPutContactVCardShape(t *testing.T) {
 	// Exactly one FN line and no injected X:Z pseudo-property line.
 	if n := strings.Count(b3, "FN:"); n != 1 || strings.Contains(b3, "\r\nX:Z") {
 		t.Fatalf("pseudo-property injected:\n%q", b3)
+	}
+}
+
+// R-1: ListEvents must send the VEVENT time-range filter (UTC start/end)
+// and Depth: 1 — iCloud answers an empty multistatus without both.
+func TestListEventsSendsFilterAndDepth(t *testing.T) {
+	var body, depth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "a@ex.com" || pass != testPassword {
+			http.Error(w, "nope", 401)
+			return
+		}
+		if r.Method != "REPORT" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		body, depth = string(b), r.Header.Get("Depth")
+		io.WriteString(w, "<multistatus xmlns='DAV:'><response><propstat><prop><calendar-data>BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Tattoo butterfly \r\nDTSTART;TZID=America/Los_Angeles:20261219T230000\r\nDTEND;TZID=America/Los_Angeles:20261220T000000\r\nEND:VEVENT\r\n</calendar-data></prop></propstat></response></multistatus>")
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL + "/cal/", User: "a@ex.com", Password: testPassword, HTTP: srv.Client()}
+	start := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	evs, err := c.ListEvents(context.Background(), start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if depth != "1" {
+		t.Fatalf("Depth = %q, want 1", depth)
+	}
+	for _, want := range []string{
+		`<c:filter>`, `<c:comp-filter name="VCALENDAR">`, `<c:comp-filter name="VEVENT">`,
+		`<c:time-range start="20261220T000000Z" end="20261221T000000Z"/>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %q:\n%q", want, body)
+		}
+	}
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v, want the one event in window", evs)
+	}
+}
+
+// R-2: a TZID floating DTSTART is read in its zone, not as UTC.
+func TestParseEventsTZIDInstant(t *testing.T) {
+	evs := parseEvents("BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Tattoo butterfly \r\n" +
+		"DTSTART;TZID=America/Los_Angeles:20261219T230000\r\n" +
+		"DTEND;TZID=America/Los_Angeles:20261220T000000\r\nEND:VEVENT\r\n")
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v", evs[0].Start, want)
+	}
+	if want := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v", evs[0].End, want)
+	}
+	if evs[0].TZ != "America/Los_Angeles" {
+		t.Fatalf("TZ = %q, want verbatim America/Los_Angeles", evs[0].TZ)
+	}
+	// Z form stays absolute; DATE form parses in the given zone.
+	abs := parseEvents("BEGIN:VEVENT\r\nUID:u2\r\nSUMMARY:Abs\r\nDTSTART:20261219T230000Z\r\nEND:VEVENT\r\n")
+	if len(abs) != 1 || !abs[0].Start.Equal(time.Date(2026, 12, 19, 23, 0, 0, 0, time.UTC)) {
+		t.Fatalf("Z form: %+v", abs)
+	}
+	day := parseEvents("BEGIN:VEVENT\r\nUID:u3\r\nSUMMARY:All day\r\nDTSTART;VALUE=DATE:20261219\r\nEND:VEVENT\r\n")
+	if len(day) != 1 || !day[0].Start.Equal(time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("DATE form: %+v", day)
+	}
+}
+
+// R-3: parsing stops at END:VEVENT, so a trailing VTIMEZONE DTSTART
+// (17 in the live response) cannot overwrite the event; VALARM inside
+// the VEVENT is still parsed before the break.
+func TestParseEventsStopsAtEndVevent(t *testing.T) {
+	raw := "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:America/Los_Angeles\r\n" +
+		"BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Real event\r\n" +
+		"DTSTART;TZID=America/Los_Angeles:20261219T230000\r\n" +
+		"DTEND;TZID=America/Los_Angeles:20261220T000000\r\n" +
+		"BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n" +
+		"END:VEVENT\r\n" +
+		"BEGIN:VTIMEZONE\r\nDTSTART:19700101T000000Z\r\nSUMMARY:Zone impostor\r\nEND:VTIMEZONE\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v (VTIMEZONE DTSTART must not overwrite)", evs[0].Start, want)
+	}
+	if evs[0].Title != "Real event" {
+		t.Fatalf("Title = %q", evs[0].Title)
+	}
+	if evs[0].Alarm != 15*time.Minute {
+		t.Fatalf("Alarm = %v, want 15m (VALARM before END:VEVENT still parsed)", evs[0].Alarm)
+	}
+}
+
+// R-4: an unknown TZID falls back to UTC and the event still parses.
+func TestParseEventsUnknownTZIDFallsBack(t *testing.T) {
+	evs := parseEvents("BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Nowhere\r\n" +
+		"DTSTART;TZID=Nope/Nowhere:20261219T230000\r\nEND:VEVENT\r\n")
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v, want 1 (no error, UTC fallback)", evs)
+	}
+	if want := time.Date(2026, 12, 19, 23, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want UTC fallback %v", evs[0].Start, want)
+	}
+}
+
+// R-2b: ListEvents must convert the range to UTC before formatting the
+// time-range filter, even when the caller passes times in another zone.
+// Dropping .UTC() at dav.go:237 survives UTC-only tests, so pin it here.
+func TestListEventsConvertsRangeToUTC(t *testing.T) {
+	var body string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "a@ex.com" || pass != testPassword {
+			http.Error(w, "nope", 401)
+			return
+		}
+		if r.Method != "REPORT" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		io.WriteString(w, "<multistatus xmlns='DAV:'/>")
+	}))
+	defer srv.Close()
+	zone := time.FixedZone("UTC-8", -8*60*60)
+	c := &Client{Base: srv.URL + "/cal/", User: "a@ex.com", Password: testPassword, HTTP: srv.Client()}
+	start := time.Date(2026, 12, 19, 16, 0, 0, 0, zone) // 2026-12-20T00:00:00Z
+	end := time.Date(2026, 12, 20, 16, 0, 0, 0, zone)   // 2026-12-21T00:00:00Z
+	if _, err := c.ListEvents(context.Background(), start, end); err != nil {
+		t.Fatal(err)
+	}
+	want := `<c:time-range start="20261220T000000Z" end="20261221T000000Z"/>`
+	if !strings.Contains(body, want) {
+		t.Fatalf("body missing UTC-converted %q:\n%q", want, body)
+	}
+}
+
+// R-1b (HIGH): a TZID-less DTEND parses as UTC while the TZID DTSTART is
+// in the event zone, so End can precede Start and the overlap test
+// would drop the event. ListEvents must clear such an End so the
+// Start+1h fallback runs; a valid TZID+TZID pair is untouched.
+func TestListEventsEndPrecedesStartFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		ics      string
+		wantEnd  time.Time
+		wantKept bool
+	}{
+		{
+			// R-7 (rev 5): 2-hour event with a floating DTEND. The true End
+			// (12:00 in the event zone = 20:00Z) is 2h after Start, so
+			// Start+1h (19:00Z) cannot pass by accident if the clear fires.
+			name: "TZID DTSTART, floating DTEND (2-hour event, true End)",
+			ics: "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Mixed\r\n" +
+				"DTSTART;TZID=America/Los_Angeles:20261219T100000\r\n" +
+				"DTEND:20261219T120000\r\nEND:VEVENT\r\n",
+			wantEnd:  time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC), // 12:00 PST, real End
+			wantKept: true,
+		},
+		{
+			name: "Z DTSTART, floating DTEND",
+			ics: "BEGIN:VEVENT\r\nUID:u2\r\nSUMMARY:Mixed Z\r\n" +
+				"DTSTART:20261219T180000Z\r\n" +
+				"DTEND:20261219T110000\r\nEND:VEVENT\r\n",
+			wantEnd:  time.Date(2026, 12, 19, 19, 0, 0, 0, time.UTC), // floating DTEND: evTZID "" -> UTC, End<=Start -> Start+1h invariant repair
+			wantKept: true,
+		},
+		{
+			name: "TZID+TZID valid pair untouched",
+			ics: "BEGIN:VEVENT\r\nUID:u3\r\nSUMMARY:Both zoned\r\n" +
+				"DTSTART;TZID=America/Los_Angeles:20261219T100000\r\n" +
+				"DTEND;TZID=America/Los_Angeles:20261219T120000\r\nEND:VEVENT\r\n",
+			wantEnd:  time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC), // 12:00 PST, real End (fallback would be 19:00Z)
+			wantKept: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if user, pass, ok := r.BasicAuth(); !ok || user != "a@ex.com" || pass != testPassword {
+					http.Error(w, "nope", 401)
+					return
+				}
+				if r.Method != "REPORT" {
+					http.NotFound(w, r)
+					return
+				}
+				io.WriteString(w, "<multistatus xmlns='DAV:'><response><propstat><prop><calendar-data>"+tc.ics+"</calendar-data></prop></propstat></response></multistatus>")
+			}))
+			defer srv.Close()
+			c := &Client{Base: srv.URL + "/cal/", User: "a@ex.com", Password: testPassword, HTTP: srv.Client()}
+			start := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+			end := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+			evs, err := c.ListEvents(context.Background(), start, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantKept && len(evs) != 1 {
+				t.Fatalf("events = %+v, want 1 kept", evs)
+			}
+			if len(evs) == 1 && !evs[0].End.Equal(tc.wantEnd) {
+				t.Fatalf("End = %v, want %v", evs[0].End, tc.wantEnd)
+			}
+		})
+	}
+}
+
+// LOW: a quoted TZID param value (legal per RFC 5545 3.1) resolves in
+// its zone; a trailing impostor DTSTART/SUMMARY after a well-formed
+// END:VEVENT must not overwrite the event.
+func TestParseEventsQuotedTZID(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Quoted\r\n" +
+		"DTSTART;TZID=\"America/Los_Angeles\":20261219T230000\r\n" +
+		"DTEND;TZID=\"America/Los_Angeles\":20261220T000000\r\n" +
+		"END:VEVENT\r\n" +
+		"DTSTART:19700101T000000Z\r\nSUMMARY:Zone impostor\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v (quoted TZID must resolve)", evs[0].Start, want)
+	}
+	if want := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v", evs[0].End, want)
+	}
+	if evs[0].TZ != "America/Los_Angeles" {
+		t.Fatalf("TZ = %q, want unquoted America/Los_Angeles", evs[0].TZ)
+	}
+	if evs[0].Title != "Quoted" {
+		t.Fatalf("Title = %q, want the real event (impostor after END:VEVENT must be ignored)", evs[0].Title)
+	}
+}
+
+// LOW (trim): a leading-whitespace END:VEVENT immediately after
+// BEGIN:VEVENT — the only position where unfold() folding (CRLF +
+// space) leaves it as its own line, merged into the block head
+// "BEGIN:VEVENT END:VEVENT" — still stops the parse, so the impostor
+// DTSTART/SUMMARY that follow produce no event. Without the loop
+// TrimSpace in parseEvents this returns 1 event.
+func TestParseEventsTrimmedEndVevent(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\n  END:VEVENT\r\nDTSTART:19700101T000000Z\r\nSUMMARY:Imp\r\n"
+	if evs := parseEvents(raw); len(evs) != 0 {
+		t.Fatalf("events = %+v, want 0 (whitespace END:VEVENT must stop the parse)", evs)
+	}
+}
+
+// R-6 (rev 5): a floating DTEND (no TZID) is read in the EVENT's zone
+// (the DTSTART zone), not UTC — RFC 5545 3.6.1. iCloud emits DTEND
+// before DTSTART, so this also pins the two-pass parse. A DTEND with
+// its own TZID still wins.
+func TestParseEventsFloatingDTENDInheritsEventZone(t *testing.T) {
+	// DTEND before DTSTART (iCloud's real alphabetical order), floating
+	// DTEND: 12:00 in America/Los_Angeles = 20:00Z, its true instant.
+	evs := parseEvents("BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Mixed\r\n" +
+		"DTEND:20261219T120000\r\n" +
+		"DTSTART;TZID=America/Los_Angeles:20261219T100000\r\nEND:VEVENT\r\n")
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v", evs[0].Start, want)
+	}
+	if want := time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (floating DTEND must inherit the event zone)", evs[0].End, want)
+	}
+	// DTEND with its own TZID wins over the event zone.
+	own := parseEvents("BEGIN:VEVENT\r\nUID:u2\r\nSUMMARY:Own zone\r\n" +
+		"DTSTART;TZID=America/Los_Angeles:20261219T100000\r\n" +
+		"DTEND;TZID=UTC:20261219T120000\r\nEND:VEVENT\r\n")
+	if len(own) != 1 {
+		t.Fatalf("own-TZID events = %+v", own)
+	}
+	if want := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC); !own[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (DTEND's own TZID wins)", own[0].End, want)
+	}
+}
+
+// R-8 (rev 5): a VALARM's SUMMARY/DTSTART must not overwrite the event
+// (RFC 5545 3.6.6 EMAIL alarms carry SUMMARY). TRIGGER still parses.
+func TestParseEventsAlarmDoesNotOverwriteEvent(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Dentist\r\n" +
+		"DTSTART;TZID=America/Los_Angeles:20261219T100000\r\n" +
+		"DTEND;TZID=America/Los_Angeles:20261219T110000\r\n" +
+		"BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Alarm subject line\r\n" +
+		"DTSTART:19700101T000000Z\r\nDTEND:19700101T010000Z\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n" +
+		"END:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Title != "Dentist" {
+		t.Fatalf("Title = %q, want event subject (alarm SUMMARY must not overwrite)", evs[0].Title)
+	}
+	if want := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v (alarm DTSTART must not overwrite)", evs[0].Start, want)
+	}
+	if evs[0].TZ != "America/Los_Angeles" {
+		t.Fatalf("TZ = %q, want the event DTSTART zone", evs[0].TZ)
+	}
+	if want := time.Date(2026, 12, 19, 19, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (alarm DTEND must not overwrite)", evs[0].End, want)
+	}
+	if evs[0].Alarm != 15*time.Minute {
+		t.Fatalf("Alarm = %v, want 15m (TRIGGER inside the alarm still parsed)", evs[0].Alarm)
+	}
+}
+
+// R-5 (rev 5): the zone database must be embedded by THIS package's
+// non-test source UNDER THE DEVICE'S BUILD CONTEXT. A LoadLocation
+// assertion would pass on any host with on-disk zoneinfo (CI), hiding a
+// missing import that breaks the Dot; go/parser alone also passes for
+// build-excluded files (//go:build never, _windows/_js/_plan9 suffixes,
+// !server) that go list -deps shows are NOT in the Dot's build. So scan
+// with go/build MatchFile for GOOS=android/GOARCH=arm/BuildTags=[server]
+// (the Dot builds -tags server), still skipping _test.go; a MatchFile
+// error counts as a non-match (that file is skipped, never fatal).
+func TestTZDataImportPresent(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := build.Default
+	ctx.GOOS = "android"
+	ctx.GOARCH = "arm"
+	ctx.BuildTags = []string{"server"}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		matched, merr := ctx.MatchFile(".", name)
+		if merr != nil || !matched {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if path == "time/tzdata" && imp.Name != nil && imp.Name.Name == "_" {
+				return
+			}
+		}
+	}
+	t.Fatal(`no non-test .go file in dav blank-imports "time/tzdata" for android/arm/server`)
+}
+
+// R-9 (rev 6): a VALARM before the event's DTSTART must not drop the
+// DTSTART's TZID. Pass 1 skips the terminated VALARM and keeps scanning,
+// so DTSTART;TZID=Europe/Berlin:20260101T100000 (CET, UTC+1) is 09:00Z.
+func TestParseEventsDtstartAfterValarm(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Berlin\r\n" +
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n" +
+		"DTSTART;TZID=Europe/Berlin:20260101T100000\r\n" +
+		"DTEND;TZID=Europe/Berlin:20260101T120000\r\nEND:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v (VALARM before DTSTART must not drop its TZID)", evs[0].Start, want)
+	}
+	if evs[0].TZ != "Europe/Berlin" {
+		t.Fatalf("TZ = %q, want %q", evs[0].TZ, "Europe/Berlin")
+	}
+}
+
+// R-10 (rev 6): an unterminated VALARM (no END:VALARM) must not swallow
+// the event's own DTEND. alarmGate is false for the DTEND line, so it
+// parses; TRIGGER inside the unterminated alarm still parses via anyAlarm.
+func TestParseEventsUnterminatedValarm(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Unterminated\r\n" +
+		"DTSTART:20260101T100000Z\r\n" +
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n" +
+		"DTEND:20260101T120000Z\r\nEND:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if want := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (unterminated VALARM must not swallow the event DTEND)", evs[0].End, want)
+	}
+	if evs[0].Alarm != 15*time.Minute {
+		t.Fatalf("Alarm = %v, want 15m (TRIGGER inside an unterminated alarm still parsed)", evs[0].Alarm)
+	}
+}
+
+// R-11 (rev 6; rev 7): a nested VALARM's SUMMARY must not leak into the
+// event, including the mid-alarm SUMMARY (and X-OPENDOT-ORIGIN) after the
+// inner END:VALARM — the inner END:VALARM must not clear the gate early.
+// alarmMask pairs BEGIN/END nesting-aware, so the gate holds until the
+// OUTER END:VALARM; the DTEND after it then parses (gate RELEASE). Kills
+// the rev-5 boolean gate (clears at the inner END:VALARM and leaks
+// "Mid alarm"/"Mid origin") and the pop-all-opens / mismatched-pairing
+// shape. A flat depth counter survives this test (it stays 1 at the
+// inner END) — R-11 does not claim to kill it.
+func TestParseEventsNestedValarm(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Outer\r\n" +
+		"DTSTART:20260101T100000Z\r\n" +
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n" +
+		"BEGIN:VALARM\r\nSUMMARY:Inner alarm\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n" +
+		"SUMMARY:Mid alarm\r\nX-OPENDOT-ORIGIN:Mid origin\r\nEND:VALARM\r\n" +
+		"DTEND:20260101T120000Z\r\nEND:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Title != "Outer" {
+		t.Fatalf("Title = %q, want %q (a nested VALARM SUMMARY must not leak, including after the inner END:VALARM)", evs[0].Title, "Outer")
+	}
+	if evs[0].Origin != "" {
+		t.Fatalf("Origin = %q, want %q (the inner END:VALARM must not clear the gate early)", evs[0].Origin, "")
+	}
+	if want := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (the gate must be RELEASED after the outer END:VALARM)", evs[0].End, want)
+	}
+}
+
+// R-12 (rev 7): an UNTERMINATED VALARM's own SUMMARY / LOCATION / DTSTART
+// must not leak into the event. R-10 only requires the event's DTEND to
+// survive; everything else in a contaminated (unclosed) alarm is blocked.
+func TestParseEventsUnterminatedValarmNoLeak(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Outer\r\n" +
+		"DTSTART:20260101T100000Z\r\n" +
+		"BEGIN:VALARM\r\nSUMMARY:Leaked alarm subject\r\n" +
+		"LOCATION:Leaked alarm loc\r\n" +
+		"DTSTART:20260101T090000Z\r\nTRIGGER:-PT15M\r\n" +
+		"DTEND:20260101T120000Z\r\nEND:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Title != "Outer" {
+		t.Fatalf("Title = %q, want %q (unterminated VALARM SUMMARY must not leak)", evs[0].Title, "Outer")
+	}
+	if evs[0].Location != "" {
+		t.Fatalf("Location = %q, want %q (unterminated VALARM LOCATION must not leak)", evs[0].Location, "")
+	}
+	if want := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC); !evs[0].Start.Equal(want) {
+		t.Fatalf("Start = %v, want %v (unterminated VALARM DTSTART must not leak)", evs[0].Start, want)
+	}
+	if want := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC); !evs[0].End.Equal(want) {
+		t.Fatalf("End = %v, want %v (R-10: DTEND still parses)", evs[0].End, want)
+	}
+}
+
+// R-13 (rev 8): a DTEND inside a TERMINATED VALARM never becomes the
+// event's End — the alarm gate holds until the OUTER END:VALARM. The
+// mid-alarm DTEND sits after the inner END:VALARM and is the block's
+// LAST DTEND (a trailing event-level DTEND would overwrite a leaked
+// value and mask the leak), so End must remain zero. Kills a gate mask
+// of [first BEGIN:VALARM .. first END:VALARM]: under it the gate drops
+// at the inner END, the DTEND escapes (k == "DTEND" passes the rev-7
+// anyAlarm check), and End becomes 2026-01-01T23:59:59Z.
+func TestParseEventsMidAlarmDTEND(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Outer\r\n" +
+		"DTSTART:20260101T100000Z\r\n" +
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n" +
+		"BEGIN:VALARM\r\nSUMMARY:Inner\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n" +
+		"DTEND:20260101T235959Z\r\nEND:VALARM\r\n" +
+		"END:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Title != "Outer" {
+		t.Fatalf("Title = %q, want %q", evs[0].Title, "Outer")
+	}
+	if !evs[0].End.IsZero() {
+		t.Fatalf("End = %v, want zero time (a DTEND inside a terminated VALARM must not become the event End)", evs[0].End)
+	}
+}
+
+// R-14 (rev 9): a DTEND inside the OUTER VALARM — placed between the two
+// BEGIN:VALARMs — never becomes the event's End. Shape S1 (same synthetic
+// class as R-13; RFC 5545 3.6.6 gives VALARM no DTEND). Kills a gate mask
+// of [last BEGIN:VALARM .. last END:VALARM], which survives the whole
+// rev-8 package including R-13; under it the gate starts at the inner
+// BEGIN, the DTEND escapes, and End becomes 2026-01-01T23:59:59Z.
+func TestParseEventsAlarmDTENDBeforeNestedValarm(t *testing.T) {
+	raw := "BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Outer\r\n" +
+		"DTSTART:20260101T100000Z\r\n" +
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDTEND:20260101T235959Z\r\n" +
+		"BEGIN:VALARM\r\nSUMMARY:Inner\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n" +
+		"END:VALARM\r\nEND:VEVENT\r\n"
+	evs := parseEvents(raw)
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if evs[0].Title != "Outer" {
+		t.Fatalf("Title = %q, want %q", evs[0].Title, "Outer")
+	}
+	if !evs[0].End.IsZero() {
+		t.Fatalf("End = %v, want zero time (a DTEND inside the outer VALARM must not become the event End)", evs[0].End)
 	}
 }
