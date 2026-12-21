@@ -50,6 +50,12 @@ device/tools/speaker_profile/*.wav
 coverage.out
 coverage.json
 *.cover
+
+# patch artifacts from mutation-diff auditing
+# (device/internal/v2/runtime/testdata/mutations/ applied with patch -p1
+# leaves runtime.go.orig / runtime.go.rej beside the target)
+*.orig
+*.rej
 .crabcakes/feed.json
 .crabcakes/feed-updates.jsonl
 .crabcakes/

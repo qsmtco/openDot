@@ -1,0 +1,17 @@
+Mutation R-3 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: get_date speaks full weekday/month names for
+the zoned date. Node: runtime_test.go::TestGetDateSpeaksDayInZone. Swaps the
+spoken sentence for a bare numeric format. Apply with:
+patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-3.diff.
+Expected: the node FAILS (wants "Today is Tuesday, December 22, 2026.").
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1712,1714 ****
+  	now := rt.now().In(loc)
+! 	return outcome{text: fmt.Sprintf("Today is %s, %s %d, %d.", now.Weekday(), now.Month(), now.Day(), now.Year()), log: "date", ok: true}, nil
+  }
+--- 1712,1714 ----
+  	now := rt.now().In(loc)
+! 	return outcome{text: now.Format("Today is 2006-01-02."), log: "date", ok: true}, nil
+  }

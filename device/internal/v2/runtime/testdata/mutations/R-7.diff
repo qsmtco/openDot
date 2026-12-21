@@ -1,0 +1,30 @@
+Mutation R-7 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: both tools are always visible exactly once, no
+required params, in each of the four tested configurations (default,
+MemoryOn=false, SMS/VoIP-ready, V2.MemorySearch=false).
+Node: runtime_test.go::TestTimeToolsVisibleUnconditionally. Mutant: the two
+entries are removed from the unconditional literal ("- " lines) and appended
+only behind cfg.MemoryOn ("+ " lines, the house conditional-append idiom —
+an `if` inside the composite literal would be a syntax error, not a behavior
+change). Unified-format single hunk (context-format markers cannot mix
+delete/insert inside one block; patch rejected that shape). Also killed by the same
+node: gating behind cfg.V2.MemorySearch alone (the noSearch config catches
+it) and duplicating one entry (the counted assertion catches it).
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-7.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS — counts drop to 0 in the MemoryOn=false config.
+--- a/device/internal/v2/runtime/runtime.go
++++ b/device/internal/v2/runtime/runtime.go
+@@ -774,9 +774,10 @@
+ 		{Name: "delete_event", Description: "Delete a calendar event. uid or title names it. Deleting waits for a later yes.", Parameters: toolParams([]string{"uid", "title"}, nil)},
+ 		{Name: "set_reminder", Description: "Set a reminder. when is when it should fire.", Parameters: toolParams([]string{"text", "when"}, []string{"text", "when"})},
+ 		{Name: "list_reminders", Description: "List reminders.", Parameters: toolParams(nil, nil)},
+-		{Name: "get_time", Description: "Tell the current time. Use this when the person asks what time it is or asks for the clock time.", Parameters: toolParams(nil, nil)},
+-		{Name: "get_date", Description: "Tell today's date. Use this when the person asks what day or date it is, or what today is.", Parameters: toolParams(nil, nil)},
+ 		{Name: "cancel_reminder", Description: "Cancel a reminder by its text.", Parameters: toolParams([]string{"text"}, []string{"text"})},
++	}
++	if cfg.MemoryOn {
++		out = append(out, llm.Tool{Name: "get_time", Description: "Tell the current time. Use this when the person asks what time it is or asks for the clock time.", Parameters: toolParams(nil, nil)}, llm.Tool{Name: "get_date", Description: "Tell today's date. Use this when the person asks what day or date it is, or what today is.", Parameters: toolParams(nil, nil)})
+ 	}
+ 	// Memory tools are advertised only while memory is on. A disabled
+ 	// feature must not be offered for the model to call and be refused.

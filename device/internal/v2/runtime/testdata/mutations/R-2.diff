@@ -1,0 +1,19 @@
+Mutation R-2 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: midnight/noon are 12 and :00 omits minutes.
+Node: runtime_test.go::TestGetTimeMidnightNoonAndHour. Drops the h==0 -> 12
+fix, so 00:00 speaks "0 AM" and 12:00 speaks "0 PM". Apply with:
+patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-2.diff.
+Expected: the node FAILS ({0,0} wants "It's 12 AM.").
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1723,1727 ****
+  	h := t.Hour() % 12
+! 	if h == 0 {
+! 		h = 12
+! 	}
+  	if t.Minute() == 0 {
+--- 1723,1725 ----
+  	h := t.Hour() % 12
+! 	_ = h
+  	if t.Minute() == 0 {

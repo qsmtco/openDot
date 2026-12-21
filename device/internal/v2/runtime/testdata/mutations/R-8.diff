@@ -1,0 +1,30 @@
+Mutation R-8 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim (characterisation, audit #4): a sibling tool's
+exact in the same turn discards the collected time/date text — the node
+pins the house behavior. R-8 is NOT a mutation of the implementation under
+test: the hunk below is the hypothetical fix (speakCalls preferring the
+joined text beside the sibling's exact). The registered mutation is "apply
+the hypothetical fix and observe": TestSiblingExactDiscardsTimeText then
+FAILS (it returns the joined both-sentences text instead of the sibling's
+"No reminders."), which is what proves the node characterises, not
+guarantees, the limitation.
+Only the return-side variant is live (audit round 3 #1): a collection-side
+join is inert because the :491-493 return discards texts whenever lastExact
+!= "", and the sibling's text == exact ("No reminders.", :1683) makes any
+appended value identical. Apply with:
+patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-8.diff.
+Expected: the node FAILS — speakCalls returns the joined both-sentences
+text instead of the sibling's "No reminders.".
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 491,494 ****
+  	if lastExact != "" {
+! 		return lastExact, anyEnd
+  	}
+  	return strings.Join(texts, "\n"), anyEnd
+--- 491,494 ----
+  	if lastExact != "" {
+! 		return strings.Join(texts, "\n") + "\n" + lastExact, anyEnd
+  	}
+  	return strings.Join(texts, "\n"), anyEnd
