@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/wilbowes/EchoMuse/internal/atomicfile"
 	"github.com/wilbowes/EchoMuse/internal/v2/redact"
@@ -232,14 +233,18 @@ func (c *Client) ListEvents(ctx context.Context, start, end time.Time) ([]Event,
 	if !end.After(start) {
 		return nil, errors.New("dav: the range is empty")
 	}
-	body := `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop></c:calendar-query>`
-	raw, err := c.do(ctx, "REPORT", c.Base, []byte(body))
+	q := `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="` +
+		start.UTC().Format("20060102T150405Z") + `" end="` + end.UTC().Format("20060102T150405Z") + `"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`
+	raw, err := c.doDepth(ctx, "REPORT", c.Base, []byte(q), "1")
 	if err != nil {
 		return nil, err
 	}
 	all := parseEvents(string(raw))
 	var out []Event
 	for _, e := range all {
+		if !e.End.IsZero() && !e.End.After(e.Start) {
+			e.End = time.Time{}
+		}
 		if e.End.IsZero() {
 			e.End = e.Start.Add(time.Hour)
 		}
@@ -904,11 +909,18 @@ func cacheFallback(query, cachePath string, origErr error) ([]Person, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, urlStr string, body []byte) ([]byte, error) {
+	return c.doDepth(ctx, method, urlStr, body, "")
+}
+
+func (c *Client) doDepth(ctx context.Context, method, urlStr string, body []byte, depth string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("dav: " + c.redactPw(err.Error()))
 	}
 	req.SetBasicAuth(c.User, c.Password)
+	if depth != "" {
+		req.Header.Set("Depth", depth)
+	}
 	if body != nil {
 		kind := "application/xml"
 		if method == http.MethodPut {
@@ -941,7 +953,7 @@ func parseCards(s string) []Person {
 	for _, b := range blocks[1:] {
 		p := Person{}
 		for _, ln := range unfold(b) {
-			k, v, ok := splitProp(ln)
+			k, _, v, ok := splitProp(ln)
 			if !ok {
 				continue
 			}
@@ -963,24 +975,103 @@ func parseCards(s string) []Person {
 	return out
 }
 
+// alarmMask classifies each unfolded line of one VEVENT block.
+// any[i] is true inside any VALARM (matched or not); gate[i] is true only
+// inside a VALARM properly closed by an END:VALARM. An unterminated VALARM
+// does not set gate, so it cannot swallow the event's own DTEND (rev 6).
+func alarmMask(lines []string) (any, gate []bool) {
+	any = make([]bool, len(lines))
+	gate = make([]bool, len(lines))
+	var open []int
+	limit := len(lines)
+	for i, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "END:VEVENT") {
+			limit = i
+			break
+		}
+		if strings.HasPrefix(ln, "BEGIN:VALARM") {
+			open = append(open, i)
+			any[i] = true
+			continue
+		}
+		if strings.HasPrefix(ln, "END:VALARM") {
+			any[i] = true
+			if len(open) > 0 {
+				bi := open[len(open)-1]
+				open = open[:len(open)-1]
+				for j := bi; j <= i; j++ {
+					gate[j] = true
+					any[j] = true
+				}
+			}
+			continue
+		}
+		if len(open) > 0 {
+			any[i] = true
+		}
+	}
+	for _, bi := range open {
+		for j := bi; j < limit; j++ {
+			any[j] = true
+		}
+	}
+	return any, gate
+}
+
 func parseEvents(s string) []Event {
 	var out []Event
 	blocks := strings.Split(s, "BEGIN:VEVENT")
 	for _, b := range blocks[1:] {
 		e := Event{}
-		inAlarm := false
-		for _, ln := range unfold(b) {
-			if strings.HasPrefix(ln, "BEGIN:VALARM") {
-				inAlarm = true
+		lines := unfold(b)
+		anyAlarm, alarmGate := alarmMask(lines)
+
+		// Pass 1: resolve the EVENT zone from the event's own DTSTART
+		// (never from an alarm's DTSTART). A DTSTART inside a VALARM is
+		// skipped, but the scan CONTINUES: the event may put its DTSTART
+		// after the VALARM (rev 6).
+		var evTZID string
+		for i, ln := range lines {
+			ln = strings.TrimSpace(ln)
+			if strings.HasPrefix(ln, "END:VEVENT") {
+				break
+			}
+			if alarmGate[i] {
 				continue
 			}
-			if strings.HasPrefix(ln, "END:VALARM") {
-				inAlarm = false
+			k, params, _, ok := splitProp(ln)
+			if ok && k == "DTSTART" {
+				evTZID = params["TZID"]
+				break
+			}
+		}
+		evLoc := zoneOf(map[string]string{"TZID": evTZID}) // UTC when evTZID == ""
+
+		// Pass 2: read the fields. A DTEND with no TZID inherits evLoc.
+		for i, ln := range lines {
+			ln = strings.TrimSpace(ln)
+			if strings.HasPrefix(ln, "END:VEVENT") {
+				break
+			}
+			if strings.HasPrefix(ln, "BEGIN:VALARM") || strings.HasPrefix(ln, "END:VALARM") {
 				continue
 			}
-			k, v, ok := splitProp(ln)
+			k, params, v, ok := splitProp(ln)
 			if !ok {
 				continue
+			}
+			if k == "TRIGGER" {
+				if anyAlarm[i] {
+					e.Alarm = parseTrigger(v)
+				}
+				continue
+			}
+			if alarmGate[i] {
+				continue // a TERMINATED alarm's SUMMARY/DTSTART/... must not touch the event
+			}
+			if anyAlarm[i] && k != "DTEND" {
+				continue // an UNTERMINATED alarm is contaminated: only the event's DTEND escapes (rev 7)
 			}
 			switch k {
 			case "UID":
@@ -990,15 +1081,16 @@ func parseEvents(s string) []Event {
 			case "LOCATION":
 				e.Location = v
 			case "DTSTART":
-				e.Start, _ = parseICSTime(v)
+				e.Start, _ = parseICSTime(v, evLoc)
+				e.TZ = evTZID
 			case "DTEND":
-				e.End, _ = parseICSTime(v)
+				tz := params["TZID"]
+				if tz == "" {
+					tz = evTZID // floating DTEND -> the event's zone (RFC 5545 3.6.1)
+				}
+				e.End, _ = parseICSTime(v, zoneOf(map[string]string{"TZID": tz}))
 			case "X-OPENDOT-ORIGIN":
 				e.Origin = v
-			case "TRIGGER":
-				if inAlarm {
-					e.Alarm = parseTrigger(v)
-				}
 			}
 		}
 		if e.Title != "" && !e.Start.IsZero() {
@@ -1030,18 +1122,31 @@ func unfold(s string) []string {
 	return lines
 }
 
-func splitProp(line string) (string, string, bool) {
+func splitProp(line string) (string, map[string]string, string, bool) {
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "END:") || strings.HasPrefix(line, "BEGIN:") {
-		return "", "", false
+		return "", nil, "", false
 	}
 	i := strings.Index(line, ":")
 	if i <= 0 {
-		return "", "", false
+		return "", nil, "", false
 	}
-	key := strings.ToUpper(line[:i])
-	if j := strings.Index(key, ";"); j >= 0 {
-		key = key[:j]
+	// Upper-case only the key and the param NAMES; keep param VALUES
+	// verbatim (TZID=America/Los_Angeles must not become
+	// AMERICA/LOS_ANGELES — time.LoadLocation is case-sensitive).
+	head := line[:i]
+	parts := strings.Split(head, ";")
+	key := strings.ToUpper(parts[0])
+	params := make(map[string]string)
+	for _, p := range parts[1:] {
+		name, val, found := strings.Cut(p, "=")
+		if !found {
+			continue
+		}
+		// RFC 5545 3.1: a param value containing ':' ';' ',' must be
+		// in double quotes; strip them (TZID="America/Los_Angeles").
+		val = strings.Trim(val, `"`)
+		params[strings.ToUpper(name)] = val
 	}
 	// iCloud groups related props (item1.EMAIL, item2.ADR); the group
 	// prefix is not part of the property name. Strip everything through
@@ -1051,17 +1156,32 @@ func splitProp(line string) (string, string, bool) {
 		key = key[j+1:]
 	}
 	if key == "" {
-		return "", "", false
+		return "", nil, "", false
 	}
-	return key, strings.TrimSpace(line[i+1:]), true
+	return key, params, strings.TrimSpace(line[i+1:]), true
 }
 
-func parseICSTime(v string) (time.Time, error) {
+func zoneOf(params map[string]string) *time.Location {
+	if tz := params["TZID"]; tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return time.UTC
+}
+
+func parseICSTime(v string, loc *time.Location) (time.Time, error) {
 	v = strings.TrimSpace(v)
 	if t, err := time.Parse("20060102T150405Z", v); err == nil {
-		return t, nil
+		return t, nil // absolute: the Z form
 	}
-	return time.Parse("20060102", v)
+	if loc == nil {
+		loc = time.UTC // required: ParseInLocation panics on a nil *Location
+	}
+	if t, err := time.ParseInLocation("20060102T150405", v, loc); err == nil {
+		return t, nil // floating with TZID (or UTC when no TZID)
+	}
+	return time.ParseInLocation("20060102", v, loc)
 }
 
 func parseTrigger(v string) time.Duration {
