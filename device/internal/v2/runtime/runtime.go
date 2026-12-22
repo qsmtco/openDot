@@ -2032,23 +2032,34 @@ func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Ti
 	return s, e, nil
 }
 
-// nextLocalMidnight returns the first local midnight strictly after
-// day-start t. time.Date(y, m, day+1, ...) normalises through month and
-// year ends, but where a local midnight does not exist the candidate
-// collapses onto an earlier instant (America/Santiago starts DST at
-// 24:00, so Sep 6's midnight normalises back to Sep 5 23:00), so each
-// step is accepted only when it really lands on hour 0. Three steps cover
-// every real zone, which misses at most one midnight in a row.
+// nextLocalMidnight returns the first instant that starts the calendar
+// day after t's local date, strictly after t. time.Date(y, m, day+1, ...)
+// normalises through month and year ends, but where a local midnight does
+// not exist the candidate can land on the WRONG day: Havana springs
+// forward AT 00:00, so March 8's midnight normalises FORWARD to 01:00 on
+// March 8 (a legitimate day start), while Santiago's 24:00 transition
+// normalises BACKWARD onto September 5 (not a day start), and Apia's
+// skipped 2011-12-30 normalises onto the same instant as the day start.
+// Each candidate is therefore accepted only when its normalised LOCAL
+// CALENDAR DATE is the requested one AND it lies strictly after t — the
+// date discriminator covers both normalisation directions without
+// scanning transitions, which would return a 1h window on 24:00 zones.
+// Three steps cover every real zone; the bounded hourly fallback only
+// guarantees the strictly-after contract if a zone ever skipped more.
 func nextLocalMidnight(t time.Time) time.Time {
-	d := t.In(t.Location())
-	y, m, day := d.Date()
+	loc := t.Location()
+	y, m, day := t.In(loc).Date()
 	for i := 1; i <= 3; i++ {
-		cand := time.Date(y, m, day+i, 0, 0, 0, 0, d.Location())
-		if cand.Hour() == 0 {
+		cand := time.Date(y, m, day+i, 0, 0, 0, 0, loc)
+		if cy, cm, cd := cand.In(loc).Date(); cy == y && cm == m && cd == day+i && cand.After(t) {
 			return cand
 		}
 	}
-	return time.Date(y, m, day+1, 0, 0, 0, 0, d.Location())
+	fb := time.Date(y, m, day+1, 0, 0, 0, 0, loc)
+	for i := 0; i < 48 && !fb.After(t); i++ {
+		fb = fb.Add(time.Hour)
+	}
+	return fb
 }
 
 func slug(s string) string {
