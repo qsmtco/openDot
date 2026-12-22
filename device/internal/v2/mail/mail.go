@@ -50,6 +50,7 @@ var (
 	ErrConfirmExpired = errors.New("mail: send confirmation expired")
 	ErrOutcomeUnknown = errors.New("mail: send outcome unknown") // step-3 recovery also failed transport-side; mail may be sent
 	ErrServer         = errors.New("mail: qmail server error")
+	ErrTransport      = errors.New("mail: transport failed") // dial, DNS, timeout, lost or severed response; always wrapped together with ErrServer
 )
 
 const (
@@ -251,6 +252,13 @@ func classifyRecoveryFailure(err error) error {
 // the send before answering. A 5xx with an undecodable body still
 // counts (§2.1: undecodable → ErrServer with the status preserved).
 func recoverableSendFailure(err error) bool {
+	// Transport-class FIRST: since the §8 wrap, a transport error also
+	// satisfies ErrServer, so the definitive-sentinel list below would
+	// misclassify it and stop the recovery. ErrTransport is the marker,
+	// detected explicitly — never by fall-through.
+	if errors.Is(err, ErrTransport) {
+		return true
+	}
 	if errors.Is(err, ErrConfirmExpired) {
 		return true
 	}
@@ -265,7 +273,9 @@ func recoverableSendFailure(err error) bool {
 			return false
 		}
 	}
-	return true // transport-class: dial error, timeout, context.Canceled
+	// Defensive default for anything unclassified: a lost outcome is
+	// treated as recoverable rather than risk a false "was not sent".
+	return true
 }
 
 // Check validates the token, scope, and mailbox with one list call.
@@ -309,14 +319,24 @@ func (a Account) do(ctx context.Context, method, path, body string) ([]byte, err
 	}
 	resp, err := a.client().Do(req)
 	if err != nil {
-		// Transport-class: never carries the token (the header is not in
-		// url.Error), never retried here.
-		return nil, err
+		// Transport-class: dial failure, DNS failure, timeout, or a
+		// cancelled context. §8 requires the dial error wrapped in
+		// ErrServer; ErrTransport marks it so the Send recovery gate
+		// can tell transport apart from a definitive refusal without
+		// relying on the error being untyped. All three are %w, so
+		// errors.Is/As still reach the original *url.Error (and
+		// context.Canceled through it). The token is never in the
+		// message: the header is not part of url.Error.
+		return nil, fmt.Errorf("%w: %w: %w", ErrServer, ErrTransport, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
 	if err != nil {
-		return nil, err
+		// A severed response mid-read is the same lost-outcome class as
+		// a failed dial: transport-class AND a server failure, and the
+		// same honest default applies. Marked ErrTransport so the Send
+		// recovery gate classifies it explicitly, not by fall-through.
+		return nil, fmt.Errorf("%w: %w: %w", ErrServer, ErrTransport, err)
 	}
 	if len(raw) > responseLimit {
 		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrServer, responseLimit)
@@ -351,8 +371,8 @@ func decodeOneBody(raw []byte) (string, error) {
 
 // jsonMessage mirrors the server's camelCase keys.
 type jsonMessage struct {
-	ID         string `json:"id"`
-	From       struct {
+	ID   string `json:"id"`
+	From struct {
 		Name    string `json:"name"`
 		Address string `json:"address"`
 	} `json:"from"`
