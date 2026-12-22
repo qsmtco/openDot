@@ -3800,3 +3800,421 @@ func TestSiblingExactDiscardsTimeText(t *testing.T) {
 		t.Fatalf("sibling exact: %q end=%v want %q (time text discarded)", say, end, "No reminders.")
 	}
 }
+
+func TestSearchContactsEmptyNameAsksNotUnreachable(t *testing.T) {
+	rt := &Runtime{}
+	called := false
+	rt.Contacts = func(context.Context, string) ([]dav.Person, error) {
+		called = true
+		return nil, errors.New("network down")
+	}
+	for _, name := range []string{"", "   ", "\t\n"} {
+		out, err := rt.searchContacts(context.Background(), name)
+		if err != nil || !out.ok {
+			t.Fatalf("empty name %q: %+v %v", name, out, err)
+		}
+		if out.text != "Who do you want me to look up?" || out.exact != "Who do you want me to look up?" {
+			t.Fatalf("empty name %q: %+v", name, out)
+		}
+		if out.log != "empty name" {
+			t.Fatalf("empty name %q log: %q", name, out.log)
+		}
+	}
+	if called {
+		t.Fatal("Contacts was called for an empty name")
+	}
+}
+
+func TestSearchContactsDavEmptyQueryDefensivePin(t *testing.T) {
+	// Defensive pin, not a live path: the TrimSpace guard in
+	// searchContacts fires first and SearchContacts rejects empty queries
+	// upstream, so this branch is unreachable from the tool layer today.
+	// It pins the contract that ErrEmptyQuery must ask rather than speak
+	// the unreachable line, should a future call site pass an
+	// already-trimmed name.
+	rt := &Runtime{}
+	rt.Contacts = func(context.Context, string) ([]dav.Person, error) {
+		return nil, dav.ErrEmptyQuery
+	}
+	out, err := rt.searchContacts(context.Background(), "Shawn")
+	if err != nil || !out.ok || out.text != "Who do you want me to look up?" || out.exact != out.text || out.log != "empty name" {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestNextLocalMidnightStrictlyAfterSkippedDay(t *testing.T) {
+	// Audit r15: Pacific/Apia skipped 2011-12-30 entirely. The requested
+	// candidate date (Dec 30) normalises BACKWARD onto the day start's
+	// own instant, so the discriminator must reject it and walk to a
+	// real day start. Contract: nextLocalMidnight(x) > x always.
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := time.Date(2011, 12, 30, 0, 0, 0, 0, apia)
+	n := nextLocalMidnight(mid)
+	if !n.After(mid) {
+		t.Fatalf("nextLocalMidnight(%s) = %s: not strictly after", mid, n)
+	}
+	if got := n.In(apia).Format("2006-01-02T15:04"); got != "2011-12-31T00:00" {
+		t.Fatalf("Apia end: %s, want 2011-12-31T00:00", got)
+	}
+	// Ordinary zones: the day after, on the calendar date.
+	la, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nla := nextLocalMidnight(time.Date(2026, 12, 21, 18, 45, 0, 0, la))
+	if !nla.Equal(time.Date(2026, 12, 22, 0, 0, 0, 0, la)) {
+		t.Fatalf("LA: %s", nla)
+	}
+	// Santiago (24:00 backward transition): Sep 6's midnight does not
+	// exist; time.Date lands on the phantom Sep 5 23:00-04, whose LABELLED
+	// date is Sep 5, so nextLocalMidnight returns Sep 6's first instant
+	// (the transition, 01:00-03). From a true Sep 6 day start it returns
+	// Sep 7 midnight.
+	scl, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nscl := nextLocalMidnight(time.Date(2026, 9, 6, 0, 0, 0, 0, scl))
+	if !nscl.After(time.Date(2026, 9, 6, 0, 0, 0, 0, scl)) {
+		t.Fatalf("Santiago: %s not after day start", nscl)
+	}
+	if nscl.In(scl).Day() != 6 || nscl.In(scl).Hour() != 1 {
+		t.Fatalf("Santiago: %s is not Sep 6's 01:00 first instant (phantom input labels Sep 5)", nscl)
+	}
+	nscl2 := nextLocalMidnight(time.Date(2026, 9, 6, 1, 0, 0, 0, scl))
+	if nscl2.In(scl).Day() != 7 || nscl2.In(scl).Hour() != 0 {
+		t.Fatalf("Santiago: %s is not Sep 7 midnight", nscl2)
+	}
+	// Havana (00:00 forward transition): Mar 8's midnight normalises to
+	// 01:00 on the same date — accepted by the date discriminator.
+	hav, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nhav := nextLocalMidnight(time.Date(2026, 3, 7, 0, 0, 0, 0, hav))
+	if nhav.In(hav).Day() != 8 || nhav.In(hav).Hour() != 1 {
+		t.Fatalf("Havana: %s is not Mar 8's 01:00 day start", nhav)
+	}
+}
+
+func TestSearchContactsUnreachableKeptForConnectionErrors(t *testing.T) {
+	// Real transport failures keep the unreachable line.
+	rt := &Runtime{}
+	rt.Contacts = func(context.Context, string) ([]dav.Person, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	}
+	out, err := rt.searchContacts(context.Background(), "Shawn")
+	if err != nil || out.ok || out.text != "I cannot reach the address book." || out.log != "dial tcp: connection refused" {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestRangeOrTodayMidnightUTCMeansLocalDate(t *testing.T) {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 18, 45, 0, 0, loc)
+	// The regression: UTC-midnight bounds read as dates, so a Mon 18:45
+	// local event stays inside a "Mon Dec 21" window instead of being
+	// clipped at 16:00 local.
+	s, e, err := rangeOrToday(now, loc, "2026-12-21T00:00:00Z", "2026-12-22T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Format(time.RFC3339); got != "2026-12-21T00:00:00-08:00" {
+		t.Fatalf("start: %s", got)
+	}
+	if got := e.Format(time.RFC3339); got != "2026-12-22T00:00:00-08:00" {
+		t.Fatalf("end: %s", got)
+	}
+	ev := time.Date(2026, 12, 21, 18, 45, 0, 0, loc)
+	if ev.Before(s) || !ev.Before(e) {
+		t.Fatalf("event %s outside [%s, %s)", ev, s, e)
+	}
+	// Mixed UTC spellings are the same instants and the same window:
+	// midnight is detected on the instant, not the offset spelling.
+	s1b, e1b, err := rangeOrToday(now, loc, "2026-12-21T00:00:00+00:00", "2026-12-22T00:00:00+00:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s1b.Equal(s) || !e1b.Equal(e) {
+		t.Fatalf("+00:00 spelling: %s..%s want %s..%s", s1b, e1b, s, e)
+	}
+	s1c, e1c, err := rangeOrToday(now, loc, "2026-12-21T00:00:00Z", "2026-12-22T00:00:00+00:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e1c.Equal(e) || e1c.Sub(s1c) != e.Sub(s) {
+		t.Fatalf("mixed spellings: %s..%s", s1c, e1c)
+	}
+	// A bound written at the device's own offset is an ordinary time even
+	// when its instant is midnight UTC: the offset gate passes 00:00-08:00
+	// through unchanged (the resulting window is the same local day here
+	// only because the model named local midnights).
+	s1d, e1d, err := rangeOrToday(now, loc, "2026-12-21T00:00:00-08:00", "2026-12-22T00:00:00-08:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s1d.Equal(s) || !e1d.Equal(e) {
+		t.Fatalf("local-midnight bounds changed: %s..%s", s1d, e1d)
+	}
+	// Audit r14 S: a device-offset afternoon that merely COINCIDES with
+	// midnight UTC (16:00-08:00 == 00:00Z) must not be reinterpreted into
+	// the next day — the description itself steers the model to send
+	// device-offset times like this.
+	s1e, e1e, err := rangeOrToday(now, loc, "2026-12-21T16:00:00-08:00", "2026-12-21T18:00:00-08:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s1e.Equal(time.Date(2026, 12, 21, 16, 0, 0, 0, loc)) || !e1e.Equal(time.Date(2026, 12, 21, 18, 0, 0, 0, loc)) {
+		t.Fatalf("coinciding offset was reinterpreted: %s..%s", s1e, e1e)
+	}
+	// Empty end on a reinterpreted start derives the TRUE next local
+	// midnight, not a 24h add.
+	s2, e2, err := rangeOrToday(now, loc, "2026-12-21T00:00:00Z", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.Equal(s) || !e2.Equal(time.Date(2026, 12, 22, 0, 0, 0, 0, loc)) {
+		t.Fatalf("empty end: %s..%s", s2, e2)
+	}
+	// A midnight-UTC end on the same date would not clear start: extend
+	// to the next local midnight.
+	s2b, e2b, err := rangeOrToday(now, loc, "2026-12-21T00:00:00Z", "2026-12-21T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2b.Equal(s) || !e2b.Equal(time.Date(2026, 12, 22, 0, 0, 0, 0, loc)) {
+		t.Fatalf("same-date end: %s..%s", s2b, e2b)
+	}
+	// Non-midnight bounds with a real offset pass through unchanged.
+	s3, e3, err := rangeOrToday(now, loc, "2026-12-20T20:00:00-08:00", "2026-12-21T18:00:00-08:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s3.Equal(time.Date(2026, 12, 20, 20, 0, 0, 0, loc)) || !e3.Equal(time.Date(2026, 12, 21, 18, 0, 0, 0, loc)) {
+		t.Fatalf("non-midnight bounds changed: %s..%s", s3, e3)
+	}
+	// A reversed explicit range is passed through untouched so dav
+	// reports the empty range honestly instead of being widened to a
+	// successful wrong answer.
+	s3b, e3b, err := rangeOrToday(now, loc, "2026-12-21T18:00:00-08:00", "2026-12-21T17:00:00-08:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s3b.Equal(time.Date(2026, 12, 21, 18, 0, 0, 0, loc)) || !e3b.Equal(time.Date(2026, 12, 21, 17, 0, 0, 0, loc)) || !e3b.Before(s3b) {
+		t.Fatalf("reversed range was widened: %s..%s", s3b, e3b)
+	}
+	// The empty-start today path: local midnight of today through the
+	// TRUE next local midnight.
+	s4, e4, err := rangeOrToday(now, loc, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s4.Format(time.RFC3339); got != "2026-12-21T00:00:00-08:00" {
+		t.Fatalf("today path: %s..%s", s4, e4)
+	}
+	if !e4.Equal(time.Date(2026, 12, 22, 0, 0, 0, 0, loc)) {
+		t.Fatalf("today path end: %s..%s", s4, e4)
+	}
+	// Today path on the 2026 DST spring-forward day: local midnight
+	// +24h would be 2026-03-09T01:00-07:00; the true next local midnight
+	// is 2026-03-09T00:00-07:00, matching the explicit midnight-UTC
+	// bounds so the prefetch key still hits (audit r13 #3).
+	dstNow := time.Date(2026, 3, 8, 18, 45, 0, 0, loc)
+	s4b, e4b, err := rangeOrToday(dstNow, loc, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e4b.Equal(time.Date(2026, 3, 9, 0, 0, 0, 0, loc)) || e4b.Sub(s4b) != 23*time.Hour {
+		t.Fatalf("DST today path: %s..%s (%v)", s4b, e4b, e4b.Sub(s4b))
+	}
+	// Reinterpreted midnight-UTC bounds on the DST day name the SAME
+	// window, byte-for-byte in the prefetch key.
+	ps, pe, _ := rangeOrToday(dstNow, loc, "", "")
+	es, ee, _ := rangeOrToday(dstNow, loc, "2026-03-08T00:00:00Z", "2026-03-09T00:00:00Z")
+	pkey := "list_events|" + ps.UTC().Format(time.RFC3339) + "|" + pe.UTC().Format(time.RFC3339)
+	ekey := "list_events|" + es.UTC().Format(time.RFC3339) + "|" + ee.UTC().Format(time.RFC3339)
+	if pkey != ekey {
+		t.Fatalf("DST day keys diverge: %s != %s", pkey, ekey)
+	}
+	// Audit r14 T/U: America/Santiago starts DST at 24:00 on 2026-09-06,
+	// so local midnight of Sep 6 does not exist and time.Date normalises
+	// the start BACKWARD to Sep 5 23:00. The today window must still be a
+	// full calendar day ending at the first existing local midnight, and
+	// the explicit midnight-UTC path must name the same window so the
+	// prefetch key still hits.
+	scl, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sclNow := time.Date(2026, 9, 6, 12, 0, 0, 0, scl)
+	s8, e8, err := rangeOrToday(sclNow, scl, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e8.After(s8) || e8.Sub(s8) < 23*time.Hour {
+		t.Fatalf("Santiago window collapsed: %s..%s (%v)", s8, e8, e8.Sub(s8))
+	}
+	// Day start is the first instant labelled Sep 6 (the transition,
+	// 01:00-03) — uniform firstInstantOfDate semantics on every path.
+	if got := s8.In(scl).Format("2006-01-02T15:04"); got != "2026-09-06T01:00" {
+		t.Fatalf("Santiago day start: %s (first instant labelled Sep 6 is the 01:00 transition)", got)
+	}
+	if e8.In(scl).Hour() != 0 || e8.In(scl).Day() != 7 {
+		t.Fatalf("Santiago end is not Sep 7 midnight: %s", e8)
+	}
+	sclKeyNow := time.Date(2026, 9, 6, 18, 45, 0, 0, scl)
+	psc, pec, _ := rangeOrToday(sclKeyNow, scl, "", "")
+	esc, eec, _ := rangeOrToday(sclKeyNow, scl, "2026-09-06T00:00:00Z", "2026-09-07T00:00:00Z")
+	psckey := "list_events|" + psc.UTC().Format(time.RFC3339) + "|" + pec.UTC().Format(time.RFC3339)
+	esckey := "list_events|" + esc.UTC().Format(time.RFC3339) + "|" + eec.UTC().Format(time.RFC3339)
+	if psckey != esckey {
+		t.Fatalf("Santiago keys diverge: %s != %s", psckey, esckey)
+	}
+	// Audit r15: America/Havana springs forward AT 00:00 on 2026-03-08,
+	// so March 8's midnight normalises FORWARD to 01:00. That is still the
+	// start of March 8 and must be accepted: the Mar 7 today window is
+	// one calendar day (24h, ending on local date 2026-03-08), not a 47h
+	// two-day window.
+	hav, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	havNow := time.Date(2026, 3, 7, 18, 45, 0, 0, hav)
+	h1, e1h, err := rangeOrToday(havNow, hav, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dur := e1h.Sub(h1); dur > 25*time.Hour {
+		t.Fatalf("Havana window spans two days: %s..%s (%v)", h1, e1h, dur)
+	}
+	if got := e1h.In(hav).Format("2006-01-02"); got != "2026-03-08" {
+		t.Fatalf("Havana window ends on %s, want 2026-03-08", got)
+	}
+	ph, eh, _ := rangeOrToday(havNow, hav, "", "")
+	ehs, ehe, _ := rangeOrToday(havNow, hav, "2026-03-07T00:00:00Z", "2026-03-08T00:00:00Z")
+	phkey := "list_events|" + ph.UTC().Format(time.RFC3339) + "|" + eh.UTC().Format(time.RFC3339)
+	ehkey := "list_events|" + ehs.UTC().Format(time.RFC3339) + "|" + ehe.UTC().Format(time.RFC3339)
+	if phkey != ehkey {
+		t.Fatalf("Havana keys diverge: %s != %s", phkey, ehkey)
+	}
+	// Same rule in a DST-positive zone: midnight UTC 2026-07-01 is local
+	// midnight +02:00, not 02:00 the previous day.
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s5, e5, err := rangeOrToday(now, berlin, "2026-07-01T00:00:00Z", "2026-07-02T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s5.Format(time.RFC3339); got != "2026-07-01T00:00:00+02:00" {
+		t.Fatalf("berlin start: %s", got)
+	}
+	if got := e5.Format(time.RFC3339); got != "2026-07-02T00:00:00+02:00" {
+		t.Fatalf("berlin end: %s", got)
+	}
+	// Month and year ends normalize through time.Date.
+	s6, e6, err := rangeOrToday(now, loc, "2026-12-31T00:00:00Z", "2027-01-01T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s6.Equal(time.Date(2026, 12, 31, 0, 0, 0, 0, loc)) || !e6.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, loc)) {
+		t.Fatalf("year end: %s..%s", s6, e6)
+	}
+	// A reversed DATE-SHAPED pair (end date before start date) is not a
+	// same-day slip: it passes through so dav reports the empty range
+	// honestly instead of being silently widened.
+	s6b, e6b, err := rangeOrToday(now, loc, "2026-12-22T00:00:00Z", "2026-12-21T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s6b.Equal(time.Date(2026, 12, 22, 0, 0, 0, 0, loc)) || !e6b.Equal(time.Date(2026, 12, 21, 0, 0, 0, 0, loc)) || !e6b.Before(s6b) {
+		t.Fatalf("reversed date pair was widened: %s..%s", s6b, e6b)
+	}
+	// A sub-second midnight bound (00:00:00.5Z) is an instant, not a
+	// date: it must not be reinterpreted.
+	s7, e7, err := rangeOrToday(now, loc, "2026-12-21T00:00:00.5Z", "2026-12-22T00:00:00.5Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s7.Equal(time.Date(2026, 12, 20, 16, 0, 0, 500_000_000, loc)) || !e7.Equal(time.Date(2026, 12, 21, 16, 0, 0, 500_000_000, loc)) {
+		t.Fatalf("sub-second bound was reinterpreted: %s..%s", s7, e7)
+	}
+}
+
+func TestListEventsDatesInOutputAndWindowInLog(t *testing.T) {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{Now: func() time.Time { return time.Date(2026, 12, 21, 18, 45, 0, 0, loc) }}
+	rt.Events = func(_ context.Context, start, end time.Time) ([]dav.Event, error) {
+		return []dav.Event{{Title: "Horse tattoo", Start: time.Date(2026, 12, 21, 18, 45, 0, 0, loc), Location: "the barn"}}, nil
+	}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "America/Los_Angeles"
+	out, err := rt.listEvents(context.Background(), cfg, "2026-12-21T00:00:00Z", "2026-12-22T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Weekday + month + day + time: the model must be able to see the
+	// date of every event, not just a weekday that may repeat weekly.
+	want := "Mon Dec 21, 6:45 PM Horse tattoo at the barn\n"
+	if out.text != want {
+		t.Fatalf("text: %q want %q", out.text, want)
+	}
+	// The resolved window lands in the log summary, one line, no event
+	// contents.
+	if out.log != "list 2026-12-21T00:00:00-08:00..2026-12-22T00:00:00-08:00" {
+		t.Fatalf("log: %q", out.log)
+	}
+	if strings.ContainsAny(out.log, "\n") || strings.Contains(out.log, "Horse") {
+		t.Fatal("log must stay one line without event contents")
+	}
+	// The offsets in the description are computed from the device zone
+	// config, never hardcoded to US Pacific: LA names both DST offsets,
+	// Berlin/Tokyo/UTC name their own. Casablanca's mid-year Ramadan
+	// shift needs monthly probes, not a two-probe sample (audit r14 #12),
+	// so every offset the zone actually uses in the year must appear —
+	// asserted against the zone itself rather than a hard-coded rule set.
+	for _, zone := range []string{
+		"America/Los_Angeles", "Europe/Berlin", "Asia/Tokyo", "UTC",
+		"Africa/Casablanca",
+	} {
+		zcfg := opendotcfg.Defaults()
+		zcfg.V2.Timezone = zone
+		zloc, zerr := zcfg.Zone()
+		if zerr != nil {
+			t.Fatal(zerr)
+		}
+		desc := ""
+		for _, tool := range rt.visible(zcfg) {
+			if tool.Name == "list_events" {
+				desc = tool.Description
+			}
+		}
+		seen := map[string]bool{}
+		for m := 1; m <= 12; m++ {
+			seen[time.Date(2026, time.Month(m), 15, 12, 0, 0, 0, zloc).Format("-07:00")] = true
+		}
+		for off := range seen {
+			if !strings.Contains(desc, off) {
+				t.Fatalf("zone %s: description %q does not mention %s", zone, desc, off)
+			}
+		}
+		if !strings.Contains(desc, "UTC midnight") {
+			t.Fatalf("zone %s: description %q does not steer away from UTC midnight", zone, desc)
+		}
+		// Audit r14 V: the description must not both forbid UTC midnight
+		// and explain what a UTC-midnight bound means.
+		if strings.Contains(desc, "never UTC midnight") && strings.Contains(desc, "UTC-midnight bound is read") {
+			t.Fatalf("zone %s: description contradicts itself: %q", zone, desc)
+		}
+	}
+}

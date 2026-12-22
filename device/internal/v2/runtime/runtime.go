@@ -1991,7 +1991,7 @@ func currentValue(f opendotcfg.File, key string) string {
 func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Time, time.Time, error) {
 	if start == "" {
 		d := now.In(loc)
-		day := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, loc)
+		day := firstInstantOfDate(d.Year(), d.Month(), d.Day(), loc)
 		return day, nextLocalMidnight(day), nil
 	}
 	s, err := time.Parse(time.RFC3339, start)
@@ -2001,7 +2001,7 @@ func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Ti
 	startDate := false
 	if u := s.UTC(); u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
 		if _, off := s.Zone(); off == 0 {
-			s = time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, loc)
+			s = firstInstantOfDate(u.Year(), u.Month(), u.Day(), loc)
 			startDate = true
 		}
 	}
@@ -2018,7 +2018,7 @@ func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Ti
 	endDate := false
 	if u := e.UTC(); u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
 		if _, off := e.Zone(); off == 0 {
-			e = time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, loc)
+			e = firstInstantOfDate(u.Year(), u.Month(), u.Day(), loc)
 			endDate = true
 		}
 	}
@@ -2032,34 +2032,53 @@ func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Ti
 	return s, e, nil
 }
 
-// nextLocalMidnight returns the first instant that starts the calendar
-// day after t's local date, strictly after t. time.Date(y, m, day+1, ...)
-// normalises through month and year ends, but where a local midnight does
-// not exist the candidate can land on the WRONG day: Havana springs
-// forward AT 00:00, so March 8's midnight normalises FORWARD to 01:00 on
-// March 8 (a legitimate day start), while Santiago's 24:00 transition
-// normalises BACKWARD onto September 5 (not a day start), and Apia's
-// skipped 2011-12-30 normalises onto the same instant as the day start.
-// Each candidate is therefore accepted only when its normalised LOCAL
-// CALENDAR DATE is the requested one AND it lies strictly after t — the
-// date discriminator covers both normalisation directions without
-// scanning transitions, which would return a 1h window on 24:00 zones.
-// Three steps cover every real zone; the bounded hourly fallback only
-// guarantees the strictly-after contract if a zone ever skipped more.
-func nextLocalMidnight(t time.Time) time.Time {
-	loc := t.Location()
-	y, m, day := t.In(loc).Date()
-	for i := 1; i <= 3; i++ {
-		cand := time.Date(y, m, day+i, 0, 0, 0, 0, loc)
-		if cy, cm, cd := cand.In(loc).Date(); cy == y && cm == m && cd == day+i && cand.After(t) {
-			return cand
+// firstInstantOfDate returns the earliest instant whose local calendar
+// date is the intended date (y,m,d) in loc. time.Date resolves a missing
+// local midnight by normalising, and Go labels the result with the
+// pre-transition offset: Havana springs forward AT 00:00, so Mar 8's
+// midnight comes back labelled Mar 7 23:00-05:00 (instant 04:00Z) while
+// the first instant actually labelled Mar 8 is the transition instant
+// Mar 8 01:00-04:00; Santiago springs at 24:00, so Sep 6's midnight comes
+// back labelled Sep 5 23:00-04:00 and the first instant labelled Sep 6 is
+// the transition instant Sep 6 01:00-03:00; Apia skipped 2011-12-30
+// entirely, so no instant is labelled Dec 30 and the first labelled on
+// or after it is Dec 31 00:00+14:00. When the normalised candidate is
+// already labelled with the intended date it is the day start; otherwise
+// scan forward to the offset transition, which is that first instant.
+// Ambiguous midnight (00:00 twice, fall-back at midnight) resolves to the
+// LATER occurrence — Go's own convention for ambiguous local times,
+// matching the base behaviour; intentional, do not "fix".
+func firstInstantOfDate(y int, m time.Month, d int, loc *time.Location) time.Time {
+	cand := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if cy, cm, cd := cand.In(loc).Date(); cy == y && cm == m && cd == d {
+		return cand
+	}
+	_, off0 := cand.Zone()
+	for step := 15 * time.Minute; step <= 72*time.Hour; step += 15 * time.Minute {
+		p := cand.Add(step)
+		if _, off := p.Zone(); off != off0 {
+			for q := p.Add(-15 * time.Minute); q.Before(p); q = q.Add(time.Second) {
+				if _, off := q.Zone(); off != off0 {
+					return q
+				}
+			}
+			return p
 		}
 	}
-	fb := time.Date(y, m, day+1, 0, 0, 0, 0, loc)
-	for i := 0; i < 48 && !fb.After(t); i++ {
-		fb = fb.Add(time.Hour)
-	}
-	return fb
+	return cand
+}
+
+// nextLocalMidnight returns the first instant starting the local
+// calendar day after t's local date. The intended next date is derived
+// from t's labelled local date, then resolved through
+// firstInstantOfDate, so every path (today, explicit date-shaped, clamp)
+// names the same window for the same calendar day.
+func nextLocalMidnight(t time.Time) time.Time {
+	loc := t.Location()
+	y, m, d := t.In(loc).Date()
+	next := time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC) // calendar arithmetic only
+	ny, nm, nd := next.Date()
+	return firstInstantOfDate(ny, nm, nd, loc)
 }
 
 func slug(s string) string {

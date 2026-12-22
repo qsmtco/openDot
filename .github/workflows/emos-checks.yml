@@ -110,9 +110,9 @@ jobs:
 
       # The Go half of the RS03QR fix: ownSupplicant()'s exec-bit rule and
       # confMode() live in device/internal/wifi, and the setup AP's supplicant
-      # lookup in device/internal/setup. Only those two packages -- the device
-      # module is a cross-compile away from a host build, and these are the
-      # ones with off-target tests. Pinned to the toolchain the daemon ships
+      # lookup in device/internal/setup. The listed packages have off-target
+      # tests that run on a plain host runner (CGO on; the runtime package's
+      # wakeword deps need it). Pinned to the toolchain the daemon ships
       # with (README: Go 1.26.0), because confMode's file-mode assertions are
       # the kind of thing a minor Go version can move.
       - name: GoTinyAlsa submodule patches (idempotent apply + check)
@@ -124,7 +124,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v5.0.0
         with:
           go-version: '1.26.0'
-      - run: cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/v2/mem/... ./internal/v2/dav/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...
+      - run: cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/v2/mem/... ./internal/v2/dav/... ./internal/v2/runtime/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...
 
       # Three files, not the suite. test_emos_build.py pins the em-wifi /
       # init.c supplicant order, the firewall rule text and the syslogd argv
