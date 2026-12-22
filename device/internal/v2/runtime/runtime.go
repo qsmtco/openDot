@@ -768,7 +768,7 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "get_contact", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
 		{Name: "add_contact", Description: "Add a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
 		{Name: "update_contact", Description: "Change a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
-		{Name: "list_events", Description: "List calendar events between start and end.", Parameters: toolParams([]string{"start", "end"}, nil)},
+		{Name: "list_events", Description: "List calendar events between start and end. Give start and end as RFC3339 times in the device timezone with a -08:00 or -07:00 offset, not UTC midnight. Omit both for today.", Parameters: toolParams([]string{"start", "end"}, nil)},
 		{Name: "create_event", Description: "Create a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title", "start"})},
 		{Name: "update_event", Description: "Change a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title"})},
 		{Name: "delete_event", Description: "Delete a calendar event. uid or title names it. Deleting waits for a later yes.", Parameters: toolParams([]string{"uid", "title"}, nil)},
@@ -1368,8 +1368,21 @@ func (rt *Runtime) searchContacts(ctx context.Context, name string) (outcome, er
 	if rt.Contacts == nil {
 		return outcome{}, errors.New("contacts are not set up")
 	}
+	// An empty or whitespace name is the model calling without anything
+	// to look up, not an address-book failure. Ask for a name instead of
+	// speaking the unreachable line for what is a validation failure.
+	if strings.TrimSpace(name) == "" {
+		return outcome{text: "Who do you want me to look up?", exact: "Who do you want me to look up?", log: "empty name", ok: true}, nil
+	}
 	people, err := rt.Contacts(ctx, name)
 	if err != nil {
+		// Belt and braces: the dav layer rejects empty queries before any
+		// network call. Map it to the same ask outcome in case a trimmed
+		// name still slips through. Real connection or auth failures keep
+		// the unreachable text.
+		if errors.Is(err, dav.ErrEmptyQuery) {
+			return outcome{text: "Who do you want me to look up?", exact: "Who do you want me to look up?", log: "empty name", ok: true}, nil
+		}
 		return outcome{text: "I cannot reach the address book.", exact: "I cannot reach the address book.", log: err.Error(), ok: false}, nil
 	}
 	if len(people) == 0 {
@@ -1580,13 +1593,15 @@ func (rt *Runtime) listEvents(ctx context.Context, cfg opendotcfg.File, start, e
 	}
 	var b strings.Builder
 	for _, ev := range events {
-		fmt.Fprintf(&b, "%s %s", ev.Start.In(loc).Format("Mon 3:04 PM"), ev.Title)
+		// Weekday, month, day, and time: without the day of month the
+		// model cannot see when a list does not match the day asked for.
+		fmt.Fprintf(&b, "%s %s", ev.Start.In(loc).Format("Mon Jan 2, 3:04 PM"), ev.Title)
 		if ev.Location != "" {
 			b.WriteString(" at " + ev.Location)
 		}
 		b.WriteByte('\n')
 	}
-	return outcome{text: b.String(), log: "list", ok: true}, nil
+	return outcome{text: b.String(), log: "list " + s.In(loc).Format(time.RFC3339) + ".." + e.In(loc).Format(time.RFC3339), ok: true}, nil
 }
 
 func (rt *Runtime) createEvent(title, start, end, alarm string) (outcome, error) {
@@ -1916,6 +1931,15 @@ func currentValue(f opendotcfg.File, key string) string {
 	}
 }
 
+// rangeOrToday resolves the list_events window. Rule for date-shaped
+// bounds: an RFC3339 bound at exactly midnight UTC (00:00:00Z) is read
+// as a date, not an instant — the model means that calendar day in the
+// device timezone. So start becomes local midnight of the same calendar
+// date (its UTC date fields), and end becomes local midnight of its own
+// calendar date. If end lands at or before start after conversion, it is
+// extended to start+24h, matching the existing end=="" behaviour. Bounds
+// with any other time or a non-UTC offset pass through unchanged, and the
+// empty-start "today" path is untouched.
 func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Time, time.Time, error) {
 	if start == "" {
 		day := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day(), 0, 0, 0, 0, loc)
@@ -1925,12 +1949,21 @@ func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Ti
 	if err != nil {
 		return time.Time{}, time.Time{}, errors.New("start must be an RFC3339 time")
 	}
+	if s.Location() == time.UTC && s.Hour() == 0 && s.Minute() == 0 && s.Second() == 0 && s.Nanosecond() == 0 {
+		s = time.Date(s.Year(), s.Month(), s.Day(), 0, 0, 0, 0, loc)
+	}
 	if end == "" {
 		return s, s.Add(24 * time.Hour), nil
 	}
 	e, err := time.Parse(time.RFC3339, end)
 	if err != nil {
 		return time.Time{}, time.Time{}, errors.New("end must be an RFC3339 time")
+	}
+	if e.Location() == time.UTC && e.Hour() == 0 && e.Minute() == 0 && e.Second() == 0 && e.Nanosecond() == 0 {
+		e = time.Date(e.Year(), e.Month(), e.Day(), 0, 0, 0, 0, loc)
+	}
+	if !e.After(s) {
+		e = s.Add(24 * time.Hour)
 	}
 	return s, e, nil
 }
