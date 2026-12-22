@@ -1,531 +1,480 @@
-// Package mail reads over IMAP and sends over SMTP on the user's own account.
+// Package mail reads and sends email through the qmail Agent API.
+// The mailbox password never touches the Dot: one scoped, revocable
+// agent token (qm_ag_…) authenticates every call and is never logged
+// and never included in an error string.
 package mail
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
-	"encoding/base64"
-	"encoding/xml"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/smtp"
-	"strconv"
+	"net/url"
 	"strings"
 	"time"
 )
 
-// Account is one mailbox. Password and OAuth are never logged by this package.
+// Account is one qmail mailbox accessed through the Agent API.
 type Account struct {
-	Address  string
-	Password string
-	OAuth    string
-	IMAPHost string
-	IMAPPort int
-	IMAPTLS  bool
-	SMTPHost string
-	SMTPPort int
-	SMTPTLS  bool
-	Dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	BaseURL string // e.g. https://qmail.smtco.co (no trailing path)
+	Token   string // qm_ag_… bearer token; never logged
+	Mailbox string // q@smtco.co (the real mailbox, never an alias)
+	HTTP    *http.Client
 }
 
-// Message is a fetched mail header plus a short body.
+// Message is one mail row as the server stores it.
 type Message struct {
-	UID     string
-	From    string
-	Subject string
-	Date    string
-	Body    string
+	ID         string
+	From       string // "Name <addr>" when a name is stored, else the address
+	Subject    string
+	Snippet    string
+	Body       string // GET one only; "" in list results
+	ReceivedAt string // RFC3339 from the server (received_at), "" if absent
+	Unread     bool
+	Direction  string // "in" | "out" from list rows — spoken prefix
 }
 
-func (a Account) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	if a.Dial != nil {
-		return a.Dial(ctx, network, addr)
+// Sentinels wrap every failure this package returns so the runtime can
+// speak the right line with errors.Is.
+var (
+	ErrNotConfigured  = errors.New("mail: qmail is not configured")
+	ErrEmptyQuery     = errors.New("mail: empty search")
+	ErrUnauthorized   = errors.New("mail: qmail rejected the token")
+	ErrScope          = errors.New("mail: token cannot do that for this mailbox")
+	ErrNotFound       = errors.New("mail: message not found")
+	ErrCapReached     = errors.New("mail: daily send cap reached")
+	ErrConfirmExpired = errors.New("mail: send confirmation expired")
+	ErrOutcomeUnknown = errors.New("mail: send outcome unknown") // step-3 recovery also failed transport-side; mail may be sent
+	ErrServer         = errors.New("mail: qmail server error")
+)
+
+const (
+	defaultLimit  = 5
+	maxLimit      = 50 // server clamp too (MAX_LIST_LIMIT)
+	responseLimit = 1 << 20
+	// Server-side JS-length caps (agent.ts); JS length counts UTF-16
+	// code units, so the client truncates by units, not runes.
+	maxQueryUnits   = 200
+	maxSubjectUnits = 998
+	maxBodyUnits    = 500000
+)
+
+// DefaultClient returns the shared timeout client (dav idiom).
+func DefaultClient() *http.Client { return &http.Client{Timeout: 15 * time.Second} }
+
+func (a Account) client() *http.Client {
+	if a.HTTP != nil {
+		return a.HTTP
 	}
-	var d net.Dialer
-	return d.DialContext(ctx, network, addr)
+	return DefaultClient()
 }
 
 func (a Account) validate() error {
-	if strings.TrimSpace(a.Address) == "" || !strings.Contains(a.Address, "@") {
-		return errors.New("mail: address is missing")
-	}
-	if strings.TrimSpace(a.Password) == "" && strings.TrimSpace(a.OAuth) == "" {
-		return errors.New("mail: password or oauth token is missing")
-	}
-	if strings.ContainsAny(a.Password, "\r\n") || strings.ContainsAny(a.OAuth, "\r\n") {
-		return errors.New("mail: credential contains a newline")
-	}
-	if a.IMAPHost == "" || a.SMTPHost == "" {
-		return errors.New("mail: server host is missing")
-	}
-	if strings.Contains(a.IMAPHost, " ") || strings.Contains(a.SMTPHost, " ") {
-		return errors.New("mail: server host is not a hostname")
+	if a.BaseURL == "" || a.Token == "" || a.Mailbox == "" {
+		return ErrNotConfigured
 	}
 	return nil
 }
 
-// Check logs in to IMAP and authenticates to SMTP. It does not save settings.
-func Check(ctx context.Context, a Account) error {
-	if err := a.validate(); err != nil {
-		return err
-	}
-	c, err := a.imap(ctx)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	if err := c.login(a); err != nil {
-		return err
-	}
-	if _, err := c.cmd("SELECT INBOX"); err != nil {
-		return err
-	}
-	return smtpAuth(ctx, a)
-}
-
-// Search returns matching messages. It uses BODY.PEEK so a search does not mark mail seen.
+// Search returns up to n messages matching the query, newest first.
 func Search(ctx context.Context, a Account, query string, n int) ([]Message, error) {
-	return fetchQuery(ctx, a, query, n, false)
-}
-
-// Read is Search that then marks each returned message seen.
-func Read(ctx context.Context, a Account, query string, n int) ([]Message, error) {
-	return fetchQuery(ctx, a, query, n, true)
-}
-
-func fetchQuery(ctx context.Context, a Account, query string, n int, markSeen bool) ([]Message, error) {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return nil, errors.New("mail: empty search")
-	}
-	if strings.ContainsAny(query, "\r\n\"") {
-		return nil, errors.New("mail: search contains a character IMAP cannot quote")
-	}
-	if n <= 0 {
-		n = 5
-	}
 	if err := a.validate(); err != nil {
 		return nil, err
 	}
-	c, err := a.imap(ctx)
+	q := truncateUTF16(strings.TrimSpace(query), maxQueryUnits)
+	if q == "" {
+		return nil, ErrEmptyQuery
+	}
+	n = clampLimit(n)
+	v := url.Values{"mailbox": {a.Mailbox}, "query": {q}, "limit": {fmt.Sprintf("%d", n)}}
+	body, err := a.do(ctx, http.MethodGet, "/agent/messages?"+v.Encode(), "")
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
-	if err := c.login(a); err != nil {
-		return nil, err
-	}
-	if _, err := c.cmd("SELECT INBOX"); err != nil {
-		return nil, err
-	}
-	lines, err := c.cmd("SEARCH TEXT " + quoteMust(query))
-	if err != nil {
-		return nil, err
-	}
-	ids := searchIDs(lines)
-	if len(ids) > n {
-		ids = ids[len(ids)-n:]
-	}
-	var out []Message
-	for _, id := range ids {
-		msg, err := c.fetch(id)
-		if err != nil {
-			return nil, err
-		}
-		if markSeen {
-			if _, err := c.cmd("STORE " + id + " +FLAGS (\\Seen)"); err != nil {
-				return nil, err
-			}
-		}
-		out = append(out, msg)
-	}
-	return out, nil
+	return decodeList(body)
 }
 
-// Send delivers one message and appends it to Sent. The caller has already confirmed.
+// Read is Search that fetches every body and marks each message read.
+// Fetched messages are never discarded: a GET or mark-read failure mid
+// loop returns the messages fetched so far together with the joined
+// error (partial read beats unreachable).
+func Read(ctx context.Context, a Account, query string, n int) ([]Message, error) {
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
+	msgs, err := Search(ctx, a, query, n)
+	if err != nil {
+		return nil, err
+	}
+	var errs []error
+	for i := range msgs {
+		b, err := a.do(ctx, http.MethodGet, "/agent/messages/"+url.PathEscape(msgs[i].ID), "")
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		bodyText, derr := decodeOneBody(b)
+		if derr != nil {
+			errs = append(errs, fmt.Errorf("%w: message %s: %v", ErrServer, msgs[i].ID, derr))
+			continue
+		}
+		msgs[i].Body = bodyText
+		if _, err := a.do(ctx, http.MethodPost, "/agent/messages/"+url.PathEscape(msgs[i].ID)+"/read", "{}"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return msgs, fmt.Errorf("%w: %s", ErrServer, errors.Join(errs...))
+	}
+	return msgs, nil
+}
+
+// Send creates a draft, confirms it, and sends it with a random
+// idempotency key generated BEFORE the draft exists — a rand failure
+// must not orphan a draft server-side. One recovery re-issue is
+// sanctioned on step 3 only: a transport failure (incl. ctx
+// cancellation), 403 confirmation_expired, or 500 internal may follow a
+// server-side commit, so the same draft id + same key is re-sent once
+// and the server's same-draft replay makes that safe. Definitive
+// pre-commit refusals return their sentinel directly. A recovery that
+// fails transport-side or with 500 returns ErrOutcomeUnknown: the mail
+// may be sent, and the runtime must never say it was not.
 func Send(ctx context.Context, a Account, to, subject, body string) error {
 	if err := a.validate(); err != nil {
 		return err
 	}
-	to = strings.TrimSpace(to)
-	if !strings.Contains(to, "@") || strings.ContainsAny(to, "\r\n") {
-		return errors.New("mail: recipient is not an email address")
+	key, err := newKey()
+	if err != nil {
+		return err // no draft exists yet: nothing orphaned
 	}
-	subject = strings.TrimSpace(subject)
-	if subject == "" || strings.ContainsAny(subject, "\r\n") {
-		return errors.New("mail: subject must be one line")
-	}
-	if strings.TrimSpace(body) == "" {
-		return errors.New("mail: empty body")
-	}
-	msg := []byte("From: " + a.Address + "\r\nTo: " + to + "\r\nSubject: " + subject + "\r\n\r\n" + body + "\r\n")
-	if err := smtpSend(ctx, a, to, msg); err != nil {
+	draftBody, _ := json.Marshal(map[string]any{
+		"mailbox":  a.Mailbox,
+		"to":       []string{to},
+		"subject":  truncateUTF16(subject, maxSubjectUnits),
+		"bodyText": truncateUTF16(body, maxBodyUnits),
+	})
+	raw, err := a.do(ctx, http.MethodPost, "/agent/drafts", string(draftBody))
+	if err != nil {
 		return err
 	}
-	c, err := a.imap(ctx)
-	if err != nil {
-		return fmt.Errorf("mail: sent, but Sent folder was not updated: %w", err)
+	var created struct {
+		Draft struct {
+			ID string `json:"id"`
+		} `json:"draft"`
 	}
-	defer c.Close()
-	if err := c.login(a); err != nil {
-		return fmt.Errorf("mail: sent, but Sent folder was not updated: %w", err)
+	if err := strictJSON(raw, &created); err != nil {
+		return fmt.Errorf("%w: draft: %v", ErrServer, err)
 	}
-	if err := c.append("Sent", msg); err != nil {
-		return fmt.Errorf("mail: sent, but Sent folder was not updated: %w", err)
+	id := created.Draft.ID
+	if id == "" {
+		return fmt.Errorf("%w: draft has no id", ErrServer)
 	}
-	return nil
-}
 
-func quoteMust(s string) string {
-	return `"` + s + `"`
-}
-
-func searchIDs(lines []string) []string {
-	var ids []string
-	for _, ln := range lines {
-		ln = strings.TrimSpace(ln)
-		if !strings.Contains(ln, "SEARCH") {
-			continue
+	confirm := func() (token string, err error) {
+		raw, err := a.do(ctx, http.MethodPost, "/agent/drafts/"+url.PathEscape(id)+"/confirm", "{}")
+		if err != nil {
+			return "", err
 		}
-		fields := strings.Fields(ln)
-		for _, f := range fields {
-			if _, err := strconv.Atoi(f); err == nil {
-				ids = append(ids, f)
-			}
+		var c struct {
+			ConfirmationToken string `json:"confirmationToken"`
+		}
+		if err := strictJSON(raw, &c); err != nil {
+			return "", fmt.Errorf("%w: confirm: %v", ErrServer, err)
+		}
+		if c.ConfirmationToken == "" {
+			return "", fmt.Errorf("%w: confirm returned no token", ErrServer)
+		}
+		return c.ConfirmationToken, nil
+	}
+	send := func(token string) error {
+		b, _ := json.Marshal(map[string]string{"confirmationToken": token, "idempotencyKey": key})
+		_, err := a.do(ctx, http.MethodPost, "/agent/drafts/"+url.PathEscape(id)+"/send", string(b))
+		return err
+	}
+
+	token, err := confirm()
+	if err != nil {
+		return err
+	}
+	err = send(token)
+	if err == nil {
+		return nil
+	}
+	// Step-3 outcome rule: recovery only on transport-class failure,
+	// confirmation_expired, or a 5xx. Definitive pre-commit refusals
+	// return directly — the mail was not sent.
+	if !recoverableSendFailure(err) {
+		return err
+	}
+	// Re-confirm first when the failure was a confirmation code; the
+	// token is single-use and the 5-minute TTL may have lapsed. A
+	// re-confirm failure classifies like any recovery failure, except
+	// that a persistent confirmation refusal is definitive ("was not
+	// sent" is true: the send never left pre-commit).
+	if errors.Is(err, ErrConfirmExpired) {
+		token, err = confirm()
+		if err != nil {
+			return classifyRecoveryFailure(err)
 		}
 	}
-	return ids
+	// The ctx may have died with the transport failure; a recovery on a
+	// dead ctx fails instantly and lands in ErrOutcomeUnknown below.
+	err = send(token)
+	if err == nil {
+		return nil
+	}
+	return classifyRecoveryFailure(err)
 }
 
-type imap struct {
-	c   net.Conn
-	r   *bufio.Reader
-	n   int
-	ctx context.Context
-}
-
-func (a Account) imap(ctx context.Context) (*imap, error) {
-	port := a.IMAPPort
-	if port == 0 {
-		port = 993
-	}
-	addr := net.JoinHostPort(a.IMAPHost, strconv.Itoa(port))
-	conn, err := a.dial(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	if a.IMAPTLS {
-		conn = tls.Client(conn, &tls.Config{ServerName: a.IMAPHost, MinVersion: tls.VersionTLS12})
-	}
-	im := &imap{c: conn, r: bufio.NewReader(conn), ctx: ctx}
-	if _, err := im.readUntil(""); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return im, nil
-}
-
-func (im *imap) Close() error { return im.c.Close() }
-
-func (im *imap) login(a Account) error {
-	if strings.TrimSpace(a.OAuth) != "" {
-		raw := "user=" + a.Address + "\x01auth=Bearer " + a.OAuth + "\x01\x01"
-		_, err := im.cmd("AUTHENTICATE XOAUTH2 " + base64.StdEncoding.EncodeToString([]byte(raw)))
+// classifyRecoveryFailure decides the sentinel for a failed recovery
+// attempt (§2.1 recovery-failure classification). A definitive
+// post-replay pre-commit refusal means the send never committed — that
+// sentinel returns directly. Transport-class or 5xx means the first
+// attempt may have committed: ErrOutcomeUnknown.
+func classifyRecoveryFailure(err error) error {
+	if errors.Is(err, ErrConfirmExpired) {
 		return err
 	}
-	user, err := quote(a.Address)
-	if err != nil {
-		return err
+	if recoverableSendFailure(err) {
+		return fmt.Errorf("%w: %s", ErrOutcomeUnknown, err.Error())
 	}
-	pass, err := quote(a.Password)
-	if err != nil {
-		return err
-	}
-	_, err = im.cmd("LOGIN " + user + " " + pass)
 	return err
 }
 
-func quote(s string) (string, error) {
-	if strings.ContainsAny(s, "\r\n") {
-		return "", errors.New("mail: credential contains a newline")
+// recoverableSendFailure reports whether err is transport-class (any
+// non-sentinel HTTP/dial failure, incl. wrapped context.Canceled) or an
+// HTTP-5xx on step 3 — the outcomes where the server may have committed
+// the send before answering. A 5xx with an undecodable body still
+// counts (§2.1: undecodable → ErrServer with the status preserved).
+func recoverableSendFailure(err error) bool {
+	if errors.Is(err, ErrConfirmExpired) {
+		return true
 	}
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return `"` + s + `"`, nil
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.status >= 500
+	}
+	for _, s := range []error{ErrUnauthorized, ErrScope, ErrNotFound, ErrCapReached, ErrServer, ErrNotConfigured, ErrEmptyQuery, ErrOutcomeUnknown} {
+		if errors.Is(err, s) {
+			// A definitive sentinel: pre-commit refusals (scope, cap,
+			// draft_changed 409, …) never recover.
+			return false
+		}
+	}
+	return true // transport-class: dial error, timeout, context.Canceled
 }
 
-func (im *imap) cmd(command string) ([]string, error) {
-	im.n++
-	tag := fmt.Sprintf("a%03d", im.n)
-	if _, err := io.WriteString(im.c, tag+" "+command+"\r\n"); err != nil {
-		return nil, err
+// Check validates the token, scope, and mailbox with one list call.
+func Check(ctx context.Context, a Account) error {
+	if err := a.validate(); err != nil {
+		return err
 	}
-	return im.readUntil(tag)
+	v := url.Values{"mailbox": {a.Mailbox}, "limit": {"1"}}
+	_, err := a.do(ctx, http.MethodGet, "/agent/messages?"+v.Encode(), "")
+	return err
 }
 
-func (im *imap) readUntil(tag string) ([]string, error) {
-	deadline, _ := im.ctx.Deadline()
-	if deadline.IsZero() {
-		deadline = time.Now().Add(20 * time.Second)
+func clampLimit(n int) int {
+	if n <= 0 {
+		return defaultLimit
 	}
-	_ = im.c.SetDeadline(deadline)
-	var lines []string
-	for {
-		line, err := im.r.ReadString('\n')
-		if err != nil {
-			return lines, err
-		}
-		if n := literalSize(line); n >= 0 {
-			if n > 1<<20 {
-				return lines, errors.New("mail: response is too large")
-			}
-			buf := make([]byte, n)
-			if _, err := io.ReadFull(im.r, buf); err != nil {
-				return lines, err
-			}
-			lines = append(lines, strings.TrimRight(line, "\r\n"))
-			text := strings.ReplaceAll(string(buf), "\r\n", "\n")
-			for _, part := range strings.Split(text, "\n") {
-				if part != "" {
-					lines = append(lines, part)
-				}
-			}
-			continue
-		}
-		line = strings.TrimRight(line, "\r\n")
-		lines = append(lines, line)
-		if tag == "" {
-			return lines, nil
-		}
-		if strings.HasPrefix(line, tag+" ") {
-			if strings.Contains(line, " OK") {
-				return lines, nil
-			}
-			return lines, errors.New("mail: " + stripTag(line))
-		}
-	}
-}
-
-// literalSize is the IMAP {n} octet count when it ends a protocol line.
-// A negative result means the line is ordinary text.
-func literalSize(line string) int {
-	trim := strings.TrimRight(line, "\r\n")
-	if trim == "" || (trim[0] != '*' && trim[0] != '+') {
-		return -1
-	}
-	if !strings.HasSuffix(trim, "}") {
-		return -1
-	}
-	start := strings.LastIndex(trim, "{")
-	if start < 0 || start+1 >= len(trim)-1 {
-		return -1
-	}
-	n, err := strconv.Atoi(trim[start+1 : len(trim)-1])
-	if err != nil || n < 0 {
-		return -1
+	if n > maxLimit {
+		return maxLimit
 	}
 	return n
 }
 
-func protocolLine(ln string) bool {
-	if ln == "" || strings.HasPrefix(ln, "*") || strings.HasPrefix(ln, ")") {
-		return true
+// newKey is 16 random bytes as 32 hex chars (server requires 8-200).
+func newKey() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("%w: idempotency key: %v", ErrServer, err)
 	}
-	if ln[0] != 'a' {
-		return false
-	}
-	i := 1
-	for i < len(ln) && ln[i] >= '0' && ln[i] <= '9' {
-		i++
-	}
-	return i > 1 && i < len(ln) && ln[i] == ' '
+	return hex.EncodeToString(b), nil
 }
 
-func stripTag(line string) string {
-	if i := strings.Index(line, " "); i >= 0 {
-		return line[i+1:]
-	}
-	return "command failed"
-}
-
-func (im *imap) fetch(id string) (Message, error) {
-	lines, err := im.cmd("FETCH " + id + " BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]")
+func (a Account) do(ctx context.Context, method, path, body string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(a.BaseURL, "/")+path, strings.NewReader(body))
 	if err != nil {
-		return Message{}, err
+		return nil, fmt.Errorf("%w: %v", ErrServer, err)
 	}
-	msg := Message{UID: id}
-	for _, ln := range lines {
-		low := strings.ToLower(ln)
+	req.Header.Set("Authorization", "Bearer "+a.Token)
+	req.Header.Set("Accept", "application/json")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := a.client().Do(req)
+	if err != nil {
+		// Transport-class: never carries the token (the header is not in
+		// url.Error), never retried here.
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > responseLimit {
+		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrServer, responseLimit)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return raw, nil
+	}
+	return nil, decodeError(resp.StatusCode, raw)
+}
+
+// decodeOneBody extracts bodyText from a GET-one response. The spec pins
+// the camelCase key but not the envelope: the flat message object is
+// tried first, then a {message:{…}} wrapper (flagged in the report). A
+// message with an empty body is not an error — the key must be present.
+func decodeOneBody(raw []byte) (string, error) {
+	var flat struct {
+		BodyText *string `json:"bodyText"`
+	}
+	if err := json.Unmarshal(raw, &flat); err == nil && flat.BodyText != nil {
+		return *flat.BodyText, nil
+	}
+	var wrapped struct {
+		Message struct {
+			BodyText *string `json:"bodyText"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Message.BodyText != nil {
+		return *wrapped.Message.BodyText, nil
+	}
+	return "", errors.New("no bodyText in response")
+}
+
+// jsonMessage mirrors the server's camelCase keys.
+type jsonMessage struct {
+	ID         string `json:"id"`
+	From       struct {
+		Name    string `json:"name"`
+		Address string `json:"address"`
+	} `json:"from"`
+	Subject    string `json:"subject"`
+	Snippet    string `json:"snippet"`
+	BodyText   string `json:"bodyText"`
+	ReceivedAt string `json:"receivedAt"`
+	Unread     bool   `json:"unread"`
+	Direction  string `json:"direction"`
+}
+
+func decodeList(raw []byte) ([]Message, error) {
+	var page struct {
+		Messages []jsonMessage `json:"messages"`
+	}
+	if err := strictJSON(raw, &page); err != nil {
+		return nil, fmt.Errorf("%w: list: %v", ErrServer, err)
+	}
+	out := make([]Message, 0, len(page.Messages))
+	for _, m := range page.Messages {
+		from := m.From.Address
+		if m.From.Name != "" {
+			from = m.From.Name + " <" + m.From.Address + ">"
+		}
+		out = append(out, Message{
+			ID: m.ID, From: from, Subject: m.Subject, Snippet: m.Snippet,
+			ReceivedAt: m.ReceivedAt, Unread: m.Unread, Direction: m.Direction,
+		})
+	}
+	return out, nil
+}
+
+// strictJSON decodes one response body and surfaces decode failures as
+// ErrServer instead of silently returning zero values.
+func strictJSON(raw []byte, v any) error {
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("%w: response: %v", ErrServer, err)
+	}
+	return nil
+}
+
+// apiError is a decoded {error:{code,message}} envelope. The code is
+// carried for the code-first mapping; the HTTP status backs the
+// outcome-unknown classification when the body is undecodable.
+type apiError struct {
+	sentinel error
+	code     string
+	message  string
+	status   int
+}
+
+func (e *apiError) Error() string {
+	if e.code == "" {
+		return e.sentinel.Error() + ": " + e.message
+	}
+	return e.sentinel.Error() + ": " + e.code + ": " + e.message
+}
+func (e *apiError) Unwrap() error { return e.sentinel }
+
+// decodeError maps a non-2xx response by its code first (403 is
+// overloaded: scope, kill switch, confirmation family, draft ownership
+// all arrive as 403), falling back to the status.
+func decodeError(status int, raw []byte) error {
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &env)
+	code, message := env.Error.Code, env.Error.Message
+	sentinel := func() error {
+		switch code {
+		case "unauthorized":
+			return ErrUnauthorized
+		case "scope_refused", "agent_sending_disabled", "draft_not_owned", "sending_not_enabled":
+			return ErrScope
+		case "confirmation_required", "confirmation_invalid", "confirmation_expired":
+			return ErrConfirmExpired
+		case "unknown_mailbox", "message_not_found", "draft_not_found", "reply_target_not_found", "thread_not_found":
+			return ErrNotFound
+		case "draft_already_sent", "draft_changed":
+			return ErrServer
+		case "cap_reached":
+			return ErrCapReached
+		case "invalid_request", "internal":
+			return ErrServer
+		case "":
+			// Undecodable envelope: fall through to the status mapping.
+		default:
+			return ErrServer
+		}
 		switch {
-		case strings.HasPrefix(low, "from:"):
-			msg.From = strings.TrimSpace(ln[5:])
-		case strings.HasPrefix(low, "subject:"):
-			msg.Subject = strings.TrimSpace(ln[8:])
-		case strings.HasPrefix(low, "date:"):
-			msg.Date = strings.TrimSpace(ln[5:])
+		case status == 401:
+			return ErrUnauthorized
+		case status == 403:
+			return ErrScope
+		case status == 404:
+			return ErrNotFound
+		case status == 429:
+			return ErrCapReached
 		}
-	}
-	body, err := im.cmd("FETCH " + id + " BODY.PEEK[TEXT]<0.800>")
-	if err != nil {
-		return Message{}, err
-	}
-	var b strings.Builder
-	for _, ln := range body {
-		if protocolLine(ln) {
-			continue
+		return ErrServer
+	}()
+	return &apiError{sentinel: sentinel, code: code, message: message, status: status}
+}
+
+// truncateUTF16 cuts s to at most max UTF-16 code units without
+// splitting a surrogate pair. JS string length counts units, not runes,
+// so this is the only cut that matches the server's caps. Hand-rolled:
+// golang.org/x/text is not vendored (go.sum check, implementation round 1).
+func truncateUTF16(s string, max int) string {
+	units := 0
+	for i, r := range s {
+		u := 1
+		if r > 0xFFFF {
+			u = 2
 		}
-		b.WriteString(ln)
-		b.WriteByte('\n')
-	}
-	msg.Body = strings.TrimSpace(b.String())
-	return msg, nil
-}
-
-func (im *imap) append(mailbox string, msg []byte) error {
-	im.n++
-	tag := fmt.Sprintf("a%03d", im.n)
-	head := fmt.Sprintf("%s APPEND %s (\\Seen) {%d}\r\n", tag, mailbox, len(msg))
-	if _, err := io.WriteString(im.c, head); err != nil {
-		return err
-	}
-	cont, err := im.r.ReadString('\n')
-	if err != nil {
-		return err
-	}
-	if !strings.HasPrefix(cont, "+") {
-		return errors.New("mail: server refused the sent-folder append")
-	}
-	if _, err := im.c.Write(msg); err != nil {
-		return err
-	}
-	if _, err := io.WriteString(im.c, "\r\n"); err != nil {
-		return err
-	}
-	_, err = im.readUntil(tag)
-	return err
-}
-
-func smtpAuth(ctx context.Context, a Account) error {
-	return smtpSend(ctx, a, "", nil)
-}
-
-func smtpSend(ctx context.Context, a Account, to string, msg []byte) error {
-	port := a.SMTPPort
-	if port == 0 {
-		port = 587
-	}
-	addr := net.JoinHostPort(a.SMTPHost, strconv.Itoa(port))
-	conn, err := a.dial(ctx, "tcp", addr)
-	if err != nil {
-		return err
-	}
-	if port == 465 || (a.SMTPTLS && port == 465) {
-		conn = tls.Client(conn, &tls.Config{ServerName: a.SMTPHost, MinVersion: tls.VersionTLS12})
-	}
-	client, err := smtp.NewClient(conn, a.SMTPHost)
-	if err != nil {
-		conn.Close()
-		return err
-	}
-	defer client.Close()
-	if a.SMTPTLS && port != 465 {
-		if err := client.StartTLS(&tls.Config{ServerName: a.SMTPHost, MinVersion: tls.VersionTLS12}); err != nil {
-			return err
+		if units+u > max {
+			return s[:i]
 		}
+		units += u
 	}
-	var auth smtp.Auth
-	if a.OAuth != "" {
-		auth = xoauth2{user: a.Address, token: a.OAuth}
-	} else {
-		auth = smtp.PlainAuth("", a.Address, a.Password, a.SMTPHost)
-	}
-	if err := client.Auth(auth); err != nil {
-		return errors.New("mail: smtp login failed")
-	}
-	if msg == nil {
-		return nil
-	}
-	if err := client.Mail(a.Address); err != nil {
-		return err
-	}
-	if err := client.Rcpt(to); err != nil {
-		return err
-	}
-	w, err := client.Data()
-	if err != nil {
-		return err
-	}
-	if _, err := w.Write(msg); err != nil {
-		return err
-	}
-	return w.Close()
-}
-
-type xoauth2 struct{ user, token string }
-
-func (x xoauth2) Start(server *smtp.ServerInfo) (string, []byte, error) {
-	if !server.TLS {
-		return "", nil, errors.New("mail: oauth requires tls")
-	}
-	raw := "user=" + x.user + "\x01auth=Bearer " + x.token + "\x01\x01"
-	return "XOAUTH2", []byte(raw), nil
-}
-
-func (x xoauth2) Next([]byte, bool) ([]byte, error) { return nil, nil }
-
-// Discover asks Thunderbird autoconfig, then falls back to the usual host names.
-func Discover(ctx context.Context, client *http.Client, domain string) (Account, error) {
-	domain = strings.ToLower(strings.TrimSpace(domain))
-	if domain == "" || strings.ContainsAny(domain, " /@") {
-		return Account{}, errors.New("mail: domain is not usable")
-	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://autoconfig.thunderbird.net/v1.1/"+domain, nil)
-	if err != nil {
-		return Account{}, err
-	}
-	resp, err := client.Do(req)
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == 200 {
-			var doc struct {
-				In  []srv `xml:"emailProvider>incomingServer"`
-				Out []srv `xml:"emailProvider>outgoingServer"`
-			}
-			if xml.NewDecoder(resp.Body).Decode(&doc) == nil {
-				acct := Account{}
-				for _, s := range doc.In {
-					if s.Type == "imap" && s.Host != "" {
-						acct.IMAPHost = s.Host
-						acct.IMAPPort = s.Port
-						acct.IMAPTLS = s.Socket == "SSL" || s.Socket == "STARTTLS"
-					}
-				}
-				for _, s := range doc.Out {
-					if s.Type == "smtp" && s.Host != "" {
-						acct.SMTPHost = s.Host
-						acct.SMTPPort = s.Port
-						acct.SMTPTLS = s.Socket == "SSL" || s.Socket == "STARTTLS"
-					}
-				}
-				if acct.IMAPHost != "" && acct.SMTPHost != "" {
-					return acct, nil
-				}
-			}
-		}
-	}
-	return Account{IMAPHost: "imap." + domain, IMAPPort: 993, IMAPTLS: true, SMTPHost: "smtp." + domain, SMTPPort: 587, SMTPTLS: true}, nil
-}
-
-type srv struct {
-	Type   string `xml:"type,attr"`
-	Host   string `xml:"hostname"`
-	Port   int    `xml:"port"`
-	Socket string `xml:"socketType"`
+	return s
 }
