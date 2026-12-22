@@ -3614,3 +3614,189 @@ func TestDecideNormalisesACancel(t *testing.T) {
 		t.Fatalf("real failure lost llm's message: %v", err)
 	}
 }
+
+func TestGetTimeUsesInjectedNowInZone(t *testing.T) {
+	// 14:05:09Z is 15:05 in Berlin (CET, UTC+1, in December).
+	fixed := time.Date(2026, 12, 21, 14, 5, 9, 0, time.UTC)
+	rt := &Runtime{Now: func() time.Time { return fixed }}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "Europe/Berlin"
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "get_time", Args: `{}`})
+	if err != nil || out.text != "It's 3:05 PM." || out.exact != "" || out.log != "time" || !out.ok {
+		t.Fatalf("get_time: %+v %v", out, err)
+	}
+	// Args are ignored entirely, malformed or not.
+	out, err = rt.exec(context.Background(), cfg, llm.Call{Name: "get_time", Args: `{"zone":"Pacific/Kiritimati"}`})
+	if err != nil || out.text != "It's 3:05 PM." {
+		t.Fatalf("get_time must ignore args: %+v %v", out, err)
+	}
+}
+
+func TestGetTimeMidnightNoonAndHour(t *testing.T) {
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "UTC"
+	cases := []struct {
+		hour, min int
+		want      string
+	}{
+		{0, 0, "It's 12 AM."},
+		{0, 30, "It's 12:30 AM."},
+		{9, 0, "It's 9 AM."},
+		{12, 0, "It's 12 PM."},
+		{12, 30, "It's 12:30 PM."},
+		{23, 59, "It's 11:59 PM."},
+	}
+	for _, tc := range cases {
+		fixed := time.Date(2026, 12, 21, tc.hour, tc.min, 0, 0, time.UTC)
+		rt := &Runtime{Now: func() time.Time { return fixed }}
+		out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "get_time", Args: `{}`})
+		if err != nil || out.text != tc.want {
+			t.Fatalf("%02d:%02d: %+v %v want %q", tc.hour, tc.min, out, err, tc.want)
+		}
+	}
+}
+
+func TestGetDateSpeaksDayInZone(t *testing.T) {
+	// 23:30Z on Dec 21 is already Dec 22 in Berlin (CET).
+	fixed := time.Date(2026, 12, 21, 23, 30, 0, 0, time.UTC)
+	rt := &Runtime{Now: func() time.Time { return fixed }}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "Europe/Berlin"
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "get_date", Args: `{}`})
+	if err != nil || out.text != "Today is Tuesday, December 22, 2026." || out.exact != "" || out.log != "date" || !out.ok {
+		t.Fatalf("get_date: %+v %v", out, err)
+	}
+}
+
+func TestTimeToolsBadZoneFailsClosed(t *testing.T) {
+	rt := &Runtime{Now: func() time.Time { return time.Date(2026, 12, 21, 14, 5, 0, 0, time.UTC) }}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "Nowhere/Special"
+	for name, want := range map[string]string{
+		"get_time": "I don't know the time right now.",
+		"get_date": "I don't know the date right now.",
+	} {
+		out, err := rt.exec(context.Background(), cfg, llm.Call{Name: name, Args: `{}`})
+		if err == nil || err.Error() != want || out.ok || out.log != "failed" || out.text != "" || out.exact != "" {
+			t.Fatalf("%s: %+v %v want err %q", name, out, err, want)
+		}
+	}
+}
+
+func TestGetTimeCapturesNowOnce(t *testing.T) {
+	// First read wins; every field derives from the single capture.
+	vals := []time.Time{
+		time.Date(2026, 12, 21, 14, 5, 0, 0, time.UTC),
+		time.Date(2026, 12, 22, 9, 9, 0, 0, time.UTC),
+	}
+	i := 0
+	rt := &Runtime{Now: func() time.Time {
+		v := vals[i]
+		if i < len(vals)-1 {
+			i++
+		}
+		return v
+	}}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "UTC"
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "get_time", Args: `{}`})
+	if err != nil || out.text != "It's 2:05 PM." {
+		t.Fatalf("capture-once: %+v %v", out, err)
+	}
+}
+
+func TestGetDateCapturesNowOnce(t *testing.T) {
+	// Same capture-once guarantee as get_time, for get_date: a per-field
+	// re-read must not be able to speak a mixed day/month/weekday.
+	vals := []time.Time{
+		time.Date(2026, 12, 21, 23, 59, 0, 0, time.UTC),
+		time.Date(2026, 12, 22, 0, 1, 0, 0, time.UTC),
+	}
+	i := 0
+	rt := &Runtime{Now: func() time.Time {
+		v := vals[i]
+		if i < len(vals)-1 {
+			i++
+		}
+		return v
+	}}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "UTC"
+	out, err := rt.exec(context.Background(), cfg, llm.Call{Name: "get_date", Args: `{}`})
+	if err != nil || out.text != "Today is Monday, December 21, 2026." {
+		t.Fatalf("get_date capture-once: %+v %v", out, err)
+	}
+}
+
+func TestTimeAndDateTogetherSpeakBoth(t *testing.T) {
+	fixed := time.Date(2026, 12, 21, 14, 5, 0, 0, time.UTC)
+	rt := &Runtime{Now: func() time.Time { return fixed }}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "UTC"
+	say, end := rt.speakCalls(context.Background(), cfg, []llm.Call{
+		{Name: "get_time", Args: `{}`},
+		{Name: "get_date", Args: `{}`},
+	}, nil)
+	want := "It's 2:05 PM.\nToday is Monday, December 21, 2026."
+	if say != want || end {
+		t.Fatalf("dual call: %q end=%v want %q", say, end, want)
+	}
+}
+
+func TestTimeToolsVisibleUnconditionally(t *testing.T) {
+	rt := &Runtime{}
+	// Default cfg, memory-off, both optional integrations ready, and
+	// memory-search off — the tools must appear exactly once in each of
+	// these four configurations.
+	ready := opendotcfg.Defaults()
+	ready.V2.SMSEnabled, ready.V2.SMSTested = true, true
+	ready.V2.SMSProvider, ready.V2.SMSAccount = "twilio", "AC123456"
+	ready.V2.SMSToken, ready.V2.SMSFrom = "secret-token-value", "+15551212"
+	ready.V2.VoIPEnabled, ready.V2.VoIPTested = true, true
+	ready.V2.VoIPProvider, ready.V2.VoIPAccount = "twilio", "AC123456"
+	ready.V2.VoIPToken, ready.V2.VoIPFrom = "secret-token-value", "+15551212"
+	// Baseline memory-search axis (audit round 2 #5): Defaults() enables
+	// MemorySearch, so gate a config on it alone.
+	noSearch := opendotcfg.Defaults()
+	noSearch.V2.MemorySearch = false
+	configs := []opendotcfg.File{opendotcfg.Defaults(), func() opendotcfg.File {
+		c := opendotcfg.Defaults()
+		c.MemoryOn = false
+		return c
+	}(), ready, noSearch}
+	for _, cfg := range configs {
+		counts := map[string]int{}
+		for _, tool := range rt.visible(cfg) {
+			counts[tool.Name]++
+			if tool.Name == "get_time" || tool.Name == "get_date" {
+				if strings.Contains(string(tool.Parameters), `"required"`) {
+					t.Fatalf("%s must be no-arg: %s", tool.Name, tool.Parameters)
+				}
+			}
+		}
+		if counts["get_time"] != 1 || counts["get_date"] != 1 {
+			t.Fatalf("time tools count != 1: %v", counts)
+		}
+	}
+}
+
+func TestSiblingExactDiscardsTimeText(t *testing.T) {
+	// Characterisation (R-8): documents the house speakCalls contract —
+	// a sibling call's non-empty exact discards collected text. Pins the
+	// limitation so it is never mistaken for a regression or a guarantee.
+	fixed := time.Date(2026, 12, 21, 14, 5, 0, 0, time.UTC)
+	book := &remind.Book{
+		Path: filepath.Join(t.TempDir(), "reminders.json"),
+		Now:  func() time.Time { return fixed },
+	}
+	rt := &Runtime{Now: func() time.Time { return fixed }, Remind: book}
+	cfg := opendotcfg.Defaults()
+	cfg.V2.Timezone = "UTC"
+	say, end := rt.speakCalls(context.Background(), cfg, []llm.Call{
+		{Name: "get_time", Args: `{}`},
+		{Name: "list_reminders", Args: `{}`},
+	}, nil)
+	if say != "No reminders." || end {
+		t.Fatalf("sibling exact: %q end=%v want %q (time text discarded)", say, end, "No reminders.")
+	}
+}

@@ -1,0 +1,18 @@
+Mutation R-6 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: a combined time+date turn speaks both answers.
+Node: runtime_test.go::TestTimeAndDateTogetherSpeakBoth. Sets exact on the
+get_time outcome, tripping the §0 speakCalls trap: the last non-empty exact
+wins and every collected text (get_date's) is dropped. Apply with:
+patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-6.diff.
+Expected: the node FAILS — speakCalls returns only "It's 2:05 PM.".
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1703,1705 ****
+  	now := rt.now().In(loc)
+! 	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+  }
+--- 1703,1705 ----
+  	now := rt.now().In(loc)
+! 	return outcome{text: "It's " + spokenClock(now) + ".", exact: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+  }

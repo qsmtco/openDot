@@ -1,0 +1,27 @@
+Mutation R-1 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: get_time speaks the injected now converted
+into the configured zone. Node: runtime_test.go::TestGetTimeUsesInjectedNowInZone.
+Mutant: the configured zone is ignored — the whole Zone()/error-guard span
+(:1699-1702) is replaced by a forced UTC load (the spec's "UTC instead of
+rt.now().In(loc)" variant). Replacing only the Zone() assignment would leave
+a dangling `if err != nil` (err undeclared) and not compile, so the old block
+spans all four lines and every changed line carries the "! " marker in both
+blocks. This kills the node deterministically: the injected 14:05Z instant
+renders as 2:05 PM instead of 3:05 PM Berlin, in both assertions. (The
+spec's other literal variant, `time.Now().In(time.UTC)`, leaves loc unused —
+a compile break, also a kill — or with loc kept, `time.Now().In(loc)` kills
+only probabilistically: a 1/1440 chance the host clock renders 3:05 PM
+Berlin during the audit run. The deterministic variant is registered.)
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-1.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1699,1702 ****
+! 	loc, err := cfg.Zone()
+! 	if err != nil {
+! 		return outcome{log: "failed", ok: false}, errors.New("I don't know the time right now.")
+! 	}
+--- 1699,1699 ----
+! 	loc, _ := time.LoadLocation("UTC")

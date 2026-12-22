@@ -1,0 +1,43 @@
+Mutation R-4 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: bad zone fails closed with a fixed,
+secret-free sentence. Node: runtime_test.go::TestTimeToolsBadZoneFailsClosed.
+Restores the house time.Local fallback (the §0 deviation) on Zone() error.
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-4.diff.
+Expected: the node FAILS — both tools answer from Local with err == nil
+instead of failing closed.
+--- a/device/internal/v2/runtime/runtime.go	2026-12-21
++++ b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1698,1704 ****
+  func (rt *Runtime) getTime(cfg opendotcfg.File) (outcome, error) {
+  	loc, err := cfg.Zone()
+  	if err != nil {
+! 		return outcome{log: "failed", ok: false}, errors.New("I don't know the time right now.")
+  	}
+  	now := rt.now().In(loc)
+  	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+--- 1698,1704 ----
+  func (rt *Runtime) getTime(cfg opendotcfg.File) (outcome, error) {
+  	loc, err := cfg.Zone()
+  	if err != nil {
+! 		loc = time.Local
+  	}
+  	now := rt.now().In(loc)
+  	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+***************
+*** 1707,1713 ****
+  func (rt *Runtime) getDate(cfg opendotcfg.File) (outcome, error) {
+  	loc, err := cfg.Zone()
+  	if err != nil {
+! 		return outcome{log: "failed", ok: false}, errors.New("I don't know the date right now.")
+  	}
+  	now := rt.now().In(loc)
+  	return outcome{text: fmt.Sprintf("Today is %s, %s %d, %d.", now.Weekday(), now.Month(), now.Day(), now.Year()), log: "date", ok: true}, nil
+--- 1707,1713 ----
+  func (rt *Runtime) getDate(cfg opendotcfg.File) (outcome, error) {
+  	loc, err := cfg.Zone()
+  	if err != nil {
+! 		loc = time.Local
+  	}
+  	now := rt.now().In(loc)
+  	return outcome{text: fmt.Sprintf("Today is %s, %s %d, %d.", now.Weekday(), now.Month(), now.Day(), now.Year()), log: "date", ok: true}, nil

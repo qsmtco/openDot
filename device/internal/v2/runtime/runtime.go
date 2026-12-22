@@ -738,6 +738,10 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 			return out, nil
 		}
 		return rt.listReminders()
+	case "get_time":
+		return rt.getTime(cfg)
+	case "get_date":
+		return rt.getDate(cfg)
 	case "cancel_reminder":
 		return rt.cancelReminder(arg(call.Args, "text"))
 	case "send_sms":
@@ -770,6 +774,8 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "delete_event", Description: "Delete a calendar event. uid or title names it. Deleting waits for a later yes.", Parameters: toolParams([]string{"uid", "title"}, nil)},
 		{Name: "set_reminder", Description: "Set a reminder. when is when it should fire.", Parameters: toolParams([]string{"text", "when"}, []string{"text", "when"})},
 		{Name: "list_reminders", Description: "List reminders.", Parameters: toolParams(nil, nil)},
+		{Name: "get_time", Description: "Tell the current time. Use this when the person asks what time it is or asks for the clock time.", Parameters: toolParams(nil, nil)},
+		{Name: "get_date", Description: "Tell today's date. Use this when the person asks what day or date it is, or what today is.", Parameters: toolParams(nil, nil)},
 		{Name: "cancel_reminder", Description: "Cancel a reminder by its text.", Parameters: toolParams([]string{"text"}, []string{"text"})},
 	}
 	// Memory tools are advertised only while memory is on. A disabled
@@ -1687,6 +1693,41 @@ func (rt *Runtime) listReminders() (outcome, error) {
 		fmt.Fprintf(&b, "%s at %s\n", it.Text, it.At.Format(time.RFC3339))
 	}
 	return outcome{text: b.String(), log: "list", ok: true}, nil
+}
+
+func (rt *Runtime) getTime(cfg opendotcfg.File) (outcome, error) {
+	loc, err := cfg.Zone()
+	if err != nil {
+		return outcome{log: "failed", ok: false}, errors.New("I don't know the time right now.")
+	}
+	now := rt.now().In(loc)
+	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+}
+
+func (rt *Runtime) getDate(cfg opendotcfg.File) (outcome, error) {
+	loc, err := cfg.Zone()
+	if err != nil {
+		return outcome{log: "failed", ok: false}, errors.New("I don't know the date right now.")
+	}
+	now := rt.now().In(loc)
+	return outcome{text: fmt.Sprintf("Today is %s, %s %d, %d.", now.Weekday(), now.Month(), now.Day(), now.Year()), log: "date", ok: true}, nil
+}
+
+// spokenClock renders t as "2:05 PM" (minutes omitted at :00, e.g. "2 PM").
+// Seconds are never spoken.
+func spokenClock(t time.Time) string {
+	suffix := "AM"
+	if t.Hour() >= 12 {
+		suffix = "PM"
+	}
+	h := t.Hour() % 12
+	if h == 0 {
+		h = 12
+	}
+	if t.Minute() == 0 {
+		return fmt.Sprintf("%d %s", h, suffix)
+	}
+	return fmt.Sprintf("%d:%02d %s", h, t.Minute(), suffix)
 }
 
 func (rt *Runtime) cancelReminder(text string) (outcome, error) {

@@ -1,0 +1,20 @@
+Mutation R-5 — SPEC-time-date-tools.md §7
+Registered 2026-12-21. Claim: get_time captures rt.now() exactly once.
+Node: runtime_test.go::TestGetTimeCapturesNowOnce. Re-reads the clock per
+field, so a Now that advances between reads can mix fields. Apply with:
+patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-5.diff.
+Expected: the node FAILS — the mutant keeps the first capture's date but
+takes reRead's hour/minute/second (9:09), yielding "It's 9:09 AM.".
+*** a/device/internal/v2/runtime/runtime.go	2026-12-21
+--- b/device/internal/v2/runtime/runtime.go	2026-12-21
+***************
+*** 1703,1705 ****
+! 	now := rt.now().In(loc)
+  	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+  }
+--- 1703,1707 ----
+! 	now := rt.now().In(loc)
+! 	reRead := rt.now().In(loc)
+! 	now = time.Date(now.Year(), now.Month(), now.Day(), reRead.Hour(), reRead.Minute(), reRead.Second(), reRead.Nanosecond(), loc)
+  	return outcome{text: "It's " + spokenClock(now) + ".", log: "time", ok: true}, nil
+  }
