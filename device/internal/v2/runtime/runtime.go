@@ -754,6 +754,15 @@ func (rt *Runtime) exec(ctx context.Context, cfg opendotcfg.File, call llm.Call)
 }
 
 func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
+	// The device zone is config, so the offsets in the list_events
+	// description are computed, never hardcoded: a baked-in "-08:00"
+	// tells a Berlin or Tokyo device to send wrong offsets (audit r13 #5).
+	note := deviceZoneNote(cfg, rt.now())
+	listDesc := "List calendar events between start and end. Omit start and end for today. If you give dates, use device-local times with the device offset"
+	if note != "" {
+		listDesc += " (device zone offsets: " + note + ")"
+	}
+	listDesc += "; a bound spelled at UTC midnight (Z or +00:00) is read as that calendar date in the device zone."
 	out := []llm.Tool{
 		{Name: "confirm_action", Description: "Answer the pending yes or no. Do not call this in the same turn as the action.", Parameters: toolParams([]string{"yes"}, []string{"yes"})},
 		{Name: "end_session", Description: "End the conversation. line is a short goodbye.", Parameters: toolParams([]string{"line"}, nil)},
@@ -768,7 +777,7 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "get_contact", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
 		{Name: "add_contact", Description: "Add a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
 		{Name: "update_contact", Description: "Change a contact. Saving waits for a later yes.", Parameters: toolParams([]string{"name", "email", "phone"}, []string{"name"})},
-		{Name: "list_events", Description: "List calendar events between start and end.", Parameters: toolParams([]string{"start", "end"}, nil)},
+		{Name: "list_events", Description: listDesc, Parameters: toolParams([]string{"start", "end"}, nil)},
 		{Name: "create_event", Description: "Create a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title", "start"})},
 		{Name: "update_event", Description: "Change a calendar event. Writing waits for a later yes.", Parameters: toolParams([]string{"title", "start", "end", "alarm_minutes"}, []string{"title"})},
 		{Name: "delete_event", Description: "Delete a calendar event. uid or title names it. Deleting waits for a later yes.", Parameters: toolParams([]string{"uid", "title"}, nil)},
@@ -793,6 +802,34 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		out = append(out, llm.Tool{Name: "make_call", Description: "Place a phone call. Calling waits for a later yes.", Parameters: toolParams([]string{"to"}, []string{"to"})})
 	}
 	return out
+}
+
+// deviceZoneNote renders the config zone's UTC offsets for the prompt.
+// Monthly probes collect every offset the zone uses in the current year,
+// so half-year DST schemes (Africa/Casablanca's Ramadan shift) are not
+// missed by a two-probe sample. Offsets are computed, never baked into a
+// static string, so the description follows the device's config. On a
+// zone error it returns "" and the description keeps its generic wording.
+func deviceZoneNote(cfg opendotcfg.File, now time.Time) string {
+	loc, err := cfg.Zone()
+	if err != nil {
+		return ""
+	}
+	var offsets []string
+	for m := 1; m <= 12; m++ {
+		o := time.Date(now.Year(), time.Month(m), 15, 12, 0, 0, 0, loc).Format("-07:00")
+		known := false
+		for _, k := range offsets {
+			if k == o {
+				known = true
+				break
+			}
+		}
+		if !known {
+			offsets = append(offsets, o)
+		}
+	}
+	return strings.Join(offsets, " or ")
 }
 
 func toolParams(props, required []string) json.RawMessage {
@@ -1368,8 +1405,23 @@ func (rt *Runtime) searchContacts(ctx context.Context, name string) (outcome, er
 	if rt.Contacts == nil {
 		return outcome{}, errors.New("contacts are not set up")
 	}
+	// An empty or whitespace name is the model calling without anything
+	// to look up, not an address-book failure. Ask for a name instead of
+	// speaking the unreachable line for what is a validation failure.
+	if strings.TrimSpace(name) == "" {
+		return outcome{text: "Who do you want me to look up?", exact: "Who do you want me to look up?", log: "empty name", ok: true}, nil
+	}
 	people, err := rt.Contacts(ctx, name)
 	if err != nil {
+		// Defensive, not reachable in practice: the TrimSpace guard above
+		// fires first, and SearchContacts rejects empty queries before any
+		// network call. Kept so a future call site that passes an
+		// already-trimmed name can never speak the unreachable line for a
+		// validation failure. Real connection or auth failures keep the
+		// unreachable text.
+		if errors.Is(err, dav.ErrEmptyQuery) {
+			return outcome{text: "Who do you want me to look up?", exact: "Who do you want me to look up?", log: "empty name", ok: true}, nil
+		}
 		return outcome{text: "I cannot reach the address book.", exact: "I cannot reach the address book.", log: err.Error(), ok: false}, nil
 	}
 	if len(people) == 0 {
@@ -1580,13 +1632,15 @@ func (rt *Runtime) listEvents(ctx context.Context, cfg opendotcfg.File, start, e
 	}
 	var b strings.Builder
 	for _, ev := range events {
-		fmt.Fprintf(&b, "%s %s", ev.Start.In(loc).Format("Mon 3:04 PM"), ev.Title)
+		// Weekday, month, day, and time: without the day of month the
+		// model cannot see when a list does not match the day asked for.
+		fmt.Fprintf(&b, "%s %s", ev.Start.In(loc).Format("Mon Jan 2, 3:04 PM"), ev.Title)
 		if ev.Location != "" {
 			b.WriteString(" at " + ev.Location)
 		}
 		b.WriteByte('\n')
 	}
-	return outcome{text: b.String(), log: "list", ok: true}, nil
+	return outcome{text: b.String(), log: "list " + s.In(loc).Format(time.RFC3339) + ".." + e.In(loc).Format(time.RFC3339), ok: true}, nil
 }
 
 func (rt *Runtime) createEvent(title, start, end, alarm string) (outcome, error) {
@@ -1916,23 +1970,115 @@ func currentValue(f opendotcfg.File, key string) string {
 	}
 }
 
+// rangeOrToday resolves the list_events window. Rule for date-shaped
+// bounds: an RFC3339 bound is read as a DATE, not an instant, only when
+// BOTH hold — its instant is exactly midnight UTC, and it is written at
+// offset zero (Z, +00:00, -00:00). The offset gate matters both ways:
+// time.Parse maps "...Z" to time.UTC but "...+00:00" to an equivalent
+// FixedZone, so the location must never be compared; and an ordinary
+// device-offset time that merely coincides with midnight UTC (16:00-08:00)
+// is an ordinary time and passes through untouched. A date-shaped bound
+// becomes local midnight of the same calendar date (its UTC date fields);
+// where that local midnight does not exist (America/Santiago starts DST
+// at 24:00, so time.Date normalises backward), nextLocalMidnight walks
+// forward to the first local midnight that does. Every derived end is the
+// TRUE next local midnight, not a 24h add, so DST days still name one
+// window and the prefetch key matches exec. A date-shaped end on the SAME
+// calendar date as a date-shaped start is widened to the next local
+// midnight; any other reversed range — explicit times or a reversed date
+// pair — passes through so dav reports "the range is empty" honestly.
+// The empty-start "today" path uses the same next-local-midnight rule.
 func rangeOrToday(now time.Time, loc *time.Location, start, end string) (time.Time, time.Time, error) {
 	if start == "" {
-		day := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day(), 0, 0, 0, 0, loc)
-		return day, day.Add(24 * time.Hour), nil
+		d := now.In(loc)
+		day := firstInstantOfDate(d.Year(), d.Month(), d.Day(), loc)
+		return day, nextLocalMidnight(day), nil
 	}
 	s, err := time.Parse(time.RFC3339, start)
 	if err != nil {
 		return time.Time{}, time.Time{}, errors.New("start must be an RFC3339 time")
 	}
+	startDate := false
+	if u := s.UTC(); u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
+		if _, off := s.Zone(); off == 0 {
+			s = firstInstantOfDate(u.Year(), u.Month(), u.Day(), loc)
+			startDate = true
+		}
+	}
 	if end == "" {
+		if startDate {
+			return s, nextLocalMidnight(s), nil
+		}
 		return s, s.Add(24 * time.Hour), nil
 	}
 	e, err := time.Parse(time.RFC3339, end)
 	if err != nil {
 		return time.Time{}, time.Time{}, errors.New("end must be an RFC3339 time")
 	}
+	endDate := false
+	if u := e.UTC(); u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 {
+		if _, off := e.Zone(); off == 0 {
+			e = firstInstantOfDate(u.Year(), u.Month(), u.Day(), loc)
+			endDate = true
+		}
+	}
+	// Widen only when both bounds are date-shaped and name the same
+	// calendar day — the plausible model slip. Reversed explicit times
+	// and reversed date pairs pass through so dav errors honestly.
+	if startDate && endDate && !e.After(s) &&
+		s.Year() == e.Year() && s.Month() == e.Month() && s.Day() == e.Day() {
+		e = nextLocalMidnight(s)
+	}
 	return s, e, nil
+}
+
+// firstInstantOfDate returns the earliest instant whose local calendar
+// date is the intended date (y,m,d) in loc. time.Date resolves a missing
+// local midnight by normalising, and Go labels the result with the
+// pre-transition offset: Havana springs forward AT 00:00, so Mar 8's
+// midnight comes back labelled Mar 7 23:00-05:00 (instant 04:00Z) while
+// the first instant actually labelled Mar 8 is the transition instant
+// Mar 8 01:00-04:00; Santiago springs at 24:00, so Sep 6's midnight comes
+// back labelled Sep 5 23:00-04:00 and the first instant labelled Sep 6 is
+// the transition instant Sep 6 01:00-03:00; Apia skipped 2011-12-30
+// entirely, so no instant is labelled Dec 30 and the first labelled on
+// or after it is Dec 31 00:00+14:00. When the normalised candidate is
+// already labelled with the intended date it is the day start; otherwise
+// scan forward to the offset transition, which is that first instant.
+// Ambiguous midnight (00:00 twice, fall-back at midnight) resolves to the
+// LATER occurrence — Go's own convention for ambiguous local times,
+// matching the base behaviour; intentional, do not "fix".
+func firstInstantOfDate(y int, m time.Month, d int, loc *time.Location) time.Time {
+	cand := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if cy, cm, cd := cand.In(loc).Date(); cy == y && cm == m && cd == d {
+		return cand
+	}
+	_, off0 := cand.Zone()
+	for step := 15 * time.Minute; step <= 72*time.Hour; step += 15 * time.Minute {
+		p := cand.Add(step)
+		if _, off := p.Zone(); off != off0 {
+			for q := p.Add(-15 * time.Minute); q.Before(p); q = q.Add(time.Second) {
+				if _, off := q.Zone(); off != off0 {
+					return q
+				}
+			}
+			return p
+		}
+	}
+	return cand
+}
+
+// nextLocalMidnight returns the first instant starting the local
+// calendar day after t's local date. The intended next date is derived
+// from t's labelled local date, then resolved through
+// firstInstantOfDate, so every path (today, explicit date-shaped, clamp)
+// names the same window for the same calendar day.
+func nextLocalMidnight(t time.Time) time.Time {
+	loc := t.Location()
+	y, m, d := t.In(loc).Date()
+	next := time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC) // calendar arithmetic only
+	ny, nm, nd := next.Date()
+	return firstInstantOfDate(ny, nm, nd, loc)
 }
 
 func slug(s string) string {
