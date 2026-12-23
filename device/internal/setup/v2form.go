@@ -23,8 +23,6 @@ func applyV2(next *opendotcfg.File, form url.Values) error {
 	next.V2.SMSReceive = on("smsReceive")
 	next.V2.VoIPEnabled = on("voipEnabled")
 	next.V2.VoIPIncoming = on("voipIncoming")
-	next.V2.IMAPTLS = on("imapTLS")
-	next.V2.SMTPTLS = on("smtpTLS")
 	if eng := form.Get("webSearchEngine"); eng != "" {
 		switch eng {
 		case "auto", "native", "exa":
@@ -77,11 +75,21 @@ func applyV2(next *opendotcfg.File, form url.Values) error {
 			*dst = v
 		}
 	}
+	// Clear-before-setText: setText only writes non-empty values, so a
+	// clear must run first. Clearing after would destroy a just-typed
+	// token and silently un-ready email.
+	if form.Get("clearEmailPassword") == "1" {
+		next.V2.EmailPassword = ""
+	}
+	if form.Get("clearQmailToken") == "1" {
+		next.V2.QmailToken = ""
+	}
 	setText(&next.V2.EmailAddress, "emailAddress")
 	setText(&next.V2.EmailPassword, "emailPassword")
 	setText(&next.V2.EmailOAuth, "emailOAuth")
-	setText(&next.V2.IMAPHost, "imapHost")
-	setText(&next.V2.SMTPHost, "smtpHost")
+	setText(&next.V2.QmailURL, "qmailURL")
+	setText(&next.V2.QmailToken, "qmailToken")
+	setText(&next.V2.QmailMailbox, "qmailMailbox")
 	setText(&next.V2.CardAccount, "cardAccount")
 	setText(&next.V2.CardPassword, "cardPassword")
 	setText(&next.V2.CardURL, "cardURL")
@@ -114,10 +122,7 @@ func applyV2(next *opendotcfg.File, form url.Values) error {
 	if form.Get("voipProvider") != "" && form.Get("voipProvider") != "twilio" {
 		return errString("The first phone provider is Twilio.")
 	}
-	if err := setInt(&next.V2.IMAPPort, form.Get("imapPort"), 1, 65535, "IMAP port"); err != nil {
-		return err
-	}
-	return setInt(&next.V2.SMTPPort, form.Get("smtpPort"), 1, 65535, "SMTP port")
+	return nil
 }
 
 func validateDAVURL(field, val string) error {

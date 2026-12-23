@@ -664,19 +664,13 @@ footer{
 <div class="tab-panel" id="panel-accounts">
   <section class="card">
     <h2>Email, contacts, calendar</h2>
-    <p>Use an app password. It is stored on this Dot and is not shown again.</p>
     <label>Email<input name="emailAddress" value="{{.Cfg.V2.EmailAddress}}"></label>
-    <label>Email app password<input name="emailPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.EmailPassword}}Saved{{end}}"></label>
-    <div class="grid-2">
-      <label>IMAP host<input name="imapHost" value="{{.Cfg.V2.IMAPHost}}"></label>
-      <label>IMAP port<input name="imapPort" type="number" value="{{.Cfg.V2.IMAPPort}}"></label>
-    </div>
-    <label class="check"><input type="checkbox" name="imapTLS" value="1" {{if .Cfg.V2.IMAPTLS}}checked{{end}}><span>IMAP TLS</span></label>
-    <div class="grid-2">
-      <label>SMTP host<input name="smtpHost" value="{{.Cfg.V2.SMTPHost}}"></label>
-      <label>SMTP port<input name="smtpPort" type="number" value="{{.Cfg.V2.SMTPPort}}"></label>
-    </div>
-    <label class="check"><input type="checkbox" name="smtpTLS" value="1" {{if .Cfg.V2.SMTPTLS}}checked{{end}}><span>SMTP TLS</span></label>
+    <label>Qmail URL<input name="qmailURL" value="{{.Cfg.V2.QmailURL}}"></label>
+    <label>Qmail agent token<input name="qmailToken" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.QmailToken}}Saved{{end}}"></label>
+    <label>Qmail mailbox<input name="qmailMailbox" value="{{.Cfg.V2.QmailMailbox}}"></label>
+    <p>Use a qmail agent token (qm_ag_…). It is stored on this Dot and is not shown again. Mailbox must be the real mailbox, e.g. q@smtco.co — aliases are refused by the server.</p>
+    <label class="check"><input type="checkbox" name="clearEmailPassword" value="1"><span>Clear saved email app password</span></label>
+    <label class="check"><input type="checkbox" name="clearQmailToken" value="1"><span>Clear saved qmail token</span></label>
     <label>CardDAV account<input name="cardAccount" value="{{.Cfg.V2.CardAccount}}"></label>
     <label>CardDAV app password<input name="cardPassword" type="password" autocomplete="off" placeholder="{{if .Cfg.V2.CardPassword}}Saved{{end}}"></label>
     <p>iCloud: app-specific password from appleid.apple.com. Account: Apple ID email. URL: https://contacts.icloud.com — Dot finds the address book. HTTPS only.</p>

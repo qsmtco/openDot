@@ -1,0 +1,15 @@
+Mutation qmail-R-7 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: sent mail is never spoken as incoming.
+Node: mailfmt_test.go::TestLinesPrefixSent.
+Mutant: the out-direction prefix branch never fires.
+Apply with: patch -p1 --forward < device/internal/v2/mailfmt/testdata/mutations/qmail-R-7.diff
+Expected: the node FAILS (no "Sent:" prefix).
+--- a/device/internal/v2/mailfmt/mailfmt.go
++++ b/device/internal/v2/mailfmt/mailfmt.go
+@@ -34,5 +34,5 @@
+ 			line += ": " + capBody(m.Body)
+ 		}
+-		if m.Direction == "out" {
++		if m.Direction == "never-out" {
+ 			line = "Sent: " + line
+ 		}

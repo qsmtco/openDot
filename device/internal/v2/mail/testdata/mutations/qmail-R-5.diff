@@ -1,0 +1,15 @@
+Mutation qmail-R-5 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: the token never appears in errors/logs.
+Node: mail_test.go::TestTokenNeverInErrorStrings.
+Mutant: do() wraps every API error with the Authorization header value.
+Apply with: patch -p1 --forward < device/internal/v2/mail/testdata/mutations/qmail-R-5.diff
+Expected: the node FAILS (token substring found in error string).
+--- a/device/internal/v2/mail/mail.go
++++ b/device/internal/v2/mail/mail.go
+@@ -325,5 +325,5 @@
+ 		return raw, nil
+ 	}
+-	return nil, decodeError(resp.StatusCode, raw)
++	return nil, fmt.Errorf("Authorization: Bearer %s: %w", a.Token, decodeError(resp.StatusCode, raw))
+ }
+ 

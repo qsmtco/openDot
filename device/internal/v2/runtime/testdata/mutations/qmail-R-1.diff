@@ -1,0 +1,17 @@
+Mutation qmail-R-1 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: an empty email query asks for a topic and
+never calls the server. Node: runtime_test.go::TestMailEmptyQueryAsks.
+Mutant: the TrimSpace guard in mailResult is deleted, so an empty query
+reaches the transport (stub fails the test if invoked).
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/qmail-R-1.diff
+Expected: the node FAILS (stub called / unreachable line spoken).
+--- a/device/internal/v2/runtime/runtime.go
++++ b/device/internal/v2/runtime/runtime.go
+@@ -1380,7 +1380,4 @@
+ 	// not a mailbox failure. Ask for a topic instead of speaking the
+ 	// unreachable line for what is a validation failure.
+-	if strings.TrimSpace(q) == "" {
+-		return outcome{text: "What topic should I search for in your email?", exact: "What topic should I search for in your email?", log: "empty query", ok: true}, nil
+-	}
+ 	lines, err := fn(ctx, q)
+ 	if err != nil {

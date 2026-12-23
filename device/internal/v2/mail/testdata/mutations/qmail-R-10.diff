@@ -1,0 +1,30 @@
+Mutation qmail-R-10 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: emoji-heavy queries are truncated by UTF-16
+ units, never 400. Node: mail_test.go::TestQueryTruncationUTF16.
+Mutant: truncation counts runes; 101 emoji (202 units) pass through whole.
+Apply with: patch -p1 --forward < device/internal/v2/mail/testdata/mutations/qmail-R-10.diff
+Expected: the node FAILS (query exceeds 200 UTF-16 units).
+--- a/device/internal/v2/mail/mail.go
++++ b/device/internal/v2/mail/mail.go
+@@ -466,15 +466,8 @@
+ // golang.org/x/text is not vendored (go.sum check, implementation round 1).
+ func truncateUTF16(s string, max int) string {
+-	units := 0
+-	for i, r := range s {
+-		u := 1
+-		if r > 0xFFFF {
+-			u = 2
+-		}
+-		if units+u > max {
+-			return s[:i]
+-		}
+-		units += u
+-	}
+-	return s
+-}
++	r := []rune(s)
++	if len(r) > max {
++		r = r[:max]
++	}
++	return string(r)
++}

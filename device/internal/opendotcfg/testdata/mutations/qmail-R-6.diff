@@ -1,0 +1,16 @@
+Mutation qmail-R-6 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: EmailReady requires the qmail triple.
+Node: opendotcfg/qmail_test.go::TestEmailReadyQmail.
+Mutant: readiness falls back to the old password check.
+Apply with: patch -p1 --forward < device/internal/opendotcfg/testdata/mutations/qmail-R-6.diff
+Expected: the node FAILS (password-only config reports ready).
+--- a/device/internal/opendotcfg/v2.go
++++ b/device/internal/opendotcfg/v2.go
+@@ -243,4 +243,7 @@
+ func (f File) EmailReady() bool {
+ 	v := f.V2
++	if strings.TrimSpace(v.EmailPassword) != "" {
++		return true
++	}
+ 	return strings.TrimSpace(v.QmailURL) != "" &&
+ 		strings.TrimSpace(v.QmailToken) != "" &&

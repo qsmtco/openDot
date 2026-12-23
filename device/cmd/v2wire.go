@@ -13,6 +13,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/v2/dav"
 	"github.com/wilbowes/EchoMuse/internal/v2/llm"
 	"github.com/wilbowes/EchoMuse/internal/v2/mail"
+	"github.com/wilbowes/EchoMuse/internal/v2/mailfmt"
 	"github.com/wilbowes/EchoMuse/internal/v2/runtime"
 )
 
@@ -30,40 +31,28 @@ func wireTools(rt *runtime.Runtime) {
 	}
 }
 
-func mailAccount() (mail.Account, error) {
+// mailAccount builds the qmail account from the config and resolves the
+// device zone used to render mail dates. The From identity is
+// server-side (the mailbox), so no address field is sent.
+func mailAccount() (mail.Account, *time.Location, error) {
 	f := opendotcfg.Read(opendotcfg.Path)
 	if !f.EmailReady() {
-		return mail.Account{}, errors.New("email is not set up")
+		return mail.Account{}, nil, errors.New("email is not set up")
+	}
+	loc, err := f.Zone()
+	if err != nil || loc == nil {
+		loc = time.Local
 	}
 	a := mail.Account{
-		Address: f.V2.EmailAddress, Password: f.V2.EmailPassword, OAuth: f.V2.EmailOAuth,
-		IMAPHost: f.V2.IMAPHost, IMAPPort: f.V2.IMAPPort, IMAPTLS: f.V2.IMAPTLS,
-		SMTPHost: f.V2.SMTPHost, SMTPPort: f.V2.SMTPPort, SMTPTLS: f.V2.SMTPTLS,
+		BaseURL: f.V2.QmailURL,
+		Token:   f.V2.QmailToken,
+		Mailbox: f.V2.QmailMailbox,
 	}
-	if a.IMAPHost == "" || a.SMTPHost == "" {
-		found, err := mail.Discover(context.Background(), nil, domainOf(a.Address))
-		if err != nil && a.IMAPHost == "" {
-			return mail.Account{}, err
-		}
-		if a.IMAPHost == "" {
-			a.IMAPHost, a.IMAPPort, a.IMAPTLS = found.IMAPHost, found.IMAPPort, found.IMAPTLS
-		}
-		if a.SMTPHost == "" {
-			a.SMTPHost, a.SMTPPort, a.SMTPTLS = found.SMTPHost, found.SMTPPort, found.SMTPTLS
-		}
-	}
-	return a, nil
-}
-
-func domainOf(addr string) string {
-	if i := strings.LastIndex(addr, "@"); i >= 0 {
-		return addr[i+1:]
-	}
-	return ""
+	return a, loc, nil
 }
 
 func listMail(ctx context.Context, q string, markSeen bool) ([]string, error) {
-	a, err := mailAccount()
+	a, loc, err := mailAccount()
 	if err != nil {
 		return nil, err
 	}
@@ -73,18 +62,17 @@ func listMail(ctx context.Context, q string, markSeen bool) ([]string, error) {
 	} else {
 		msgs, err = mail.Search(ctx, a, q, 5)
 	}
+	// A partial read keeps the bodies it fetched: the lines are returned
+	// with the error so the runtime can speak them (§2.4.3).
+	lines := mailfmt.Lines(msgs, markSeen, loc)
 	if err != nil {
-		return nil, err
-	}
-	var lines []string
-	for _, m := range msgs {
-		lines = append(lines, m.From+" — "+m.Subject)
+		return lines, err
 	}
 	return lines, nil
 }
 
 func sendMail(ctx context.Context, to, subject, body string) error {
-	a, err := mailAccount()
+	a, _, err := mailAccount()
 	if err != nil {
 		return err
 	}

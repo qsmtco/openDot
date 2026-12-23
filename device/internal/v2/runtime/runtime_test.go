@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/v2/dav"
 	"github.com/wilbowes/EchoMuse/internal/v2/llm"
+	"github.com/wilbowes/EchoMuse/internal/v2/mail"
 	"github.com/wilbowes/EchoMuse/internal/v2/mem"
 	"github.com/wilbowes/EchoMuse/internal/v2/remind"
 )
@@ -4216,5 +4218,171 @@ func TestListEventsDatesInOutputAndWindowInLog(t *testing.T) {
 		if strings.Contains(desc, "never UTC midnight") && strings.Contains(desc, "UTC-midnight bound is read") {
 			t.Fatalf("zone %s: description contradicts itself: %q", zone, desc)
 		}
+	}
+}
+
+// TestMailEmptyQueryAsks is the R-1 node: an empty query asks for a
+// topic and never reaches the mailbox.
+func TestMailEmptyQueryAsks(t *testing.T) {
+	rt := &Runtime{}
+	called := false
+	rt.MailSearch = func(context.Context, string) ([]string, error) {
+		called = true
+		return nil, errors.New("the server was reached")
+	}
+	rt.MailRead = rt.MailSearch
+	for _, q := range []string{"", "   ", "\t\n"} {
+		out, err := rt.mailResult(context.Background(), q, rt.MailSearch)
+		if err != nil || !out.ok {
+			t.Fatalf("query %q: %+v %v", q, out, err)
+		}
+		if out.text != "What topic should I search for in your email?" || out.exact != out.text {
+			t.Fatalf("query %q: %+v", q, out)
+		}
+		if out.log != "empty query" {
+			t.Fatalf("query %q log: %q", q, out.log)
+		}
+	}
+	if called {
+		t.Fatal("the mailbox was called for an empty query")
+	}
+	// The same guard holds through the search_email tool path.
+	out, err := rt.searchMail(context.Background(), "")
+	if err != nil || out.text != "What topic should I search for in your email?" || called {
+		t.Fatalf("searchMail: %+v %v called=%v", out, err, called)
+	}
+}
+
+// TestMailPartialReadSpeaksBodies is the R-8b node: lines that were
+// fetched are spoken, not replaced by the unreachable line.
+func TestMailPartialReadSpeaksBodies(t *testing.T) {
+	rt := &Runtime{}
+	rt.MailRead = func(context.Context, string) ([]string, error) {
+		return []string{"Ada — Lease (Mon Dec 21, 6:45 PM): The lease is signed."}, errors.New("mail: qmail server error: internal: mark failed")
+	}
+	out, err := rt.mailResult(context.Background(), "lease", rt.MailRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.ok {
+		t.Fatalf("a partial read must not be a failure: %+v", out)
+	}
+	if !strings.Contains(out.text, "The lease is signed.") {
+		t.Fatalf("the fetched body was not spoken: %+v", out)
+	}
+	if out.text == "I could not reach the mailbox." {
+		t.Fatalf("the unreachable line replaced the bodies: %+v", out)
+	}
+	if !strings.HasPrefix(out.log, "partial: ") {
+		t.Fatalf("log = %q, want a partial marker", out.log)
+	}
+	// No lines and an error is still the honest unreachable outcome.
+	rt.MailRead = func(context.Context, string) ([]string, error) {
+		return nil, errors.New("mail: qmail server error: internal: no messages")
+	}
+	out, err = rt.mailResult(context.Background(), "lease", rt.MailRead)
+	if err != nil || out.ok || out.text != "I could not reach the mailbox." {
+		t.Fatalf("empty failure: %+v %v", out, err)
+	}
+}
+
+// TestSendMailCapReachedSpeaksCapLine is the R-4 node: the daily cap
+// speaks the cap line, not "was not sent" and not the crash line.
+func TestSendMailCapReachedSpeaksCapLine(t *testing.T) {
+	rt := &Runtime{}
+	rt.MailSend = func(context.Context, string, string, string) error {
+		return fmt.Errorf("%w: cap_reached: daily cap", mail.ErrCapReached)
+	}
+	out, err := rt.sendMail("bob@ex.com", "Hi", "Body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The send waits for a yes; the run happens on confirm.
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	out, err = rt.confirm(context.Background(), "yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ok {
+		t.Fatalf("a capped send must not be ok: %+v", out)
+	}
+	if out.text != "I cannot send more email today — the daily limit is reached." {
+		t.Fatalf("text = %q", out.text)
+	}
+	if strings.Contains(out.text, "not sent") {
+		t.Fatalf("the cap spoke the not-sent line: %q", out.text)
+	}
+	if !strings.Contains(out.log, "cap_reached") {
+		t.Fatalf("log = %q, want the code for diagnosis", out.log)
+	}
+}
+
+// TestSendMailOutcomeUnknownSpeaksWarning is the R-11b node: an
+// unknown outcome speaks the may-have-sent warning and never "was not
+// sent".
+func TestSendMailOutcomeUnknownSpeaksWarning(t *testing.T) {
+	rt := &Runtime{}
+	rt.MailSend = func(context.Context, string, string, string) error {
+		return fmt.Errorf("%w: transport failed twice", mail.ErrOutcomeUnknown)
+	}
+	if _, err := rt.sendMail("bob@ex.com", "Hi", "Body"); err != nil {
+		t.Fatal(err)
+	}
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	out, err := rt.confirm(context.Background(), "yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ok {
+		t.Fatalf("an unknown outcome must not be ok: %+v", out)
+	}
+	if !strings.Contains(out.text, "may have sent") {
+		t.Fatalf("text = %q", out.text)
+	}
+	if strings.Contains(out.text, "was not sent") {
+		t.Fatalf("the unknown outcome spoke the not-sent line: %q", out.text)
+	}
+	if !strings.Contains(out.text, "Sent folder") {
+		t.Fatalf("the warning does not tell the person to check: %q", out.text)
+	}
+}
+
+// A plain send failure still speaks "The email was not sent."
+func TestSendMailOrdinaryFailureSpeaksNotSent(t *testing.T) {
+	rt := &Runtime{}
+	rt.MailSend = func(context.Context, string, string, string) error {
+		return fmt.Errorf("%w: scope_refused: no send scope", mail.ErrScope)
+	}
+	if _, err := rt.sendMail("bob@ex.com", "Hi", "Body"); err != nil {
+		t.Fatal(err)
+	}
+	rt.mu.Lock()
+	rt.thisTurn = false
+	rt.mu.Unlock()
+	out, err := rt.confirm(context.Background(), "yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.text != "The email was not sent." {
+		t.Fatalf("text = %q", out.text)
+	}
+}
+
+// The mail tool descriptions say what they return.
+func TestMailToolDescriptions(t *testing.T) {
+	rt := &Runtime{}
+	desc := map[string]string{}
+	for _, tool := range rt.visible(opendotcfg.Defaults()) {
+		desc[tool.Name] = tool.Description
+	}
+	if !strings.Contains(desc["read_email"], "body") {
+		t.Fatalf("read_email description = %q", desc["read_email"])
+	}
+	if !strings.Contains(desc["search_email"], "sender") || !strings.Contains(desc["search_email"], "date") {
+		t.Fatalf("search_email description = %q", desc["search_email"])
 	}
 }
