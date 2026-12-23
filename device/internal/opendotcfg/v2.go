@@ -37,6 +37,9 @@ type V2 struct {
 	SMTPHost            string   `json:"smtpHost,omitempty"`
 	SMTPPort            int      `json:"smtpPort,omitempty"`
 	SMTPTLS             bool     `json:"smtpTLS"`
+	QmailURL            string   `json:"qmailURL,omitempty"`
+	QmailToken          string   `json:"qmailToken,omitempty"`
+	QmailMailbox        string   `json:"qmailMailbox,omitempty"`
 	CardAccount         string   `json:"cardAccount,omitempty"`
 	CardPassword        string   `json:"cardPassword,omitempty"`
 	CardURL             string   `json:"cardURL,omitempty"`
@@ -109,7 +112,7 @@ func defaultV2() V2 {
 func (f File) Secrets() []string {
 	raw := []string{
 		f.Token, f.V2.EmailPassword, f.V2.EmailOAuth, f.V2.CardPassword,
-		f.V2.CalPassword, f.V2.SMSToken, f.V2.VoIPToken,
+		f.V2.CalPassword, f.V2.SMSToken, f.V2.VoIPToken, f.V2.QmailToken,
 	}
 	var out []string
 	for _, s := range raw {
@@ -234,13 +237,14 @@ func (f File) VoIPReady() bool {
 		strings.TrimSpace(v.VoIPFrom) != ""
 }
 
-// EmailReady is true when an address and a password or OAuth token are set.
+// EmailReady is true when the qmail triple is set: base URL, agent
+// token, and the real mailbox. The From identity is server-side (the
+// mailbox), so no address field is required.
 func (f File) EmailReady() bool {
 	v := f.V2
-	if strings.TrimSpace(v.EmailAddress) == "" {
-		return false
-	}
-	return strings.TrimSpace(v.EmailPassword) != "" || strings.TrimSpace(v.EmailOAuth) != ""
+	return strings.TrimSpace(v.QmailURL) != "" &&
+		strings.TrimSpace(v.QmailToken) != "" &&
+		strings.TrimSpace(v.QmailMailbox) != ""
 }
 
 // CardReady is true when CardDAV has an account, a secret, and a server URL.

@@ -1,0 +1,15 @@
+Mutation qmail-R-2 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: read_email returns body text.
+Node: mailfmt_test.go::TestLinesIncludeBodyAndDate.
+Mutant: Lines computes the body but never appends it.
+Apply with: patch -p1 --forward < device/internal/v2/mailfmt/testdata/mutations/qmail-R-2.diff
+Expected: the node FAILS (body absent from line).
+--- a/device/internal/v2/mailfmt/mailfmt.go
++++ b/device/internal/v2/mailfmt/mailfmt.go
+@@ -32,5 +32,5 @@
+ 		line := header(m, loc)
+ 		if withBody && m.Body != "" {
+-			line += ": " + capBody(m.Body)
++			_ = capBody(m.Body)
+ 		}
+ 		if m.Direction == "out" {

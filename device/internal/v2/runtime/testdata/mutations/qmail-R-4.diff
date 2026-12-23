@@ -1,0 +1,15 @@
+Mutation qmail-R-4 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: a daily-cap refusal speaks the cap line.
+Node: runtime_test.go::TestSendMailCapReachedSpeaksCapLine.
+Mutant: the ErrCapReached branch speaks the generic not-sent line.
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/qmail-R-4.diff
+Expected: the node FAILS (cap line absent).
+--- a/device/internal/v2/runtime/runtime.go
++++ b/device/internal/v2/runtime/runtime.go
+@@ -1423,5 +1423,5 @@
+ 			// happened and when it lifts.
+ 			if errors.Is(err, mail.ErrCapReached) {
+-				return "I cannot send more email today — the daily limit is reached.", err
++				return "The email was not sent.", err
+ 			}
+ 			return "The email was not sent.", err

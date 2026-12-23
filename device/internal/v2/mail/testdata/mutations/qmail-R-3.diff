@@ -1,0 +1,17 @@
+Mutation qmail-R-3 — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: two identical-content sends are independent
+ (distinct random idempotency keys, both delivered).
+Node: mail_test.go::TestSendDraftConfirmSendOrder.
+Mutant: newKey zeroes the random bytes; every key is identical.
+Apply with: patch -p1 --forward < device/internal/v2/mail/testdata/mutations/qmail-R-3.diff
+Expected: the node FAILS (keys identical across calls).
+--- a/device/internal/v2/mail/mail.go
++++ b/device/internal/v2/mail/mail.go
+@@ -294,4 +294,7 @@
+ 	if _, err := rand.Read(b); err != nil {
+ 		return "", fmt.Errorf("%w: idempotency key: %v", ErrServer, err)
++	}
++	for i := range b {
++		b[i] = 0
+ 	}
+ 	return hex.EncodeToString(b), nil

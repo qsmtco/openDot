@@ -19,6 +19,7 @@ import (
 	"github.com/wilbowes/EchoMuse/internal/turn"
 	"github.com/wilbowes/EchoMuse/internal/v2/dav"
 	"github.com/wilbowes/EchoMuse/internal/v2/llm"
+	"github.com/wilbowes/EchoMuse/internal/v2/mail"
 	"github.com/wilbowes/EchoMuse/internal/v2/mem"
 	"github.com/wilbowes/EchoMuse/internal/v2/phone"
 	"github.com/wilbowes/EchoMuse/internal/v2/redact"
@@ -770,8 +771,8 @@ func (rt *Runtime) visible(cfg opendotcfg.File) []llm.Tool {
 		{Name: "update_settings", Description: "Change one device setting.", Parameters: toolParams([]string{"key", "value"}, []string{"key", "value"})},
 		{Name: "undo_settings", Description: "Undo the last settings change.", Parameters: toolParams(nil, nil)},
 		{Name: "web_search", Description: "Look up a current fact on the web. Use this when the person asks to search, look up, or check today's information.", Parameters: toolParams([]string{"query"}, []string{"query"})},
-		{Name: "read_email", Description: "Read matching email.", Parameters: toolParams([]string{"query"}, []string{"query"})},
-		{Name: "search_email", Description: "Search the mailbox.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "read_email", Description: "Read matching email, including the body text.", Parameters: toolParams([]string{"query"}, []string{"query"})},
+		{Name: "search_email", Description: "Search the mailbox by topic. Returns sender, subject and date.", Parameters: toolParams([]string{"query"}, []string{"query"})},
 		{Name: "send_email", Description: "Send an email. The send waits for a later yes.", Parameters: toolParams([]string{"to", "subject", "body"}, []string{"to", "subject", "body"})},
 		{Name: "search_contacts", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
 		{Name: "get_contact", Description: "Find a contact by name.", Parameters: toolParams([]string{"name"}, []string{"name"})},
@@ -1375,8 +1376,25 @@ func (rt *Runtime) mailResult(ctx context.Context, q string, fn func(context.Con
 	if fn == nil {
 		return outcome{}, errors.New("email is not set up")
 	}
+	// An empty or whitespace query is the model calling without a topic,
+	// not a mailbox failure. Ask for a topic instead of speaking the
+	// unreachable line for what is a validation failure.
+	if strings.TrimSpace(q) == "" {
+		return outcome{text: "What topic should I search for in your email?", exact: "What topic should I search for in your email?", log: "empty query", ok: true}, nil
+	}
 	lines, err := fn(ctx, q)
 	if err != nil {
+		// Partial read: the bodies were fetched, only the mark-read or
+		// the tail failed. Speak what we got and log the error.
+		if len(lines) > 0 {
+			return outcome{text: strings.Join(lines, "\n"), log: "partial: " + err.Error(), ok: true}, nil
+		}
+		// Defensive: the transport rejects an empty query before any
+		// network call, so the guard above fires first. Mapped to the same
+		// ask outcome if a future call site passes an untrimmed query.
+		if errors.Is(err, mail.ErrEmptyQuery) {
+			return outcome{text: "What topic should I search for in your email?", exact: "What topic should I search for in your email?", log: "empty query", ok: true}, nil
+		}
 		return outcome{text: "I could not reach the mailbox.", exact: "I could not reach the mailbox.", log: err.Error(), ok: false}, nil
 	}
 	if len(lines) == 0 {
@@ -1395,6 +1413,17 @@ func (rt *Runtime) sendMail(to, subject, body string) (outcome, error) {
 	read := "Email " + to + ", subject " + subject + ". " + body + ". Send it?"
 	return rt.stage(read, func(ctx context.Context) (string, error) {
 		if err := rt.MailSend(ctx, to, subject, body); err != nil {
+			// The outcome may be unknown: the server may have committed
+			// the send before the answer was lost. Never say "was not
+			// sent" then — say what the person must check.
+			if errors.Is(err, mail.ErrOutcomeUnknown) {
+				return "I may have sent that — please check your Sent folder before asking again.", err
+			}
+			// The daily cap is not a failure to explain: say what
+			// happened and when it lifts.
+			if errors.Is(err, mail.ErrCapReached) {
+				return "I cannot send more email today — the daily limit is reached.", err
+			}
 			return "The email was not sent.", err
 		}
 		return "Sent.", nil

@@ -1,0 +1,16 @@
+Mutation qmail-R-11b — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: ErrOutcomeUnknown speaks the may-have-sent
+warning, never "was not sent". Node:
+runtime_test.go::TestSendMailOutcomeUnknownSpeaksWarning.
+Mutant: the ErrOutcomeUnknown branch speaks the not-sent line.
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/qmail-R-11b.diff
+Expected: the node FAILS (false not-sent line).
+--- a/device/internal/v2/runtime/runtime.go
++++ b/device/internal/v2/runtime/runtime.go
+@@ -1418,5 +1418,5 @@
+ 			// sent" then — say what the person must check.
+ 			if errors.Is(err, mail.ErrOutcomeUnknown) {
+-				return "I may have sent that — please check your Sent folder before asking again.", err
++				return "The email was not sent.", err
+ 			}
+ 			// The daily cap is not a failure to explain: say what

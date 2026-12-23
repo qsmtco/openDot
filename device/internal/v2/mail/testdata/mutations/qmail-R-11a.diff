@@ -1,0 +1,15 @@
+Mutation qmail-R-11a — SPEC-qmail-email §7
+Registered 2026-12-22. Claim: double transport failure at send returns
+ ErrOutcomeUnknown. Node: mail_test.go::TestSendTransportFailureRecoversByReplay.
+Mutant: classifyRecoveryFailure returns ErrServer for the unknown case.
+Apply with: patch -p1 --forward < device/internal/v2/mail/testdata/mutations/qmail-R-11a.diff
+Expected: the node FAILS (ErrServer instead of ErrOutcomeUnknown).
+--- a/device/internal/v2/mail/mail.go
++++ b/device/internal/v2/mail/mail.go
+@@ -241,5 +241,5 @@
+ 	}
+ 	if recoverableSendFailure(err) {
+-		return fmt.Errorf("%w: %s", ErrOutcomeUnknown, err.Error())
++		return fmt.Errorf("%w: %s", ErrServer, err.Error())
+ 	}
+ 	return err
