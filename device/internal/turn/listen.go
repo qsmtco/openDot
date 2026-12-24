@@ -262,9 +262,26 @@ func (s *session) onBatch(raw []byte) {
 		return
 	}
 	if s.turnBusy.Load() {
-		// A reply is in flight — this replaces the old s.playing branch,
-		// which could not see a turn still sitting in Decide. Speech loud
-		// enough for the gate is a barge; everything else is dropped.
+		if s.playing.Load() {
+			// The speaker is emitting: reply or ack clip. Feeding the
+			// gate now is how the Dot barges into its own voice
+			// (v0.1.15 field defect, feed card b36f61cc): speaker
+			// bleed crosses the gate floor, cancels the reply
+			// mid-sentence, and the barge capture then records the
+			// reply's tail and answers it. Barge during Decide
+			// (playing=false) is untouched below. The tradeoff:
+			// real-voice barge during playback is impossible in
+			// this window, and a button press landing in the drain
+			// tail is likewise suppressed (Trigger's own playing
+			// read) — pre-existing behaviour, unchanged here.
+			s.wake.Store(false)
+			s.button.Store(false)
+			return
+		}
+		// A reply is in flight but nothing is audible yet — this
+		// replaces the old s.playing branch, which could not see a
+		// turn still sitting in Decide. Speech loud enough for the
+		// gate is a barge; everything else is dropped.
 		s.turnMu.Lock()
 		pushed := s.hooks.Follow.Enabled && len(mono) > 0 && s.gate.Push(batchRMS(mono), angle, audioDuration(mono))
 		s.turnMu.Unlock()
