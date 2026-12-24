@@ -1,14 +1,17 @@
-Mutation R-5 — SPEC-turn-responsiveness.md §7
+Mutation R-5 — SPEC-turn-responsiveness.md §7; re-shaped by
+SPEC-playback-self-barge.md §3.3 (header only; mutant and anchor unchanged)
 Registered 2026-12-23; regenerated 2026-12-24 after the audit-r1 BUG #1a fix
 (gen snapshot in speak, threaded into turn) shifted the anchor and made the
 bare mutant non-compiling (declared-and-not-used gen). The mutant now
 silences gen explicitly and restores the inline teardown.
-Claim: respond runs off the loop goroutine, so a barge during playback
-opens a capture. Node:
+Claim: respond runs off the loop goroutine, so a barge while Decide is
+parked (playing=false) opens a capture. Node:
 listen_test.go::TestBargeDuringReplyOpensCapture — routes through the real
-speak() with a blockingSpeaker, barges once during Play, then discriminates
-on deafUntil: the unmutated stale teardown skips holdEar before arming it;
-the mutant's inline holdEar arms it inside the read window.
+speak(), barges once during parked Decide (a Play-phase barge is now
+impossible by design: SPEC-playback-self-barge §2.1 suppresses the gate
+while playing), then discriminates on deafUntil: the unmutated stale
+teardown skips holdEar before arming it; the mutant's inline holdEar arms
+it inside the read window.
 Mutant: the off-loop turn is replaced by the old inline teardown
 (respond + holdEar + afterSpeak on the speak caller), so the stale-skip
 never happens and holdEar always runs.

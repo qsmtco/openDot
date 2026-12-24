@@ -58,6 +58,9 @@ func Play(ctx context.Context, spk Speaker, sink Sink, ring Ring, playing *atomi
 	)
 	defer func() {
 		clock.wait(ctx, &hadAudio)
+		playing.Store(false) // after the queued audio drained — the speaker is
+		// silent now; clearing earlier reopens the tail
+		// window (audit r1 BUG #2)
 		if !closed && ctx.Err() != nil {
 			spk.EndStream() // release Flush's discard-until-EOS
 		}
@@ -82,7 +85,6 @@ func Play(ctx context.Context, spk Speaker, sink Sink, ring Ring, playing *atomi
 				spk.EndStream()
 				closed = true
 				finishSink(sink, transcript, hadAudio)
-				playing.Store(false)
 				return hadAudio, err
 			}
 			pending = pending[periodBytes:]
@@ -96,7 +98,6 @@ func Play(ctx context.Context, spk Speaker, sink Sink, ring Ring, playing *atomi
 				spk.EndStream()
 				closed = true
 				finishSink(sink, transcript, true)
-				playing.Store(false)
 			}
 			return hadAudio, nerr
 		}
@@ -108,7 +109,6 @@ func Play(ctx context.Context, spk Speaker, sink Sink, ring Ring, playing *atomi
 			spk.EndStream()
 			closed = true
 			finishSink(sink, transcript, hadAudio)
-			playing.Store(false)
 			return hadAudio, err
 		}
 	}
@@ -117,7 +117,6 @@ func Play(ctx context.Context, spk Speaker, sink Sink, ring Ring, playing *atomi
 	}
 	spk.EndStream()
 	closed = true
-	playing.Store(false)
 	finishSink(sink, transcript, true)
 	return true, nil
 }
