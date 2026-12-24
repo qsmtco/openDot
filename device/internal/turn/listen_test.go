@@ -106,6 +106,63 @@ func TestWakeWhilePlayingIsIgnored(t *testing.T) {
 	}
 }
 
+// TestOnBatchDuringPlayingDoesNotBarge (SPEC-playback-self-barge §3.1, node
+// R-11): while the speaker plays, the gate must not be fed — speaker bleed
+// would otherwise barge the Dot into its own voice (v0.1.15 field defect).
+// Both directions in one node: playing=true suppresses (capturing stays
+// false, turnGen unchanged, wake/button cleared); playing=false with the
+// same parked Decide MUST barge (capturing true, turnGen bumped). The R-11
+// mutant (guard deleted) fails the first half.
+func TestOnBatchDuringPlayingDoesNotBarge(t *testing.T) {
+	spk := &memSpeaker{}
+	ring := &recRing{}
+	s, dec := replyTestSession(t, spk, ring)
+	defer close(dec.release)
+	// Arm wake/button so the "cleared while playing" assertion has teeth:
+	// with the guard, the loud batches below must clear them, not barge.
+	s.wake.Store(true)
+	s.button.Store(true)
+	s.playing.Store(true)
+	genBefore := s.turnGen.Load()
+	fired := false
+	for i := 0; i < 30 && !fired; i++ {
+		s.onBatch(loudMono(20))
+		fired = s.capturing.Load()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if fired {
+		t.Fatal("barge fired while playing=true: speaker bleed reached the gate (R-11 guard missing?)")
+	}
+	if s.turnGen.Load() != genBefore {
+		t.Fatalf("turnGen moved while playing: %d -> %d", genBefore, s.turnGen.Load())
+	}
+	if s.wake.Load() || s.button.Load() {
+		t.Fatal("wake/button not cleared while playing")
+	}
+	if s.sm.State == v2session.Listening {
+		t.Fatal("state moved to Listening while playing: a barge's write ran")
+	}
+	// Other direction: silence the speaker flag with Decide still parked.
+	// The identical loud loop MUST now barge — this is also the
+	// non-vacuity half: the gate/audio levels above really can fire.
+	s.playing.Store(false)
+	fired = false
+	for i := 0; i < 30 && !fired; i++ {
+		s.onBatch(loudMono(20))
+		fired = s.capturing.Load() && !s.playing.Load()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !fired {
+		t.Fatal("no barge with playing=false and Decide parked: the first half proves nothing (gate/audio too quiet?)")
+	}
+	if s.turnGen.Load() == genBefore {
+		t.Fatal("turnGen did not bump on the playing=false barge")
+	}
+	if s.sm.State != v2session.Listening {
+		t.Fatalf("state %s after the playing=false barge, want Listening", s.sm.State)
+	}
+}
+
 // gatedDecider parks Decide until released, so a test can sample the loop's
 // state while a reply is in flight.
 type gatedDecider struct {
@@ -246,25 +303,25 @@ func TestBargeDuringDecideNoRace(t *testing.T) {
 }
 
 // TestBargeDuringReplyOpensCapture (node R-5): respond runs off the loop, so
-// barge is reachable during PLAYBACK. The old shape hand-built the state and
-// called s.barge directly, never invoking speak, so R-5's mutant (inline
-// respond+holdEar+afterSpeak in speak) was unobservable — vacuous.
+// barge is reachable while a reply is in flight. Re-shaped by
+// SPEC-playback-self-barge §3.3 to the Decide phase: a Play-phase barge is
+// now impossible by design (the §2.1 guard suppresses the gate while
+// playing), so the node barges during parked Decide (playing=false) — the
+// one window where barge must still work. The old-old shape hand-built the
+// state and called s.barge directly, never invoking speak, so R-5's mutant
+// (inline respond+holdEar+afterSpeak in speak) was unobservable — vacuous;
+// this shape routes through the real speak.
 func TestBargeDuringReplyOpensCapture(t *testing.T) {
-	// Real speak, blocking speaker: replyTestSession-style setup except the
-	// turn is started by s.speak (not s.turn directly) and the session
-	// starts in Listening so speak's UtteranceEnded really runs. Play parks
-	// in blockingSpeaker.PumpPeriod until released.
-	//
-	// One barge, during Play — not one during Decide: a Decide-phase barge
-	// invokes playCancel, cancelling turnCtx, so the exchangeSay after the
-	// release would fail before Play ever parks. Release first, park in
-	// Play, then barge. speak runs on its own goroutine so the mutant
-	// (inline body) cannot deadlock this one in PumpPeriod: with the
-	// mutant, speak's inline holdEar after Play arms deafUntil, which the
-	// discriminator below catches (capturing alone cannot distinguish —
-	// holdEar never writes it); unmutated, speak returns at once and the
-	// turn's teardown is stale-skipped before holdEar, so deafUntil stays
-	// zero and capturing stays true.
+	// Real speak: the session starts in Listening so speak's
+	// UtteranceEnded really runs; speak runs on its own goroutine so the
+	// mutant (inline body) cannot deadlock this test in respond — it
+	// parks in the gated Decide instead, the barge fires, and after the
+	// release the mutant's inline holdEar arms deafUntil inside the read
+	// window below. Unmutated, speak returns at once and the turn's
+	// teardown is stale-skipped before holdEar, so deafUntil stays zero
+	// and capturing stays true. (turnBusy cannot discriminate any more:
+	// its clear is generation-guarded. capturing alone cannot either:
+	// holdEar never writes it. deafUntil is the observable.)
 	useTempAckDir(t)
 	cfg, _ := greetTestCfg(t)
 	ackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,23 +332,17 @@ func TestBargeDuringReplyOpensCapture(t *testing.T) {
 	decisionURL = ackSrv.URL
 	t.Cleanup(func() { decisionURL = prevURL })
 	dec := &gatedDecider{release: make(chan struct{})}
-	bs := &blockingSpeaker{started: make(chan struct{}), release: make(chan struct{})}
 	s := &session{
 		ctx:   context.Background(),
-		spk:   bs,
+		spk:   &memSpeaker{},
 		ring:  &recRing{},
 		cfg:   func() Config { return cfg },
 		hooks: Hooks{Follow: FollowCfg{Enabled: true, Timeout: 10 * time.Second}, Decide: dec},
 	}
 	s.sm.State = v2session.Listening
 	go s.speak(WAV([]byte("utt")))
-	close(dec.release)
-	select {
-	case <-bs.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Play never reached the blocking speaker")
-	}
-	// Barge during Play: the gate needs 300ms of loud audio.
+	// Barge during parked Decide (playing=false): the gate needs 300ms of
+	// loud audio.
 	fired := false
 	for i := 0; i < 30 && !fired; i++ {
 		s.onBatch(loudMono(20))
@@ -299,21 +350,17 @@ func TestBargeDuringReplyOpensCapture(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !fired {
-		t.Fatal("barge never fired during Play")
+		t.Fatal("barge never fired during parked Decide")
 	}
-	// Play is parked inside PumpPeriod on b.release (ctx cancel cannot
-	// unblock a channel receive); closing it lets Play drain and return —
-	// its deferred wait sees the cancelled ctx and returns at once.
-	close(bs.release)
-	// Give the turn goroutine a moment to finish after Play returns. The
-	// discriminator is deafUntil, read within replyDeaf (700ms) of the
-	// moment a mutant's inline holdEar would arm it: unmutated, the stale
-	// teardown returns before holdEar, so deafUntil stays zero; with R-5's
-	// mutant, speak's inline holdEar arms it. (turnBusy cannot be the
-	// discriminator any more: BUG #1b's generation guard suppresses the
-	// stale clear on the unmutated tree too. capturing cannot either:
-	// holdEar never writes it.)
-	time.Sleep(100 * time.Millisecond)
+	// Release Decide: the superseded turn finishes (its exchangeSay runs
+	// on the cancelled turnCtx and fails fast; the stale teardown then
+	// returns before holdEar).
+	close(dec.release)
+	waitForTurnDone(t, s)
+	// Discriminator: deafUntil is still zero — the stale teardown returned
+	// before holdEar. With R-5's mutant speak runs inline instead: after
+	// respond returns its holdEar runs inline, arming deafUntil for
+	// replyDeaf, and this read (within that window) fails the node.
 	s.turnMu.Lock()
 	deaf := s.deafUntil
 	s.turnMu.Unlock()
@@ -333,7 +380,7 @@ func TestBargeDuringReplyOpensCapture(t *testing.T) {
 	state := s.sm.State
 	s.turnMu.Unlock()
 	if state != v2session.Listening {
-		t.Fatalf("state %s after barge during Play, want Listening", state)
+		t.Fatalf("state %s after barge during Decide, want Listening", state)
 	}
 }
 

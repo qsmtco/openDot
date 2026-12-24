@@ -224,6 +224,56 @@ func TestPlayWaitsForQueuedAudio(t *testing.T) {
 	}
 }
 
+// TestPlayingCoversTheDrainTail (SPEC-playback-self-barge §3.2, node R-12):
+// `playing` must stay true for the whole drain — from the first pumped
+// period until Play's deferred wait has slept the queued audio out. The
+// mutant that restores an inline `playing.Store(false)` before wait
+// clears the flag while the speaker is still audible, reopening the
+// self-barge tail window. Poll-for-true bounds the setup (the flag is
+// set by the first pumpOne, well before the wait); the 200ms queued
+// audio gives the probe a wide, non-flaky window.
+func TestPlayingCoversTheDrainTail(t *testing.T) {
+	const samples = 4800 // 200ms at 24 kHz, 200ms after the 2x resample
+	pcm := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
+	}
+	playing := new(atomic.Bool)
+	done := make(chan struct{})
+	var had bool
+	var perr error
+	go func() {
+		defer close(done)
+		had, perr = Play(context.Background(), &memSpeaker{}, nil, nil, playing, WAV(nil), jsonAudio(pcm, "echo"))
+	}()
+	// Poll for true: pumpOne sets the flag on the first period, which is
+	// fast, but the poll keeps the test off a scheduling race.
+	deadline := time.Now().Add(2 * time.Second)
+	for !playing.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !playing.Load() {
+		t.Fatal("playing never set: the probe below would prove nothing")
+	}
+	// Inside the drain tail now (wait is sleeping out ~200ms of queued
+	// audio): the flag must still be true. The sleep lands mid-drain —
+	// well past the pump phase (µs) and well inside the wait window
+	// (~200ms), so a mutant clear-before-wait has long since fired and
+	// this read cannot race it (audit r1 BUG #1: the bare re-read raced
+	// pump-set vs defer-clear and could false-pass on a slow machine).
+	time.Sleep(50 * time.Millisecond)
+	if !playing.Load() {
+		t.Fatal("playing cleared before the queued audio drained (inline clear? R-12)")
+	}
+	<-done
+	if perr != nil || !had {
+		t.Fatalf("play %v had %v", perr, had)
+	}
+	if playing.Load() {
+		t.Fatal("playing still true after Play returned")
+	}
+}
+
 // TestPlayReturnsOnCancelledCtx (node R-8): a barged turn must not sit parked
 // for the queued audio's full duration. The same audio that holds the
 // live-ctx Play for 200ms returns promptly when the ctx is already cancelled

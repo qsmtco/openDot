@@ -200,6 +200,13 @@ func (s *session) sayFixed(text string) {
 }
 
 func (s *session) feedFollow(mono []byte, angle float64) {
+	if s.playing.Load() {
+		// A sayFixed line is playing (e.g. a reminder's Say during an
+		// open follow-up window): its bleed must not open a capture —
+		// the same self-barge defect as onBatch's turnBusy branch,
+		// reached here because the FollowUp route precedes it.
+		return
+	}
 	if len(mono) == 0 {
 		return
 	}

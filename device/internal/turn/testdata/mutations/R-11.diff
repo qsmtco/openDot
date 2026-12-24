@@ -1,0 +1,44 @@
+Mutation R-11 — SPEC-playback-self-barge.md §3.4 (node R-11)
+Registered 2026-12-24. Claim: onBatch's turnBusy branch must not feed the
+barge gate while the speaker is playing (v0.1.15 self-barge defect: speaker
+bleed crosses the gate floor, cancels the reply mid-sentence, and the barge
+capture records the reply's tail). Node:
+listen_test.go::TestOnBatchDuringPlayingDoesNotBarge.
+Mutant: the §2.1 playing guard in onBatch's turnBusy branch is deleted,
+restoring the bare gate push — every loud batch feeds the gate during
+playback. With the mutant the node's playing-phase half fails: the barge
+fires, capturing=true and turnGen bumps while playing=true. The
+playing=false half is unaffected by construction (same loop), which is why
+the node asserts the playing direction FIRST.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-11.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/listen.go
++++ b/device/internal/turn/listen.go
+@@ -261,24 +261,8 @@
+ 		s.feedFollow(mono, angle)
+ 		return
+ 	}
+ 	if s.turnBusy.Load() {
+-		if s.playing.Load() {
+-			// The speaker is emitting: reply or ack clip. Feeding the
+-			// gate now is how the Dot barges into its own voice
+-			// (v0.1.15 field defect, feed card b36f61cc): speaker
+-			// bleed crosses the gate floor, cancels the reply
+-			// mid-sentence, and the barge capture then records the
+-			// reply's tail and answers it. Barge during Decide
+-			// (playing=false) is untouched below. The tradeoff:
+-			// real-voice barge during playback is impossible in
+-			// this window, and a button press landing in the drain
+-			// tail is likewise suppressed (Trigger's own playing
+-			// read) — pre-existing behaviour, unchanged here.
+-			s.wake.Store(false)
+-			s.button.Store(false)
+-			return
+-		}
+ 		// A reply is in flight but nothing is audible yet — this
+ 		// replaces the old s.playing branch, which could not see a
+ 		// turn still sitting in Decide. Speech loud enough for the
+ 		// gate is a barge; everything else is dropped.
+ 		s.turnMu.Lock()
+ 		pushed := s.hooks.Follow.Enabled && len(mono) > 0 && s.gate.Push(batchRMS(mono), angle, audioDuration(mono))

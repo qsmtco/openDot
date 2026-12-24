@@ -1,0 +1,30 @@
+Mutation R-12 — SPEC-playback-self-barge.md §5 (node R-12)
+Registered 2026-12-24. Claim: `playing` stays true for the whole drain —
+it is cleared in Play's defer AFTER clock.wait sleeps the queued audio
+out, so the gate-suppression window covers the tail where the speaker is
+still audible. Node: player_test.go::TestPlayingCoversTheDrainTail.
+Mutant: an inline `playing.Store(false)` is restored before wait (the
+pre-§2.2 order: the defer's clear moves back ahead of clock.wait, and the
+four inline sites are not restored). With the mutant the flag clears as
+soon as the queued audio is pumped — while `wait` is still sleeping —
+and the node's probe during the drain reads false: the assertion
+"playing cleared before the queued audio drained" fails. A Do-level test
+(playing reads false right after return) stays green under the mutant,
+which is why the node probes DURING the wait.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-12.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/player.go	2026-12-24 11:07:49.314727768 -0800
++++ b/device/internal/turn/player.go	2026-12-24 11:10:11.266191046 -0800
+@@ -57,10 +57,10 @@
+ 		closed     bool
+ 	)
+ 	defer func() {
+-		clock.wait(ctx, &hadAudio)
+ 		playing.Store(false) // after the queued audio drained — the speaker is
+ 		// silent now; clearing earlier reopens the tail
+ 		// window (audit r1 BUG #2)
++		clock.wait(ctx, &hadAudio)
+ 		if !closed && ctx.Err() != nil {
+ 			spk.EndStream() // release Flush's discard-until-EOS
+ 		}
