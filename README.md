@@ -9,7 +9,7 @@
 Instead of booting Fire OS, `system_server`, Alexa, and a pile of background telemetry daemons, your Dot boots straight into **[emOS](emos/README.md)** — a tiny C `PID 1` — and a single 32-bit ARM Go daemon (`server`). The seven-mic ring, TI codec, and 12-LED light ring stay right where they belong; everything else gets out of the way:
 
 - **Zero Amazon userspace:** Android `init`, `mediaserver`, Alexa, and OTA services never start.
-- **Zero home server required:** No Home Assistant box, no Docker stack in a closet, and no middleman relay. Wake-word detection (`openWakeWord` + `silero_vad` via ONNX Runtime) runs locally on the Dot's Cortex-A53 cores; spoken turns stream directly over TLS to your own audio LLM key ([OpenRouter](https://openrouter.ai/) `openai/gpt-audio` by default); rolling conversation memory lives locally at `/data/opendot/memory.json`.
+- **Zero home server required:** No Home Assistant box, no Docker stack in a closet, and no middleman relay. Wake-word detection (`openWakeWord` + `silero_vad` via ONNX Runtime) runs locally on the Dot's Cortex-A53 cores; spoken turns stream directly over TLS to your own audio LLM key ([OpenRouter](https://openrouter.ai/) — tool model `google/gemini-3.7-flash` by default, speech model `openai/gpt-audio`); rolling conversation memory lives locally at `/data/opendot/memory.json`. Optional email, contacts, calendar, and texting/calling connect through your own accounts (qmail agent API, CardDAV, CalDAV, Twilio) — or not at all.
 - **Phone-first onboarding:** On a fresh boot with no Wi-Fi configured, the Dot opens a 2.4 GHz setup hotspot (`openDot-XXXX` at `http://192.168.4.1/`), joins your home Wi-Fi without rebooting, advertises `http://opendot.local` (plus its unique `http://opendot-XXXX.local`) over mDNS, speaks its IPv4 address out loud on first join, steps its wall clock automatically, and serves a PIN-protected settings page.
 
 Deep-dive bring-up notes and hardware post-mortems live in [`docs/rs03qr-bringup.md`](docs/rs03qr-bringup.md) and [`emos/README.md`](emos/README.md).
@@ -303,10 +303,12 @@ With no `/data/emos/wpa.conf` present, `init` finishes the boot ring animation, 
    - If your browser or network blocks `.local` multicast lookups, listen to your Dot and type the numeric IPv4 address it speaks out loud directly into your browser (`http://<spoken-ip>/`).
    - Missed the spoken address? Hold the top **Action (`•`)** button for **2 seconds** (or tap **Speak IP address** on the settings page) to hear it again anytime.
 
-2. Configure your Dot on the settings page:
+2. Configure your Dot on the settings page — it is organised into five tabs (**Address**, **Voice**, **Tools**, **Accounts**, **System**):
    - **Set a PIN (first visit):** Pick a 4–32 character PIN (`bcrypt` cost-10 hash stored in `/data/opendot/config.json`; session cookies stay in RAM).
-   - **Provider & Voice:** Keep the default `https://openrouter.ai/api/v1/chat/completions` endpoint and `openai/gpt-audio` model (or pick `openai/gpt-audio-mini`), paste your OpenRouter API token (`sk-or-v1-...`), choose a voice (`alloy` default) and system prompt, and tap **Save settings**. Saved tokens are write-only (`Saved` placeholder) and never echoed back.
-   - **Device & Memory:** Pick your wake word (`hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1`, or `hey_rhasspy_v0.1`), adjust volume (`0`–`127`), or export/import/clear conversation memory.
+   - **Voice tab:** Paste your OpenRouter API token (`sk-or-v1-...`), keep the default speech model (`openai/gpt-audio`) and voice (`alloy`), and set your system prompt. The tool model defaults to `google/gemini-3.7-flash` (change it under Tools if you prefer another text model). Saved tokens are write-only (`Saved` placeholder) and never echoed back. You can also pick a reasoning effort (default `minimal` — low latency), a hear timeout (default 25 s, bounds how long the tool model may think before the turn fails with a spoken error), and a hear max-tokens cap (off by default).
+   - **Tools tab:** Enable web search and memory search, set a decision model, tune ack prefetch and the thanks/goodbye fast path.
+   - **Accounts tab (all optional):** Email needs a qmail agent token (ask the qmail server admin to mint a `qm_ag_...` token scoped to your mailbox), plus the qmail URL and the *real* mailbox name (aliases are refused). Contacts take a CardDAV account + app-specific password (iCloud: generate one at appleid.apple.com; the Dot finds the address book itself). Calendar takes a CalDAV account + app password. Texting/calling take Twilio credentials. Every credential is write-only and never displayed again.
+   - **System tab:** Timezone (uses the Dot's embedded tzdata), wake word (`hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1`, or `hey_rhasspy_v0.1`), volume, reminder settings, memory export/import/clear, and factory reset.
 
 ### 7.3 Automatic Wall-Clock Sync
 
@@ -317,19 +319,29 @@ Echo Dot 2 hardware has no battery-backed RTC and wakes up in `2010-01-01 UTC`. 
 - **Start a turn:** Say **"Hey Jarvis"** (or tap the **Action `•`** button), speak naturally, and pause.
 - **Light ring guide:**
   - **Blue:** Listening (`silero_vad` / RMS endpointing; 5s no-speech timeout, 600ms silence tail, 20s max turn)
-  - **Amber:** Thinking (streaming audio completion in flight)
-  - **Green:** Speaking (24 kHz PCM16 streamed and upsampled to 48 kHz stereo ALSA output)
+  - **Orange:** Thinking (tool model call in flight; speech during this window is a barge-in that cancels and re-listens)
+  - **Green:** Speaking (reply audio streamed period-by-period and upsampled to 48 kHz stereo ALSA output)
   - **Red (2s flash):** Missing/invalid API token, network/TLS error, or text-only model response
   - **Solid Red:** Microphone muted
-- **Top buttons:** **`+` / `-`** change speaker volume locally; **Action (`•`)** short tap starts a voice turn, while a **2-second hold** speaks the Dot's current IPv4 address out loud; **Mute** blocks wake-word and button capture; wakes while speaking are ignored (no barge-in).
+- **Top buttons:** **`+` / `-`** change speaker volume locally; **Action (`•`)** short tap starts a voice turn, while a **2-second hold** speaks the Dot's current IPv4 address out loud; **Mute** blocks wake-word and button capture.
+- **Interrupting the Dot (barge-in):** While the Dot is *thinking* (amber ring, model call in flight), simply speak over it — the Dot hears you, cancels the pending turn, and listens to your correction. While the Dot is *speaking* (green ring), voice is ignored so the Dot never interrupts itself — a **button tap** closes the session instead if you want it to stop.
 
 ---
 
-## Step 8 — Updating `server` Over LAN (A/B Slots)
+## Step 8 — Updating the `server` (Signed OTA + A/B Slots)
 
-`/data/local/bin/start_server.sh` supervises `/data/local/bin/server` (`server_a` <-> `server_b`) and automatically rolls back to the alternate slot if a newly deployed binary exits in under 15 seconds three times in a row.
+### 8.1 Signed over-the-air updates (no host required)
 
-To build and deploy a fresh `server` binary without reflashing boot or touching `/data` configs:
+Every openDot release on GitHub (`qsmtco/openDot/releases`) ships three assets: the ARMv7 `server` binary, an `update.json` manifest with its SHA-256, and an Ed25519 signature over that manifest. The public half of the signing key is **compiled into the daemon**; a release is accepted only if the signature verifies against it and the binary hash matches. Nothing on the Dot trusts GitHub itself — an unsigned or tampered release cannot install.
+
+- **Ask your Dot to update:** Say *"update yourself"* (or tap the Action button and ask). The `self_update` tool fetches `releases/latest`, verifies the signature, downloads the binary into the **inactive slot**, flips the `/data/local/bin/server` symlink, and restarts into it. It answers *"Updated to version v0.1.x."* — or *"Already up to date."*
+- **Weekly auto-update:** Once a week (default: Sunday, check the System tab's schedule fields if you want to change it) the Dot checks, and if a newer signed release exists, installs it the same way — no interaction needed.
+- **Trial boot with automatic rollback:** After any slot swap, the next boot runs a health check (daemon up, audio device open, network joined). If the new binary fails, the symlink flips back to the previous slot automatically — a bad release cannot brick the Dot. On success the Dot speaks the version announcement on its next turn.
+- **Releases are published by the project maintainers** with `tools/publish_release.py`; if you run your own fork, re-sign releases with your own key pair (the private key lives off-repo, the public key goes into `device/internal/v2/update/pubkey.go`).
+
+### 8.2 Manual push over LAN (no release needed)
+
+To build and deploy a fresh `server` binary yourself — without reflashing boot or touching `/data` configs — build it, serve it over your LAN, and pull it into the inactive slot from the USB serial console:
 
 ```bash
 # 1. Build on your workstation
@@ -349,6 +361,8 @@ python3 emos/tools/emconsole.py --timeout 60 /dev/ttyACM0 \
 ```
 
 > **Always use `SIGTERM` (`kill -TERM`), never `kill -9`:** `SIGTERM` lets `server` mute the DAC and close `/dev/snd/pcmC0D23p` cleanly (`PcmSpeaker.Close()`). `SIGKILL` leaves the MediaTek I2S playback substream wedged until a power cycle.
+
+`/data/local/bin/start_server.sh` supervises the A/B slots and additionally rolls back to the alternate slot automatically if a newly deployed binary exits in under 15 seconds three times in a row — so even a manual push that panics on boot falls back to the working binary.
 
 ---
 
@@ -383,7 +397,7 @@ Healthy playback shows `avail_min: 2048`, `start_threshold: 2048`, `stop_thresho
 ./device/scripts/apply-patches.sh --check
 
 # 2. Run Go unit tests & firmware AST guards
-(cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/memory/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...)
+(cd device && go test ./internal/wifi/... ./internal/setup/... ./internal/clock/... ./internal/turn/... ./internal/v2/mem/... ./internal/v2/dav/... ./internal/v2/mail/... ./internal/v2/mailfmt/... ./internal/v2/runtime/... ./internal/opendot/... ./internal/opendotcfg/... ./internal/atomicfile/... ./pkg/board/... ./internal/mdns/... ./internal/announce/... ./internal/firewall/...)
 
 # 3. Run all 14 emOS C init checks, LED ring simulator, and em-wifi shell checks
 (cd emos/init && for f in *check.c; do cc -O2 -o "/tmp/${f%.c}" "$f" && "/tmp/${f%.c}"; done)
