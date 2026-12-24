@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,11 +22,14 @@ type MicFeed interface {
 	Unsubscribe(ch chan []byte)
 }
 
-// Speaker is the voice plane. *speaker.PcmSpeaker implements it. Flush and
-// PumpMusic are intentionally not part of this interface.
+// Speaker is the voice plane. *speaker.PcmSpeaker implements it. PumpMusic
+// is intentionally not part of this interface. Flush IS: a barge-in must cut
+// the voice already queued on-device, and PcmSpeaker.Flush exists for exactly
+// that. Both test doubles in this package carry it.
 type Speaker interface {
 	PumpPeriod(data []byte) error
 	EndStream()
+	Flush() // cuts a playing voice stream immediately; a barge-in must call it
 }
 
 // Ring is the LED ring the server owns.
@@ -154,6 +158,15 @@ type session struct {
 	sm    v2session.Machine
 	gate  v2session.Gate
 
+	// turnMu is a leaf lock. It is held only around short state mutations
+	// of sm, followBuf, gate and deafUntil. It is never held across a
+	// network call, a Play, a sayFixed, a playText, an OnClose hook, or
+	// any other call that can block (§2.6.1).
+	turnMu   sync.Mutex
+	turnBusy atomic.Bool   // a reply is in flight
+	turnGen  atomic.Uint64 // bumped by barge, closeButton and errorLEDAsync
+	errorMu  sync.Mutex    // serialises errorLED paints (§2.6.9)
+
 	playing    atomic.Bool
 	inSession  atomic.Bool
 	endReq     atomic.Bool
@@ -183,15 +196,25 @@ func (s *session) onCross(float32, float32, time.Time) {
 }
 
 func (s *session) deaf() bool {
+	// deafUntil is written by holdEar under turnMu (three goroutines), so
+	// the read takes the same lock (Debugger BUG #2). Cheap: one mutex
+	// acquisition per batch/tick, no I/O inside.
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
 	return !s.deafUntil.IsZero() && time.Now().Before(s.deafUntil)
 }
 
 // holdEar drops the mic backlog of a reply that was just queued. Follow-up
-// and barge both treat that backlog as a person talking.
+// and barge both treat that backlog as a person talking. It takes turnMu
+// itself because it runs on three goroutines: the loop (beginWakeGreet), the
+// turn goroutine (turn), and the reminder goroutine (sayFixed). Callers must
+// NOT already hold turnMu.
 func (s *session) holdEar() {
+	s.turnMu.Lock()
 	s.deafUntil = time.Now().Add(replyDeaf)
 	s.followBuf = nil
 	s.gate.Reset()
+	s.turnMu.Unlock()
 	s.wake.Store(false)
 }
 
@@ -202,8 +225,10 @@ func (s *session) onBatch(raw []byte) {
 	}
 	if s.deaf() {
 		s.wake.Store(false)
+		s.turnMu.Lock()
 		s.followBuf = nil
 		s.gate.Reset()
+		s.turnMu.Unlock()
 		return
 	}
 	cfg := applyDefaults(s.cfg())
@@ -212,7 +237,13 @@ func (s *session) onBatch(raw []byte) {
 	var mono []byte
 	var angle float64
 	if len(raw) > 0 {
-		mono, angle = s.bf.Process(raw, -1, lin)
+		// nil bf: direct onBatch tests feed mono (the node is about concurrency,
+		// not beamforming); production always has one (the constructor at listen.go:112).
+		if s.bf != nil {
+			mono, angle = s.bf.Process(raw, -1, lin)
+		} else {
+			mono, angle = raw, -1
+		}
 		s.feedScore(mono)
 	}
 	if s.endReq.Load() {
@@ -223,15 +254,29 @@ func (s *session) onBatch(raw []byte) {
 		s.feedCapture(mono, lin)
 		return
 	}
-	if s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp {
+	s.turnMu.Lock()
+	followUp := s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp
+	s.turnMu.Unlock()
+	if followUp {
 		s.feedFollow(mono, angle)
 		return
 	}
-	if s.playing.Load() {
-		if s.hooks.Follow.Enabled && len(mono) > 0 && s.gate.Push(batchRMS(mono), angle, audioDuration(mono)) {
+	if s.turnBusy.Load() {
+		// A reply is in flight — this replaces the old s.playing branch,
+		// which could not see a turn still sitting in Decide. Speech loud
+		// enough for the gate is a barge; everything else is dropped.
+		s.turnMu.Lock()
+		pushed := s.hooks.Follow.Enabled && len(mono) > 0 && s.gate.Push(batchRMS(mono), angle, audioDuration(mono))
+		s.turnMu.Unlock()
+		if pushed {
 			s.barge(mono)
 			return
 		}
+		s.wake.Store(false)
+		s.button.Store(false)
+		return
+	}
+	if s.playing.Load() {
 		s.wake.Store(false)
 		s.button.Store(false)
 		return
@@ -242,6 +287,12 @@ func (s *session) onBatch(raw []byte) {
 		return
 	}
 	if s.button.Load() || s.wake.Load() {
+		if s.turnBusy.Load() {
+			// A wake during a reply is a barge, not a new turn (§2.6.6).
+			s.wake.Store(false)
+			s.button.Store(false)
+			return
+		}
 		s.begin(mono, lin)
 	}
 }
@@ -259,19 +310,37 @@ func (s *session) poll() {
 		s.feedCapture(nil, s.mach.lin)
 		return
 	}
-	if s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp {
-		if s.sm.Dim() {
+	// One lock section for the whole FollowUp decision: reading State,
+	// Dim and Tick under three separate acquisitions admits a TOCTOU
+	// window against barge/closeButton (Debugger BUG #3b). paint and
+	// finishClose stay outside — Dim/Tick are leaf-safe.
+	s.turnMu.Lock()
+	followUp := s.hooks.Follow.Enabled && s.sm.State == v2session.FollowUp
+	dim := followUp && s.sm.Dim()
+	var closed bool
+	if followUp {
+		closed, _ = s.sm.Tick()
+	}
+	s.turnMu.Unlock()
+	if followUp {
+		if dim {
 			paint(s.ring, 0, 30, 70)
 		}
-		if closed, _ := s.sm.Tick(); closed {
+		if closed {
 			s.finishClose(string(v2session.ReasonSilence))
 		}
 		return
 	}
-	if s.playing.Load() || (s.ring != nil && s.ring.IsMuted()) {
+	if s.turnBusy.Load() || s.playing.Load() || (s.ring != nil && s.ring.IsMuted()) {
 		return
 	}
 	if s.button.Load() || s.wake.Load() {
+		if s.turnBusy.Load() {
+			// A wake during a reply is a barge, not a new turn (§2.6.6).
+			s.wake.Store(false)
+			s.button.Store(false)
+			return
+		}
 		cfg := applyDefaults(s.cfg())
 		s.ensureWake(cfg)
 		lin := math.Pow(10, float64(config.Get().MicGainDb)/20)
@@ -353,7 +422,9 @@ func (s *session) beginWakeGreet() {
 		s.holdEar()
 	}
 	paint(s.ring, 0, 80, 180)
+	s.turnMu.Lock()
 	s.sm.OpenFollow()
+	s.turnMu.Unlock()
 }
 
 func (s *session) begin(mono []byte, lin float64) {
@@ -385,7 +456,9 @@ func (s *session) begin(mono []byte, lin float64) {
 	}
 	if s.hooks.Follow.Enabled {
 		s.inSession.Store(true)
+		s.turnMu.Lock()
 		s.sm.Wake(true)
+		s.turnMu.Unlock()
 	}
 	s.mach = machine{lin: lin, dropLeft: drop, vad: vad, start: time.Now()}
 	s.capturing.Store(true)
@@ -427,17 +500,59 @@ func (s *session) speak(utt []byte) {
 	logf("turn: model %s", cfg.Model)
 	if cfg.Token == "" {
 		logf("turn: no token")
-		s.errorLED()
+		// Loop goroutine: the 2 s error hold must not park the mic (§2.6.9).
+		s.errorLEDAsync()
 		return
 	}
-	if s.hooks.Follow.Enabled && s.sm.State == v2session.Listening {
+	// UtteranceEnded stays here, on the loop goroutine, before the
+	// goroutine starts: respond's markSpeaking expects Processing.
+	// turnBusy is false here, so no turn goroutine can be inside
+	// markSpeaking; the lock keeps the "every s.sm access holds turnMu"
+	// rule free of exceptions to remember (§2.6.10).
+	//
+	// The turnGen snapshot is taken HERE, under the same lock, before the
+	// go-launch: a barge landing between launch and the goroutine's own
+	// Load would bump the generation and the new Load would read the NEW
+	// gen, passing the stale check and running holdEar/afterSpeak on the
+	// barge's capture (Debugger BUG #1a). Snapshotting before launch means
+	// any barge after this point makes gen stale, as intended.
+	s.turnMu.Lock()
+	follow := s.hooks.Follow.Enabled && s.sm.State == v2session.Listening
+	if follow {
 		_ = s.sm.UtteranceEnded()
 	}
+	gen := s.turnGen.Load()
+	s.turnMu.Unlock()
 	paint(s.ring, 180, 120, 0)
-	end := s.respond(cfg, WAV(utt))
-	s.holdEar()
+	s.turnBusy.Store(true)
+	go s.turn(cfg, WAV(utt), gen)
+}
+
+// turn runs one reply off the loop goroutine, so onBatch keeps draining the
+// mic while Decide, exchangeSay and Play run. It holds turnMu only for the
+// teardown, never across respond. gen is the turnGen snapshot speak took
+// before launching this goroutine; the generation-guarded clear below
+// prevents a superseded turn's exit from wiping a successor's turnBusy
+// (Debugger BUG #1b).
+func (s *session) turn(cfg Config, wav []byte, gen uint64) {
+	defer func() {
+		if s.turnGen.Load() == gen {
+			s.turnBusy.Store(false)
+		}
+	}()
+	end := s.respond(cfg, wav)
+	s.turnMu.Lock()
+	stale := s.turnGen.Load() != gen
+	s.turnMu.Unlock()
+	if stale {
+		// A barge-in or a button close already took the session over.
+		return
+	}
+	s.holdEar() // takes turnMu itself
 	if !s.hooks.Follow.Enabled {
+		s.turnMu.Lock()
 		s.idle()
+		s.turnMu.Unlock()
 		return
 	}
 	s.afterSpeak(end)
@@ -473,7 +588,9 @@ func (s *session) ensureWake(cfg Config) {
 		logf("turn: wake model: %v", err)
 		s.failModel = cfg.WakeModel
 		s.scorerModel = ""
-		s.errorLED()
+		// Loop goroutine, possibly on an idle batch: the 2 s hold must
+		// not park the mic (§2.6.9).
+		s.errorLEDAsync()
 		return
 	}
 	s.failModel = ""
@@ -506,6 +623,12 @@ func (s *session) idle() {
 }
 
 func (s *session) errorLED() {
+	// The synchronous paint runs on the turn goroutine today, but errorMu
+	// exists so two paints can never interleave — a synchronous one and an
+	// async one must queue, not race (§2.6.9, BUG #6). Nothing here blocks
+	// on anything but the hold timer.
+	s.errorMu.Lock()
+	defer s.errorMu.Unlock()
 	if s.ring == nil {
 		return
 	}
@@ -521,6 +644,36 @@ func (s *session) errorLED() {
 		return
 	}
 	_ = s.ring.PaintSolid(0, 0, 0)
+}
+
+// errorLEDAsync paints the failure ring without blocking the caller. Two
+// calls must not interleave their paints, and a stale call must not black
+// out a ring that a newer turn has already repainted — so it serialises on
+// errorMu and skips the restore when turnGen moved while it slept.
+func (s *session) errorLEDAsync() {
+	go func() {
+		s.errorMu.Lock()
+		defer s.errorMu.Unlock()
+		if s.ring == nil {
+			return
+		}
+		gen := s.turnGen.Load()
+		_ = s.ring.PaintSolid(180, 0, 0)
+		timer := time.NewTimer(errorLEDHold)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if s.turnGen.Load() != gen {
+			return // a newer turn repainted during the hold; do not blank it
+		}
+		if s.ring.IsMuted() {
+			s.ring.RestoreMuteRing()
+			return
+		}
+		_ = s.ring.PaintSolid(0, 0, 0)
+	}()
 }
 
 func paint(ring Ring, r, g, b uint8) {

@@ -287,6 +287,7 @@ type decoder struct {
 	audioN   int
 	badN     int
 	closed   bool
+	rs       *resampleStream // the streamed 44.1 kHz resampler, built lazily
 }
 
 func (d *decoder) Close() error {
@@ -336,31 +337,174 @@ func (d *decoder) readPCM() ([]byte, string, error) {
 	return d.finish(err)
 }
 
+// readResampled is the streaming resampler: readResampled used to
+// io.ReadAll the whole body before the first sample left, which is the
+// buffered-TTS latency this file exists to remove. The output must stay
+// byte-identical to the batch path (resampleLE16 over the whole body), so
+// the resampleStream carries the GLOBAL output index and input base across
+// calls — per-chunk resampling produces different bytes (measured, SPEC
+// §2.4.1). d.done is set only when the stream has ended, and the next Next
+// returns io.EOF; an empty or 1-byte body returns errNoAudio, never io.EOF
+// and never a panic.
 func (d *decoder) readResampled() ([]byte, string, error) {
-	d.done = true
-	limit := maxDecodedPCM()
-	if d.pcmRate > pcm16RateHz && limit > 0 {
-		scaled := int(int64(limit) * int64(d.pcmRate) / int64(pcm16RateHz))
-		if scaled > limit {
+	if d.rs == nil {
+		d.rs = newResampleStream(d.pcmRate, pcm16RateHz)
+	}
+	pcm, err := d.rs.next(d.br)
+	if err != nil {
+		d.done = true
+		return nil, "", err
+	}
+	if len(pcm) > 0 {
+		d.sawAudio = true
+	}
+	if d.rs.eof && len(pcm) == 0 {
+		d.done = true
+		if d.rs.out == 0 {
+			return nil, "", errNoAudio
+		}
+		return nil, "", io.EOF
+	}
+	return pcm, "", nil
+}
+
+// resampleStream reproduces resampleLE16's GLOBAL index mapping one read at a
+// time. It is not a per-chunk resample: output sample i is a function of
+// input samples int(i*from/to) and int(i*from/to)+1 counted from the start of
+// the body, so the stream must carry a global output index and a global input
+// base. Per-chunk resampling produces different bytes (measured, SPEC §2.4.1).
+type resampleStream struct {
+	from, to int
+	base     int64   // global index of in[0]
+	in       []int16 // input samples read but not yet consumed by an output
+	odd      byte    // a stray byte carried to the next read
+	hasOdd   bool
+	read     int64 // input BYTES read so far, for the cap
+	limit    int64 // input-byte cap, identical to the batch path's arithmetic
+	out      int64 // output samples emitted so far (the global i)
+	eof      bool
+}
+
+func newResampleStream(from, to int) *resampleStream {
+	limit := int64(maxDecodedPCM())
+	if from > pcm16RateHz && limit > 0 {
+		if scaled := limit * int64(from) / int64(pcm16RateHz); scaled > limit {
 			limit = scaled
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(d.br, int64(limit)))
+	return &resampleStream{from: from, to: to, limit: limit}
+}
+
+// next returns the output that became decodable since the last call: it
+// reads at most one chunk (and never past limit-read bytes, so read lands
+// exactly on the cap), then runs the emit rule. The rule is the batch
+// computation applied incrementally: output i is emitted when i is inside
+// outN(n) for the input seen SO FAR — conservative, because more input can
+// only raise outN — and, before EOF, only when its partner sample j+1 has
+// arrived. At EOF the clamp branch copies the last input sample exactly as
+// resampleLE16 does. An empty body emits nothing: the decoder turns that
+// into errNoAudio before the clamp could ever index in[-1].
+func (r *resampleStream) next(br *bufio.Reader) ([]byte, error) {
+	if !r.eof {
+		if err := r.fill(br); err != nil {
+			return nil, err
+		}
+	}
+	return r.emit()
+}
+
+// fill reads once, capped at limit-read so the truncation lands on exactly
+// limit input bytes the way io.LimitReader did. eof is set by io.EOF or by
+// reaching the cap; a trailing odd byte is dropped there, matching the
+// batch path's raw[:len(raw)-1].
+func (r *resampleStream) fill(br *bufio.Reader) error {
+	room := r.limit - r.read
+	if room <= 0 {
+		r.eof = true // the cap truncates: no more input, same as LimitReader
+		return nil
+	}
+	if room > 32*1024 {
+		room = 32 * 1024
+	}
+	buf := make([]byte, room)
+	n, err := br.Read(buf)
+	if n > 0 {
+		r.read += int64(n)
+		r.appendBytes(buf[:n])
+	}
+	if err == io.EOF {
+		r.eof = true
+		return nil
+	}
 	if err != nil {
-		return nil, "", err
+		return err
 	}
-	if len(raw)%2 == 1 {
-		raw = raw[:len(raw)-1]
+	if r.read >= r.limit {
+		r.eof = true
 	}
-	if len(raw) == 0 {
-		return nil, "", errNoAudio
+	return nil
+}
+
+// appendBytes joins a carried odd byte, drops a new trailing one, and
+// decodes whole samples onto the global input buffer.
+func (r *resampleStream) appendBytes(b []byte) {
+	if r.hasOdd && len(b) > 0 {
+		b = append([]byte{r.odd}, b...)
+		r.hasOdd = false
 	}
-	pcm := resampleLE16(raw, d.pcmRate, pcm16RateHz)
-	if len(pcm) == 0 {
-		return nil, "", errNoAudio
+	if len(b)%2 == 1 {
+		r.odd = b[len(b)-1]
+		r.hasOdd = true
+		b = b[:len(b)-1]
 	}
-	d.sawAudio = true
-	return pcm, "", nil
+	for i := 0; i+2 <= len(b); i += 2 {
+		r.in = append(r.in, int16(binary.LittleEndian.Uint16(b[i:])))
+	}
+}
+
+func (r *resampleStream) emit() ([]byte, error) {
+	var out []byte
+	for {
+		i := r.out
+		n := r.base + int64(len(r.in))
+		outN := n * int64(r.to) / int64(r.from)
+		if outN < 1 {
+			outN = 1
+		}
+		if i >= outN {
+			break
+		}
+		pos := float64(i) * float64(r.from) / float64(r.to)
+		j := int64(pos)
+		if j >= n-1 {
+			if !r.eof {
+				break // the sample the clamp would copy has not arrived
+			}
+			if n <= 0 {
+				break // an empty body: never index in[-1]
+			}
+			out = putI16(out, r.in[n-1-r.base])
+		} else {
+			if !r.eof && j+1 >= n {
+				break // the partner sample has not arrived; wait for it
+			}
+			frac := pos - float64(j)
+			out = putI16(out, sampleI16(r.in[j-r.base], r.in[j+1-r.base], frac))
+		}
+		r.out++
+	}
+	// Output indexes only grow, so everything before the next output's
+	// lower partner is consumed. Trimming keeps `in` bounded on long bodies;
+	// base keeps the global indices intact.
+	if j := int64(float64(r.out) * float64(r.from) / float64(r.to)); j > r.base {
+		drop := j - r.base
+		if drop > int64(len(r.in)) {
+			drop = int64(len(r.in))
+		}
+		r.in = r.in[drop:]
+		r.base += drop
+	}
+	return out, nil
 }
 
 // resampleLE16 converts little-endian pcm16 from one rate to another.
@@ -385,10 +529,18 @@ func resampleLE16(pcm []byte, from, to int) []byte {
 		frac := pos - float64(j)
 		a := int16(binary.LittleEndian.Uint16(pcm[j*2:]))
 		b := int16(binary.LittleEndian.Uint16(pcm[(j+1)*2:]))
-		v := float64(a) + (float64(b)-float64(a))*frac
-		binary.LittleEndian.PutUint16(out[i*2:], uint16(clampI16(v)))
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(sampleI16(a, b, frac)))
 	}
 	return out
+}
+
+// sampleI16 interpolates one output sample between a and b at frac, with the
+// rounding/clamping resampleLE16 has always used. Factored out so the
+// streaming path (resampleStream) cannot drift from the batch path: both call
+// this one function for the arithmetic.
+func sampleI16(a, b int16, frac float64) int16 {
+	v := float64(a) + (float64(b)-float64(a))*frac
+	return clampI16(v)
 }
 
 func clampI16(v float64) int16 {

@@ -1,6 +1,7 @@
 package turn
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"math"
@@ -213,13 +214,80 @@ func TestPlayWaitsForQueuedAudio(t *testing.T) {
 		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
 	}
 	start := time.Now()
-	had, err := Play(&memSpeaker{}, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
+	had, err := Play(context.Background(), &memSpeaker{}, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
 	elapsed := time.Since(start)
 	if err != nil || !had {
 		t.Fatalf("play %v had %v", err, had)
 	}
 	if elapsed < 150*time.Millisecond {
 		t.Fatalf("play returned in %s while 200ms was still queued", elapsed)
+	}
+}
+
+// TestPlayReturnsOnCancelledCtx (node R-8): a barged turn must not sit parked
+// for the queued audio's full duration. The same audio that holds the
+// live-ctx Play for 200ms returns promptly when the ctx is already cancelled
+// — wait's select takes the Done branch instead of sleeping it out.
+func TestPlayReturnsOnCancelledCtx(t *testing.T) {
+	const samples = 4800 // 200ms queued after the resample
+	pcm := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the barge landed before Play's teardown: wait must not sleep
+	start := time.Now()
+	had, err := Play(ctx, &memSpeaker{}, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("cancelled play errored: %v", err)
+	}
+	if !had {
+		t.Fatal("cancelled play lost its audio")
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("cancelled play still slept %s for the queued audio", elapsed)
+	}
+}
+
+// countingEndStreamSpeaker counts EndStream, so the cancelled-path contract
+// (R-9) is observable: a cancelled Play MUST still call EndStream — Flush
+// arms discard-until-EOS on the device, and without this EndStream the NEXT
+// reply is swallowed.
+type countingEndStreamSpeaker struct {
+	memSpeaker
+	ends atomic.Int32
+}
+
+func (c *countingEndStreamSpeaker) EndStream() { c.ends.Add(1) }
+
+// TestCancelledPlayStillEndsStream (node R-9): a barged reply WITH audio
+// queued leaves discard armed; the cancelled path must release it. The
+// mutant that deletes the cancelled-path EndStream fails the zero here.
+func TestCancelledPlayStillEndsStream(t *testing.T) {
+	const samples = 4800
+	pcm := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], 1000)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // already cancelled: wait returns at once, teardown runs
+	spk := &countingEndStreamSpeaker{}
+	had, err := Play(ctx, spk, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
+	if err != nil || !had {
+		t.Fatalf("play %v had %v", err, had)
+	}
+	if spk.ends.Load() == 0 {
+		t.Fatal("cancelled play never called EndStream: Flush's discard-until-EOS would swallow the next reply")
+	}
+	// The normal path still ends exactly once — no double-end.
+	spk2 := &countingEndStreamSpeaker{}
+	had, err = Play(context.Background(), spk2, nil, nil, new(atomic.Bool), WAV(nil), jsonAudio(pcm, "echo"))
+	if err != nil || !had {
+		t.Fatalf("normal play %v had %v", err, had)
+	}
+	if spk2.ends.Load() != 1 {
+		t.Fatalf("normal play called EndStream %d times, want 1", spk2.ends.Load())
 	}
 }
 
@@ -243,7 +311,7 @@ func TestPlayPeriodsAre4096(t *testing.T) {
 	}
 	src := jsonAudio(pcm, "hello")
 	spk := &memSpeaker{}
-	had, err := Play(spk, nil, nil, new(atomic.Bool), WAV(nil), src)
+	had, err := Play(context.Background(), spk, nil, nil, new(atomic.Bool), WAV(nil), src)
 	if err != nil || !had {
 		t.Fatalf("play %v had %v", err, had)
 	}
@@ -285,7 +353,7 @@ func TestSinkDoesNotGateFirstPeriod(t *testing.T) {
 	sink := &blockSink{entered: entered, release: release}
 	done := make(chan error, 1)
 	go func() {
-		_, err := Play(spk, sink, nil, new(atomic.Bool), WAV(nil), src)
+		_, err := Play(context.Background(), spk, sink, nil, new(atomic.Bool), WAV(nil), src)
 		done <- err
 	}()
 	select {

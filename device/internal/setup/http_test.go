@@ -519,6 +519,114 @@ func TestSettingsAckSwitchesSave(t *testing.T) {
 	}
 }
 
+// TestSettingsHearFieldsSave (§2.7): the base form PLUS the three
+// bounded-reasoning fields saves with 303, and the written file carries the
+// posted values — including an explicit "hearMaxTokens": 0 for a blank
+// submit, because Save marshals the whole V2 struct and the field has no
+// omitempty (§2.2). The blank keeps the previous value (0 on a default
+// config); a user-set cap is never regressed, because posting hearMaxTokens=0
+// is rejected by setIntV2Optional's lo=1.
+func TestSettingsHearFieldsSave(t *testing.T) {
+	a, _ := testApp(t)
+	s := httptest.NewServer(a.Handler())
+	defer s.Close()
+	pinRes, err := noFollow().PostForm(s.URL+"/pin", map[string][]string{"pin": {"1234"}, "pin2": {"1234"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinRes.Body.Close()
+	if len(pinRes.Cookies()) == 0 {
+		t.Fatal("no session")
+	}
+	cookie := pinRes.Cookies()[0]
+	post := func(body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, s.URL+"/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		res, err := noFollow().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	base := "toolEndpoint=" + opendotcfg.Defaults().ToolEndpoint + "&speechEndpoint=" + opendotcfg.Defaults().SpeechEndpoint + "&model=m&memoryOn=1&recentTurns=16&volume=40&wakeModel=hey_jarvis_v0.1&system=Be+brief."
+
+	// The base form plus the three hear fields, blank max tokens: saves.
+	if code := post(base + "&reasoningEffort=minimal&hearTimeoutSeconds=25&hearMaxTokens="); code != http.StatusSeeOther {
+		t.Fatalf("hear fields post status %d, want %d", code, http.StatusSeeOther)
+	}
+	got := opendotcfg.Read(a.Paths.Config)
+	if got.V2.ReasoningEffort != "minimal" {
+		t.Fatalf("reasoningEffort %q, want minimal", got.V2.ReasoningEffort)
+	}
+	if got.V2.HearTimeoutSeconds != 25 {
+		t.Fatalf("hearTimeoutSeconds %d, want 25", got.V2.HearTimeoutSeconds)
+	}
+	if got.V2.HearMaxTokens != 0 {
+		t.Fatalf("hearMaxTokens %d, want an explicit 0 (no omitempty: Save writes the key)", got.V2.HearMaxTokens)
+	}
+	saved := mustReadSetting(t, a.Paths.Config)
+	for _, want := range []string{`"reasoningEffort": "minimal"`, `"hearTimeoutSeconds": 25`, `"hearMaxTokens": 0`} {
+		if !strings.Contains(saved, want) {
+			t.Fatalf("saved file missing %s:\n%s", want, saved)
+		}
+	}
+
+	// A user-set cap round-trips.
+	if code := post(base + "&reasoningEffort=low&hearTimeoutSeconds=90&hearMaxTokens=256"); code != http.StatusSeeOther {
+		t.Fatalf("cap post status %d, want %d", code, http.StatusSeeOther)
+	}
+	got = opendotcfg.Read(a.Paths.Config)
+	if got.V2.ReasoningEffort != "low" || got.V2.HearTimeoutSeconds != 90 || got.V2.HearMaxTokens != 256 {
+		t.Fatalf("cap values did not save: %+v", got.V2)
+	}
+
+	// A blank effort keeps the current value (no-op), not a reset and not a 400.
+	if code := post(base + "&reasoningEffort=&hearTimeoutSeconds=25&hearMaxTokens=256"); code != http.StatusSeeOther {
+		t.Fatalf("blank effort status %d, want %d", code, http.StatusSeeOther)
+	}
+	if got = opendotcfg.Read(a.Paths.Config); got.V2.ReasoningEffort != "low" {
+		t.Fatalf("blank effort reset the value to %q, want the previous low", got.V2.ReasoningEffort)
+	}
+	// A blank max tokens keeps the previous value (setIntV2Optional leaves
+	// dst untouched), so a user-set cap is never silently disabled by a
+	// blank submit (§2.7).
+	if code := post(base + "&reasoningEffort=low&hearTimeoutSeconds=25&hearMaxTokens="); code != http.StatusSeeOther {
+		t.Fatalf("blank max tokens status %d, want %d", code, http.StatusSeeOther)
+	}
+	if got = opendotcfg.Read(a.Paths.Config); got.V2.HearMaxTokens != 256 {
+		t.Fatalf("blank max tokens reset the cap to %d, want the previous 256", got.V2.HearMaxTokens)
+	}
+
+	// Rejections: unknown effort, out-of-range timeout, hearMaxTokens=0
+	// (which is the "regress a user cap" attempt the helper must refuse).
+	for _, tc := range []struct{ name, body string }{
+		{"unknown effort", base + "&reasoningEffort=minimalx"},
+		{"zero timeout", base + "&hearTimeoutSeconds=0"},
+		{"negative timeout", base + "&hearTimeoutSeconds=-1"},
+		{"zero max tokens", base + "&hearMaxTokens=0"},
+	} {
+		if code := post(tc.body); code != http.StatusBadRequest {
+			t.Fatalf("%s: status %d, want 400", tc.name, code)
+		}
+	}
+	if got = opendotcfg.Read(a.Paths.Config); got.V2.ReasoningEffort != "low" || got.V2.HearTimeoutSeconds != 25 || got.V2.HearMaxTokens != 256 {
+		t.Fatalf("a rejected post modified the saved file: %+v", got.V2)
+	}
+}
+
+// mustReadSetting is mustRead under the settings test's name.
+func mustReadSetting(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestSetupWifiRendersCompletionPageAndMarksFirstJoinAnnounce(t *testing.T) {
 	a, _ := testApp(t)
 	if err := os.WriteFile(a.Paths.Mode, nil, 0o644); err != nil {

@@ -177,9 +177,13 @@ func TestClipWaitsForAnswerOnlyAfterStart(t *testing.T) {
 func TestDecisionFailureStillPlaysAnswer(t *testing.T) {
 	const token = "super-secret-ack-token"
 	var logs strings.Builder
+	var logMu sync.Mutex
 	prevLog := logf
 	logf = func(format string, args ...any) {
-		logs.WriteString(sprintf(format, args...))
+		line := sprintf(format, args...)
+		logMu.Lock()
+		logs.WriteString(line)
+		logMu.Unlock()
 	}
 	defer func() { logf = prevLog }()
 	dec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -209,10 +213,16 @@ func TestDecisionFailureStillPlaysAnswer(t *testing.T) {
 	if s.respond(s.cfg(), []byte("wav-bytes")) {
 		t.Fatal("closed")
 	}
-	if strings.Contains(logs.String(), token) {
+	logMu.Lock()
+	allLogs := logs.String()
+	logMu.Unlock()
+	if strings.Contains(allLogs, token) {
 		t.Fatal("token logged")
 	}
-	for _, c := range ring.colors {
+	ring.mu.Lock()
+	colors := append([][3]uint8(nil), ring.colors...)
+	ring.mu.Unlock()
+	for _, c := range colors {
 		if c == [3]uint8{180, 0, 0} {
 			t.Fatal("decision failure painted the red ring")
 		}
@@ -235,10 +245,13 @@ func TestClipTextIsNotStored(t *testing.T) {
 }
 
 type recRing struct {
+	mu     sync.Mutex
 	colors [][3]uint8
 }
 
 func (r *recRing) PaintSolid(rr, g, b uint8) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.colors = append(r.colors, [3]uint8{rr, g, b})
 	return nil
 }

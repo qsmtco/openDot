@@ -1,0 +1,30 @@
+Mutation R-10 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: a Client.Timeout failure (headers or body) is
+distinct from a caller cancel. Nodes: client_test.go::
+TestPostTimeoutBodySlowReturnsSentinel and runtime_test.go::
+TestHearTimeoutIsAFailureNotACancel (registered as one row; the runtime
+test without the llm test would not pin classify's body-read branch).
+Mutant: post returns the CALLER-CANCEL error shape for a timeout — the
+classify body is replaced by the old unconditional flatten, so a
+post-internal deadline comes back as "llm: context deadline exceeded".
+Runtime.Decide's errors.Is(llm.ErrHearTimeout) never matches, its ctx is
+still live, and the fallthrough returns the flattened error as a real
+failure text instead of the sentinel — the runtime node fails at
+errors.Is(err, llm.ErrHearTimeout). The llm slow-body node fails first:
+its errors.Is assertion is exactly what the mutant removes. This mutant is
+DO-only-killing-free: it needs the slow-BODY node because a Do-exit-only
+test passes on the unmutated Do branch while the body branch is broken.
+Apply with: patch -p1 --forward < device/internal/v2/runtime/testdata/mutations/R-10.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: BOTH nodes FAIL.
+--- a/device/internal/v2/llm/client.go
++++ b/device/internal/v2/llm/client.go
+@@ -405,7 +405,7 @@
+ // deadline fired and the CALLER's ctx is still live — the caller's cancel
+ // is classified by the caller, not here.
+ func (c *Client) classify(caller, derived context.Context, err error) error {
+-	if derived.Err() != nil && caller.Err() == nil {
++	if false {
+ 		return ErrHearTimeout
+ 	}
+ 	return errors.New("llm: " + redact.Apply(err.Error(), []string{c.Token}))

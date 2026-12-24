@@ -220,6 +220,22 @@ func apply(f *File, o overlay) {
 	}
 	if o.V2 != nil {
 		f.V2 = *o.V2
+		// A v2 block written before these keys existed must not read as
+		// "explicitly off": apply replaces the whole block, so an absent
+		// key arrives here as a zero value. Backfill the defaults. The
+		// cost, stated: a user who genuinely wants reasoningEffort "" or
+		// hearTimeoutSeconds 0 cannot express it in the file — the zero
+		// value is indistinguishable from an absent key under a wholesale
+		// replace (the trade Timezone already makes).
+		if strings.TrimSpace(f.V2.ReasoningEffort) == "" {
+			f.V2.ReasoningEffort = defaultV2().ReasoningEffort
+		}
+		if f.V2.HearTimeoutSeconds == 0 {
+			f.V2.HearTimeoutSeconds = defaultV2().HearTimeoutSeconds
+		}
+		if f.V2.HearMaxTokens == 0 {
+			f.V2.HearMaxTokens = defaultV2().HearMaxTokens
+		}
 	}
 }
 

@@ -2,10 +2,12 @@ package turn
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,6 +103,285 @@ func TestWakeWhilePlayingIsIgnored(t *testing.T) {
 	Trigger(context.Background())
 	if s.button.Load() {
 		t.Fatal("button armed during playback")
+	}
+}
+
+// gatedDecider parks Decide until released, so a test can sample the loop's
+// state while a reply is in flight.
+type gatedDecider struct {
+	release chan struct{}
+}
+
+func (g *gatedDecider) Decide(context.Context, []byte) (Decision, error) {
+	<-g.release
+	return Decision{Say: "done"}, nil
+}
+
+// replyTestSession starts the turn goroutine in the exact state speak leaves
+// behind: respond running with Decide parked on the gate, sm in Processing,
+// turnBusy true. It does not route through begin, whose wake+follow path
+// plays the greet clip instead of starting a reply. The ack POST is pointed
+// at a local "none" server (loud decisions are audible only through logf),
+// and holdEar is the observable the tests read back.
+func replyTestSession(t *testing.T, spk Speaker, ring Ring) (*session, *gatedDecider) {
+	t.Helper()
+	useTempAckDir(t)
+	cfg, _ := greetTestCfg(t)
+	ackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, prefetchAckBody("none"))
+	}))
+	t.Cleanup(ackSrv.Close)
+	prevURL := decisionURL
+	decisionURL = ackSrv.URL
+	t.Cleanup(func() { decisionURL = prevURL })
+	dec := &gatedDecider{release: make(chan struct{})}
+	s := &session{
+		ctx:   context.Background(),
+		spk:   spk,
+		ring:  ring,
+		cfg:   func() Config { return cfg },
+		hooks: Hooks{Follow: FollowCfg{Enabled: true, Timeout: 10 * time.Second}, Decide: dec},
+	}
+	s.sm.State = v2session.Processing // speak's UtteranceEnded ran on the loop
+	s.turnBusy.Store(true)
+	// turn's signature forces the gen argument (BUG #1a): pass the current
+	// generation, exactly as speak's pre-launch snapshot would.
+	go s.turn(cfg, WAV([]byte("utt")), s.turnGen.Load())
+	// Give the goroutine time to reach the parked Decide; a missed sleep
+	// only delays the barge, the gate still needs 300ms of audio.
+	time.Sleep(50 * time.Millisecond)
+	return s, dec
+}
+
+// waitForTurnDone waits for the turn goroutine to finish. It cannot poll
+// turnBusy: since BUG #1b the clear is generation-guarded, so a BARGE bumps
+// turnGen and the superseded turn's clear is suppressed — turnBusy stays
+// true on a correctly-returned stale turn. The observable that does move
+// on return is nothing; instead the helper polls a short settle window
+// and lets the caller's own assertions (capturing, deafUntil, State) judge
+// the outcome. A goroutine that never returns still fails those.
+func waitForTurnDone(t *testing.T, s *session) {
+	t.Helper()
+	// Give the goroutine time to run its teardown path after the release.
+	// 200ms is far longer than the stale-return path takes; the assertions
+	// after this call are the actual checks.
+	time.Sleep(200 * time.Millisecond)
+}
+
+// loudMono renders n ms of loud mono at a stable angle: bytesOf's 0x01
+// samples sit below the gate's noise floor, so the gate needs a real
+// amplitude.
+func loudMono(ms int) []byte {
+	n := ms * 32 // audioDuration: 32 bytes per ms
+	out := make([]byte, n)
+	for i := 0; i+2 <= n; i += 2 {
+		binary.LittleEndian.PutUint16(out[i:], 0x4000) // ~0.5 amplitude
+	}
+	return out
+}
+
+// TestBargeDuringDecideNoRace (node R-6): the concurrency half is a direct
+// lock-discipline probe, not the parked-Decide shape — the channel close
+// there created a happens-before edge ordering barge's sm write before
+// markSpeaking's, so -race could never fire even with the mutant applied
+// (the old shape was vacuous against R-6).
+func TestBargeDuringDecideNoRace(t *testing.T) {
+	spk := &memSpeaker{}
+	ring := &recRing{}
+	s, dec := replyTestSession(t, spk, ring)
+	// Speak over the Dot while Decide is parked: the gate needs 300ms of
+	// loud audio at a stable angle, so feed 20ms batches until it fires.
+	// (Runs AFTER the hammer: the hammer's barges leave the machine in
+	// Listening, and this loop's onBatch drives capture state assertions.)
+	fired := false
+	for i := 0; i < 30 && !fired; i++ {
+		s.onBatch(loudMono(20))
+		fired = s.capturing.Load() && !s.playing.Load()
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Hammer probe (R-6): unordered markSpeaking/barge iterations with
+	// the state re-armed to Processing between calls. markSpeaking's guard
+	// (Processing -> AnswerReady -> Speaking) and barge's write
+	// (Processing -> Listening / Speaking -> BargeIn) both touch s.sm;
+	// without re-arming, the first barge parks the machine in Listening
+	// and every later markSpeaking no-ops its guard, so the probe would
+	// prove nothing. Goroutine A re-arms Processing under turnMu (the
+	// house rule for every s.sm write) and then calls markSpeaking — with
+	// the R-6 mutant that call reads/writes s.sm.State with NO lock while
+	// goroutine B's barge writes it under turnMu: -race catches it
+	// near-certainly over 500x500 unordered iterations. Unmutated,
+	// turnMu serialises both and the probe is race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			s.turnMu.Lock()
+			s.sm.State = v2session.Processing
+			s.turnMu.Unlock()
+			s.markSpeaking()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			s.barge(bytesOf(20))
+		}
+	}()
+	wg.Wait()
+	close(dec.release)
+	waitForTurnDone(t, s)
+	if !fired {
+		t.Fatal("the gate never fired: no barge happened, the node proves nothing")
+	}
+	if !s.capturing.Load() {
+		t.Fatal("no capture open after the barge during Decide")
+	}
+	s.turnMu.Lock()
+	state := s.sm.State
+	s.turnMu.Unlock()
+	if state == v2session.Processing {
+		t.Fatalf("barge during Decide left the machine in Processing, want Listening (got %s)", state)
+	}
+}
+
+// TestBargeDuringReplyOpensCapture (node R-5): respond runs off the loop, so
+// barge is reachable during PLAYBACK. The old shape hand-built the state and
+// called s.barge directly, never invoking speak, so R-5's mutant (inline
+// respond+holdEar+afterSpeak in speak) was unobservable — vacuous.
+func TestBargeDuringReplyOpensCapture(t *testing.T) {
+	// Real speak, blocking speaker: replyTestSession-style setup except the
+	// turn is started by s.speak (not s.turn directly) and the session
+	// starts in Listening so speak's UtteranceEnded really runs. Play parks
+	// in blockingSpeaker.PumpPeriod until released.
+	//
+	// One barge, during Play — not one during Decide: a Decide-phase barge
+	// invokes playCancel, cancelling turnCtx, so the exchangeSay after the
+	// release would fail before Play ever parks. Release first, park in
+	// Play, then barge. speak runs on its own goroutine so the mutant
+	// (inline body) cannot deadlock this one in PumpPeriod: with the
+	// mutant, speak's inline holdEar after Play arms deafUntil, which the
+	// discriminator below catches (capturing alone cannot distinguish —
+	// holdEar never writes it); unmutated, speak returns at once and the
+	// turn's teardown is stale-skipped before holdEar, so deafUntil stays
+	// zero and capturing stays true.
+	useTempAckDir(t)
+	cfg, _ := greetTestCfg(t)
+	ackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, prefetchAckBody("none"))
+	}))
+	t.Cleanup(ackSrv.Close)
+	prevURL := decisionURL
+	decisionURL = ackSrv.URL
+	t.Cleanup(func() { decisionURL = prevURL })
+	dec := &gatedDecider{release: make(chan struct{})}
+	bs := &blockingSpeaker{started: make(chan struct{}), release: make(chan struct{})}
+	s := &session{
+		ctx:   context.Background(),
+		spk:   bs,
+		ring:  &recRing{},
+		cfg:   func() Config { return cfg },
+		hooks: Hooks{Follow: FollowCfg{Enabled: true, Timeout: 10 * time.Second}, Decide: dec},
+	}
+	s.sm.State = v2session.Listening
+	go s.speak(WAV([]byte("utt")))
+	close(dec.release)
+	select {
+	case <-bs.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Play never reached the blocking speaker")
+	}
+	// Barge during Play: the gate needs 300ms of loud audio.
+	fired := false
+	for i := 0; i < 30 && !fired; i++ {
+		s.onBatch(loudMono(20))
+		fired = s.capturing.Load() && !s.playing.Load()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !fired {
+		t.Fatal("barge never fired during Play")
+	}
+	// Play is parked inside PumpPeriod on b.release (ctx cancel cannot
+	// unblock a channel receive); closing it lets Play drain and return —
+	// its deferred wait sees the cancelled ctx and returns at once.
+	close(bs.release)
+	// Give the turn goroutine a moment to finish after Play returns. The
+	// discriminator is deafUntil, read within replyDeaf (700ms) of the
+	// moment a mutant's inline holdEar would arm it: unmutated, the stale
+	// teardown returns before holdEar, so deafUntil stays zero; with R-5's
+	// mutant, speak's inline holdEar arms it. (turnBusy cannot be the
+	// discriminator any more: BUG #1b's generation guard suppresses the
+	// stale clear on the unmutated tree too. capturing cannot either:
+	// holdEar never writes it.)
+	time.Sleep(100 * time.Millisecond)
+	s.turnMu.Lock()
+	deaf := s.deafUntil
+	s.turnMu.Unlock()
+	if deaf.After(time.Now().Add(50 * time.Millisecond)) {
+		t.Fatal("the superseded turn ran holdEar (deafUntil armed) after being superseded (speak inlined? R-5)")
+	}
+	// Discriminator (continued): capturing is still true — the barge's
+	// capture survived because the stale teardown returned before
+	// holdEar/afterSpeak.
+	if !s.capturing.Load() {
+		t.Fatal("the superseded turn ran holdEar and killed the barge's capture (speak inlined? R-5)")
+	}
+	if s.playing.Load() {
+		t.Fatal("playing still true after the barge")
+	}
+	s.turnMu.Lock()
+	state := s.sm.State
+	s.turnMu.Unlock()
+	if state != v2session.Listening {
+		t.Fatalf("state %s after barge during Play, want Listening", state)
+	}
+}
+
+// TestBargedTurnSkipsTeardown (node R-7): a barged turn must not run
+// holdEar/afterSpeak on the capture that replaced it. turnGen makes its
+// teardown stale; the turn goroutine returns without touching the session.
+func TestBargedTurnSkipsTeardown(t *testing.T) {
+	spk := &memSpeaker{}
+	ring := &recRing{}
+	s, dec := replyTestSession(t, spk, ring)
+	// Barge while Decide is parked, then let the old turn finish.
+	s.barge(bytesOf(100))
+	capturingAfterBarge := s.capturing.Load()
+	dec.release <- struct{}{}
+	waitForTurnDone(t, s)
+	if !capturingAfterBarge {
+		t.Fatal("precondition broken: barge did not open a capture")
+	}
+	// holdEar would have cleared the capture and armed deafUntil; a stale
+	// teardown must have left the barge's capture open.
+	if !s.capturing.Load() {
+		t.Fatal("the barged turn ran holdEar and killed the new capture")
+	}
+	if s.deafUntil.After(time.Now().Add(50 * time.Millisecond)) {
+		t.Fatal("the barged turn ran holdEar (deafUntil armed) after being superseded")
+	}
+}
+
+// TestBargeDuringProcessingMovesToListening pins the state fix §2.6.5
+// requires: BargeIn is illegal in Processing, so a barge during Decide must
+// leave the machine in Listening by the direct write, not stuck in
+// Processing with no utterance in flight.
+func TestBargeDuringProcessingMovesToListening(t *testing.T) {
+	s := &session{ctx: context.Background(), spk: &memSpeaker{}}
+	s.sm.State = v2session.Processing // set by speak's UtteranceEnded before the goroutine starts
+	s.turnBusy.Store(true)
+	s.barge(bytesOf(10))
+	if s.sm.State != v2session.Listening {
+		t.Fatalf("state %s after a Processing barge, want Listening", s.sm.State)
+	}
+	if !s.sm.Deadline.IsZero() {
+		t.Fatalf("deadline %v not cleared", s.sm.Deadline)
+	}
+	// A stale markSpeaking after the write must be a no-op (its guard
+	// sees Listening), which is the suppression the write relies on.
+	s.markSpeaking()
+	if s.sm.State != v2session.Listening {
+		t.Fatalf("stale markSpeaking moved the state to %s", s.sm.State)
 	}
 }
 

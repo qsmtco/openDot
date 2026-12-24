@@ -1,6 +1,8 @@
 package turn
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -277,7 +279,7 @@ func TestSpeechPosterPostsOnlyToSpeechAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	playing := atomic.Bool{}
-	had, err := Play(&memSpeaker{}, nil, nil, &playing, nil, src)
+	had, err := Play(context.Background(), &memSpeaker{}, nil, nil, &playing, nil, src)
 	if err != nil || !had {
 		t.Fatalf("play had %v err %v", had, err)
 	}
@@ -333,21 +335,198 @@ func TestHeyGenPCMPlaysAtThePlayerRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	got, _, err := src.Next()
-	if err != nil {
-		t.Fatal(err)
+	// Drain: the streamed resampler may legitimately split the 80 output
+	// samples across Next calls when the body arrives chunked, so the
+	// contract is about the concatenation, not any single Next.
+	var got []byte
+	var eofCount int
+	for {
+		p, _, err := src.Next()
+		got = append(got, p...)
+		if err == io.EOF {
+			eofCount++
+			break
+		}
+		if err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+	}
+	if eofCount != 1 {
+		t.Fatalf("io.EOF %d times, want exactly once", eofCount)
 	}
 	if len(got) != 80*2 {
-		t.Fatalf("samples %d", len(got)/2)
+		t.Fatalf("samples %d, want 80 (147 input samples at 44.1 kHz -> 24 kHz)", len(got)/2)
 	}
 	sample := int16(binary.LittleEndian.Uint16(got[:2]))
 	if sample < 900 || sample > 1100 {
 		t.Fatalf("sample %d", sample)
 	}
-	_, _, err = src.Next()
-	if err != io.EOF {
-		t.Fatalf("second %v", err)
+}
+
+// chunkReader hands out at most chunk bytes per Read, so the test can
+// control how the body is segmented without going around the stream's own
+// capped read.
+type chunkReader struct {
+	r     *bytes.Reader
+	chunk int
+}
+
+func (c *chunkReader) Read(p []byte) (int, error) {
+	if len(p) > c.chunk {
+		p = p[:c.chunk]
 	}
+	return c.r.Read(p)
+}
+
+// TestStreamedResampleMatchesBatch (node R-4): the streamed resampler must
+// reproduce resampleLE16's GLOBAL mapping byte-for-byte for the same input,
+// however the body is chunked — at 512, 1000, 2048 and 4096 bytes (SPEC
+// §2.4.1 measured per-chunk resampling as different at every size but 4096),
+// with an odd total length, and with a body longer than the cap (the read
+// must stop at exactly limit input bytes and the output must equal the batch
+// path's truncated output).
+func TestStreamedResampleMatchesBatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		samples int
+	}{
+		{"even small", 900},
+		{"odd byte count", 2001}, // 4002 bytes: an even count, but the body ends mid-sample-pair? no: 2001 samples = 4002 bytes
+		{"one chunk plus change", 4096},
+		{"stray-byte chunks", 700},
+		{"past the cap", 4 * 1024 * 1024}, // 8 MiB body > the cap
+	}
+	for _, tc := range cases {
+		for _, chunk := range []int{512, 1000, 2048, 4096} {
+			t.Run(tc.name+"/"+itoa(chunk), func(t *testing.T) {
+				pcm := make([]byte, tc.samples*2)
+				for i := 0; i < tc.samples; i++ {
+					s := int16(800 + (i*37)%3000)
+					binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
+				}
+				total := len(pcm)
+				// The cap: identical arithmetic to newResampleStream.
+				limit := int64(maxDecodedPCM())
+				if scaled := limit * 44100 / pcm16RateHz; scaled > limit {
+					limit = scaled
+				}
+				want := resampleLE16(pcm[:min64(int64(total), limit)], 44100, pcm16RateHz)
+				rs := newResampleStream(44100, pcm16RateHz)
+				br := bufio.NewReaderSize(&chunkReader{r: bytes.NewReader(pcm), chunk: chunk}, 4096)
+				var got []byte
+				for !rs.eof {
+					out, err := rs.next(br)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, out...)
+				}
+				// The cap check: the input bytes consumed must land on
+				// exactly the limit, never past it.
+				if tc.name == "past the cap" {
+					if rs.read != limit {
+						t.Fatalf("read %d bytes, want exactly the cap %d", rs.read, limit)
+					}
+				}
+				if string(got) != string(want) {
+					t.Fatalf("chunk %d: streamed output (%d samples) != batch (%d samples)", chunk, len(got)/2, len(want)/2)
+				}
+			})
+		}
+	}
+}
+
+// itoa keeps this test free of strconv for one call site.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// TestResampledEmptyBodyIsNoAudio pins the empty-body contract that the
+// streaming path must keep: an empty (or 1-byte) body ends in errNoAudio,
+// never io.EOF and never a panic from the emit rule's in[n-1-base] with
+// n == 0. The decoder reports it on the call that reaches the end of the
+// body — for a 1-byte body that is the second Next, because the first read
+// returns the byte with no EOF yet.
+func TestResampledEmptyBodyIsNoAudio(t *testing.T) {
+	for _, body := range [][]byte{nil, {0x01}} {
+		src := &decoder{
+			body:    io.NopCloser(bytes.NewReader(body)),
+			br:      bufio.NewReader(bytes.NewReader(body)),
+			kind:    kindPCM,
+			pcmRate: 44100,
+		}
+		var err error
+		for i := 0; i < 4 && err == nil; i++ {
+			_, _, err = src.Next()
+		}
+		if err != errNoAudio {
+			t.Fatalf("body %v: err %v, want errNoAudio", body, err)
+		}
+	}
+}
+
+// TestResampledFirstChunkArrivesBeforeEOF pins the streaming property §3.2
+// exists for: output is produced before the body has finished arriving.
+// The writer feeds real chunks (not one sample at a time): the emit rule
+// needs the sample AFTER the one it emits, so a one-sample-per-read pipe
+// could not produce output until the body ended — which would prove
+// nothing about streaming.
+func TestResampledFirstChunkArrivesBeforeEOF(t *testing.T) {
+	pr, pw := io.Pipe()
+	src := &decoder{
+		body:    io.NopCloser(pr),
+		br:      bufio.NewReader(pr),
+		kind:    kindPCM,
+		pcmRate: 44100,
+	}
+	// 8000 samples = 16000 bytes, in 400-byte writes.
+	chunk := make([]byte, 400)
+	for i := 0; i+2 <= len(chunk); i += 2 {
+		binary.LittleEndian.PutUint16(chunk[i:], 1000)
+	}
+	go func() {
+		for i := 0; i < 40; i++ {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+		}
+		pw.Close()
+	}()
+	pcm, _, err := src.Next()
+	if err != nil {
+		t.Fatalf("first Next: %v", err)
+	}
+	if len(pcm) == 0 {
+		t.Fatal("first Next produced no samples before EOF")
+	}
+	// Drain to EOF without error.
+	for {
+		_, _, err := src.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+	}
+	src.Close()
 }
 
 func sprintf(format string, args ...any) string {

@@ -307,8 +307,19 @@ func newKey() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// baseURL normalises a bare host ("qmail.smtco.co") to https://, which
+// users type into the setup form; without a scheme http.NewRequest
+// fails with unsupported protocol scheme "".
+func (a Account) baseURL() string {
+	u := strings.TrimSpace(strings.TrimRight(a.BaseURL, "/"))
+	if u != "" && !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	return u
+}
+
 func (a Account) do(ctx context.Context, method, path, body string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(a.BaseURL, "/")+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, a.baseURL()+path, strings.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrServer, err)
 	}

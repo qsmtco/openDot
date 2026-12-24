@@ -306,6 +306,60 @@ func TestAckSwitchesRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDefaultReasoningEffortSurvivesPartialV2 (node R-3): apply replaces the
+// whole V2 block (`f.V2 = *o.V2`), so a v2 block written before the three
+// bounded-reasoning keys existed — the device's live config.json shape —
+// decodes them as zero values regardless of defaultV2(). The backfill in
+// apply must turn "absent" into the defaults, or the headline improvement
+// ships as a no-op on every existing device. A hand-written file is the only
+// way to reach that path: Save always writes every key.
+func TestDefaultReasoningEffortSurvivesPartialV2(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "partial.json")
+	if err := os.WriteFile(path, []byte(`{"model":"m","v2":{"textModel":"x"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := Read(path)
+	if got.V2.ReasoningEffort != defaultV2().ReasoningEffort {
+		t.Fatalf("partial v2 left reasoningEffort %q, want backfilled %q", got.V2.ReasoningEffort, defaultV2().ReasoningEffort)
+	}
+	if got.V2.HearTimeoutSeconds != 25 {
+		t.Fatalf("partial v2 left hearTimeoutSeconds %d, want backfilled 25", got.V2.HearTimeoutSeconds)
+	}
+	if got.V2.HearMaxTokens != 0 {
+		t.Fatalf("partial v2 left hearMaxTokens %d, want 0", got.V2.HearMaxTokens)
+	}
+	if got.V2.TextModel != "x" {
+		t.Fatalf("backfill must not touch the saved textModel: %q", got.V2.TextModel)
+	}
+	// A missing file uses Defaults(), which carries the same three values.
+	if d := Defaults(); d.V2.ReasoningEffort != "minimal" || d.V2.HearTimeoutSeconds != 25 || d.V2.HearMaxTokens != 0 {
+		t.Fatalf("Defaults v2: %+v", d.V2)
+	}
+	// A file with no v2 block at all keeps the default block untouched.
+	noV2 := filepath.Join(dir, "nov2.json")
+	if err := os.WriteFile(noV2, []byte(`{"model":"m"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if f := Read(noV2); f.V2.ReasoningEffort != "minimal" || f.V2.HearTimeoutSeconds != 25 {
+		t.Fatalf("no-v2 file: %+v", f.V2)
+	}
+	// Save/Read round-trips an explicit value: a user's "high"/90/256 is
+	// not regressed by the backfill.
+	path2 := filepath.Join(dir, "explicit.json")
+	f := Defaults()
+	f.V2.ReasoningEffort = "high"
+	f.V2.HearTimeoutSeconds = 90
+	f.V2.HearMaxTokens = 256
+	if err := Save(path2, f); err != nil {
+		t.Fatal(err)
+	}
+	got = Read(path2)
+	if got.V2.ReasoningEffort != "high" || got.V2.HearTimeoutSeconds != 90 || got.V2.HearMaxTokens != 256 {
+		t.Fatalf("explicit values did not round-trip: %+v", got.V2)
+	}
+}
+
 func mustRead(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)

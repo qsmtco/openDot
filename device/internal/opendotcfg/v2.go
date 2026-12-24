@@ -64,6 +64,16 @@ type V2 struct {
 	WebhookBase         string   `json:"webhookBase,omitempty"`
 	AllowedModels       []string `json:"allowedModels,omitempty"`
 	AllowedVoices       []string `json:"allowedVoices,omitempty"`
+
+	// ReasoningEffort bounds the tool model's thinking. "minimal" is the
+	// measured default (8.86 s -> 1.09 s). "" means "send nothing".
+	ReasoningEffort string `json:"reasoningEffort"`
+	// HearTimeoutSeconds bounds one tool-model request. 0 means "no timeout".
+	HearTimeoutSeconds int `json:"hearTimeoutSeconds"`
+	// HearMaxTokens caps one tool-model completion (reasoning + answer).
+	// 0 means "send nothing" — the default, because a wrong ceiling
+	// truncates the answer and reasoning.effort already does the work.
+	HearMaxTokens int `json:"hearMaxTokens"`
 }
 
 // DefaultTextModel is the audio model that hears the person and calls tools.
@@ -104,6 +114,10 @@ func defaultV2() V2 {
 		VoIPProvider:        "twilio",
 		AllowedModels:       []string{"openai/gpt-audio", "openai/gpt-audio-mini", DefaultTextModel},
 		AllowedVoices:       []string{"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"},
+
+		ReasoningEffort:    "minimal",
+		HearTimeoutSeconds: 25,
+		HearMaxTokens:      0,
 	}
 }
 
