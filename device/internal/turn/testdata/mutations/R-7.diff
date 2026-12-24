@@ -1,0 +1,24 @@
+Mutation R-7 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23; regenerated 2026-12-24 after the Debugger-r2 BUG #1
+fix (turnBusy clear added at the bump sites) shifted the anchor.
+Claim: a barged turn does not run its teardown (turnGen). Node:
+listen_test.go::TestBargedTurnSkipsTeardown.
+Mutant: barge's s.turnGen.Add(1) is replaced by a bare Load, so the
+superseded turn's turnGen.Load() still equals its captured gen, `stale` is
+false, and its teardown runs holdEar on the capture the barge opened.
+With the mutant the node fails at the "killed the new capture" assertion —
+the old turn's holdEar cleared capturing — and at the deafUntil assertion.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-7.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/respond.go
++++ b/device/internal/turn/respond.go
+@@ -239,7 +239,7 @@
+ 	// The old turn must not run holdEar/afterSpeak on the capture this
+ 	// barge opens, and a stale async error paint must not black out the
+ 	// ring this barge paints.
+-	s.turnGen.Add(1)
++	_ = s.turnGen.Load()
+ 	// A barge guarantees only a CAPTURE, not a successor turn: if the
+ 	// capture times out without speech, no speak() will re-arm turnBusy.
+ 	// The superseded turn's guarded clear was suppressed by the bump

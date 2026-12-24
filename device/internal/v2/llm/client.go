@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/v2/redact"
 )
@@ -23,7 +24,28 @@ type Client struct {
 	Endpoint string
 	Token    string
 	HTTP     *http.Client
+
+	// ReasoningEffort, when non-empty, is sent as reasoning.effort on every
+	// Chat and Hear request. Empty sends nothing, which is the provider
+	// default (unbounded thinking). Measured on this account: 3516
+	// reasoning tokens / 8.86 s default vs 90 / 1.09 s at "minimal".
+	ReasoningEffort string
+
+	// MaxTokens, when > 0, is sent as max_tokens on every Chat and Hear
+	// request. Zero sends nothing. It is a ceiling on the whole completion
+	// (reasoning + answer), so a value that is too low truncates the answer;
+	// it is a safety net, not the primary control.
+	MaxTokens int
+
+	// Timeout, when > 0, bounds one post. Zero keeps the caller's ctx as
+	// the only deadline.
+	Timeout time.Duration
 }
+
+// ErrHearTimeout reports that a post exceeded Client.Timeout. Exported
+// because Runtime.Decide, in another package, classifies it distinctly
+// from a caller-side cancel.
+var ErrHearTimeout = errors.New("llm: request timed out")
 
 // Tool is one function the text model may call.
 type Tool struct {
@@ -87,6 +109,7 @@ func (c *Client) Chat(ctx context.Context, model string, msgs []Message, tools [
 	if len(tools) > 0 {
 		payload["tools"] = encodeTools(tools)
 	}
+	c.addReasoningTo(payload)
 	var parsed struct {
 		Error *struct {
 			Message string `json:"message"`
@@ -174,6 +197,7 @@ func (c *Client) Hear(ctx context.Context, model, system string, history []Messa
 	if len(tools) > 0 {
 		payload["tools"] = encodeTools(tools)
 	}
+	c.addReasoningTo(payload)
 	var parsed struct {
 		Choices []struct {
 			Message struct {
@@ -325,7 +349,18 @@ func (c *Client) post(ctx context.Context, url string, payload any, dest any) er
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	// postCtx is the caller's ctx, or the derived timeout ctx when a
+	// Timeout is set. The sentinel must cover the whole request
+	// lifecycle, not just Do: a non-streaming completion sends headers
+	// fast and its BODY slowly, and the model thinking this timeout
+	// bounds is exactly a slow body. Both error exits classify.
+	var postCtx context.Context = ctx
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		postCtx, cancel = context.WithTimeout(ctx, c.Timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -333,12 +368,12 @@ func (c *Client) post(ctx context.Context, url string, payload any, dest any) er
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return errors.New("llm: " + redact.Apply(err.Error(), []string{c.Token}))
+		return c.classify(ctx, postCtx, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return err
+		return c.classify(ctx, postCtx, err) // the slow-body case lands here
 	}
 	snippet := string(body)
 	if len(snippet) > 240 {
@@ -364,6 +399,32 @@ func (c *Client) post(ctx context.Context, url string, payload any, dest any) er
 		return fmt.Errorf("llm: %s", redact.Apply(env.Error.Message, []string{c.Token}))
 	}
 	return nil
+}
+
+// classify maps a transport error to ErrHearTimeout when the post's own
+// deadline fired and the CALLER's ctx is still live — the caller's cancel
+// is classified by the caller, not here.
+func (c *Client) classify(caller, derived context.Context, err error) error {
+	if derived.Err() != nil && caller.Err() == nil {
+		return ErrHearTimeout
+	}
+	return errors.New("llm: " + redact.Apply(err.Error(), []string{c.Token}))
+}
+
+// addReasoningTo adds the optional reasoning/max_tokens keys to a Chat or
+// Hear payload. Embed and Web do not call this: their payloads stay
+// byte-identical to before. Empty effort sends NOTHING — the provider
+// default is unbounded thinking, but the zero-value Client (the test seam)
+// must not grow a key its assertions never expected. reasoning must only
+// ever be {"effort": <string>}: reasoning:{"enabled":false} measures as
+// HTTP 400 on this account.
+func (c *Client) addReasoningTo(payload map[string]any) {
+	if e := strings.TrimSpace(c.ReasoningEffort); e != "" {
+		payload["reasoning"] = map[string]any{"effort": e}
+	}
+	if c.MaxTokens > 0 {
+		payload["max_tokens"] = c.MaxTokens
+	}
 }
 
 func encode(msgs []Message) []any {

@@ -1,0 +1,24 @@
+Mutation R-4 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: the streamed resample is byte-identical to
+resampleLE16. Node: provider_test.go::TestStreamedResampleMatchesBatch.
+Mutant: the per-chunk resample the spec measured as wrong — emit() resets
+the stream's global output index and input base at every call, so each
+chunk is resampled independently (out restarts at 0 and the sample slice is
+rebuilt from the chunk alone). The node fails at chunk sizes 512, 1000 and
+2048 exactly as §2.4.1's table measured (1086 vs 1088 samples), and at the
+odd-byte-length case; the 4096 row survives only when a whole body fits one
+chunk, which the multi-chunk "even small" and "past the cap" cases never do.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-4.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/provider.go
++++ b/device/internal/turn/provider.go
+@@ -464,6 +464,8 @@
+ 
+ func (r *resampleStream) emit() ([]byte, error) {
+ 	var out []byte
++	r.out = 0
++	r.base, r.in = 0, append([]int16(nil), r.in...)
+ 	for {
+ 		i := r.out
+ 		n := r.base + int64(len(r.in))

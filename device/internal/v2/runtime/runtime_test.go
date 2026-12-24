@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -3911,6 +3912,78 @@ func TestSearchContactsUnreachableKeptForConnectionErrors(t *testing.T) {
 	out, err := rt.searchContacts(context.Background(), "Shawn")
 	if err != nil || out.ok || out.text != "I cannot reach the address book." || out.log != "dial tcp: connection refused" {
 		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+// TestHearTimeoutIsAFailureNotACancel (node R-10, runtime half): a post that
+// outlives cfg.V2.HearTimeoutSeconds must surface as llm.ErrHearTimeout — a
+// real failure turn reacts to — while the CALLER's ctx stays live, so the
+// ctx.Err() normalisation must NOT swallow it into context.Canceled. The
+// LLM closure reads cfg itself: the ten existing zero-Timeout fakes would
+// pass this node vacuously (SPEC §7, R-10).
+func TestHearTimeoutIsAFailureNotACancel(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := opendotcfg.Defaults()
+	cfg.Token = "sk-or-v1-timeout-token-value"
+	cfg.V2.ReasoningEffort = "minimal"
+	cfg.V2.HearTimeoutSeconds = 1
+	if err := opendotcfg.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var sawEffort, sawMaxTokens atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if _, ok := req["reasoning"]; ok {
+			sawEffort.Store(true)
+		}
+		if _, ok := req["max_tokens"]; ok {
+			sawMaxTokens.Store(true)
+		}
+		select {
+		case <-r.Context().Done(): // the post's timeout fired inside llm
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	rt := &Runtime{
+		ConfigPath: cfgPath,
+		LogPath:    filepath.Join(dir, "tool.log"),
+		// Reads cfg, not a zero-value client: this is the whole point.
+		LLM: func(c opendotcfg.File) *llm.Client {
+			return &llm.Client{
+				Endpoint:        srv.URL,
+				Token:           cfg.Token,
+				HTTP:            srv.Client(),
+				ReasoningEffort: c.V2.ReasoningEffort,
+				MaxTokens:       c.V2.HearMaxTokens,
+				Timeout:         time.Duration(c.V2.HearTimeoutSeconds) * time.Second,
+			}
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	_, err := rt.Decide(ctx, []byte("wav"))
+	if !errors.Is(err, llm.ErrHearTimeout) {
+		t.Fatalf("timeout: err = %v, want llm.ErrHearTimeout", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatal("the timeout was misclassified as the caller's cancel")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the caller's ctx must still be live after a post-internal timeout")
+	}
+	if time.Since(start) > 2500*time.Millisecond {
+		t.Fatalf("Decide blocked %s; the timeout did not bound the request", time.Since(start))
+	}
+	if !sawEffort.Load() {
+		t.Fatal("cfg.V2.ReasoningEffort did not reach the request body")
+	}
+	if sawMaxTokens.Load() {
+		t.Fatal("default HearMaxTokens is 0 and must send no max_tokens key")
 	}
 }
 

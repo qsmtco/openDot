@@ -556,6 +556,37 @@ func (a *App) postSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The three bounded-reasoning reads. They are PRESENCE-gated on the
+	// two-value f["key"] form, not on f.Get("v2")=="1" alone: the page
+	// sends v2=1 as a hidden input on every save, so gating on it alone
+	// does not gate — the base form would have to pass these reads too.
+	// They live in postSettings, NOT applyV2, because v2form's house style
+	// skips empty values, which would turn the mandated errors into silent
+	// no-ops (SPEC §2.7).
+	if raw, ok := f["reasoningEffort"]; ok {
+		switch e := strings.TrimSpace(raw[0]); e {
+		case "":
+			// blank means "keep the current value" — the select always
+			// posts one of four values, so a blank is hand-built
+		case "minimal", "low", "medium", "high":
+			next.V2.ReasoningEffort = e
+		default:
+			http.Error(w, "bad reasoning effort", http.StatusBadRequest)
+			return
+		}
+	}
+	if raw, ok := f["hearTimeoutSeconds"]; ok {
+		if err := setIntV2(&next.V2.HearTimeoutSeconds, raw[0], 1, 120, "Hear timeout"); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if raw, ok := f["hearMaxTokens"]; ok {
+		if err := setIntV2Optional(&next.V2.HearMaxTokens, raw[0], 1, 4096, "Hear max tokens"); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	if err := opendotcfg.Save(a.Paths.Config, next); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -573,6 +604,42 @@ var RebuildAck func(opendotcfg.File)
 
 func ackIdentityChanged(a, b opendotcfg.File) bool {
 	return a.Model != b.Model || a.Voice != b.Voice || a.AckTask != b.AckTask || a.AckLookup != b.AckLookup
+}
+
+// setIntV2 parses a required integer field for a form that posted the key.
+// An empty or non-numeric value is an error: the page always renders a
+// value, so an empty post is malformed, not "use the default". Deliberately
+// NOT v2form.go's setInt, whose empty policy is the opposite. The two
+// policies must not be confused: a blank here is a 400, a blank in
+// setIntV2Optional keeps the previous value.
+func setIntV2(dst *int, raw string, lo, hi int, label string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errString(label + " is required.")
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lo || n > hi {
+		return errString(label + " is out of range.")
+	}
+	*dst = n
+	return nil
+}
+
+// setIntV2Optional parses an optional integer field. Blank keeps the
+// previous value (dst untouched): the page renders an empty input when the
+// feature is off, and 0 is the struct's "off" that opendotcfg's backfill
+// reads as "absent". A present-but-invalid value is still an error.
+func setIntV2Optional(dst *int, raw string, lo, hi int, label string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil // keep previous
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lo || n > hi {
+		return errString(label + " is out of range.")
+	}
+	*dst = n
+	return nil
 }
 
 func changedFields(a, b opendotcfg.File) []string {
@@ -598,6 +665,9 @@ func changedFields(a, b opendotcfg.File) []string {
 	add("ackPrefetch", a.AckPrefetch != b.AckPrefetch)
 	add("ackSideTalk", a.AckSideTalk != b.AckSideTalk)
 	add("ackFastPath", a.AckFastPath != b.AckFastPath)
+	add("reasoningEffort", a.V2.ReasoningEffort != b.V2.ReasoningEffort)
+	add("hearTimeoutSeconds", a.V2.HearTimeoutSeconds != b.V2.HearTimeoutSeconds)
+	add("hearMaxTokens", a.V2.HearMaxTokens != b.V2.HearMaxTokens)
 	add("recentTurns", a.RecentTurns != b.RecentTurns)
 	add("volume", a.Volume != b.Volume)
 	return out

@@ -1,0 +1,26 @@
+Mutation R-1 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: Hear sends reasoning.effort from
+Client.ReasoningEffort and omits the key when empty. Node:
+client_test.go::TestHearSendsReasoningEffort.
+Mutant: addReasoningTo ignores the field — the effort is forced to "" so
+the key is never sent (the spec's "send nothing regardless of the
+configured effort" variant). With the mutant, the first half of the node
+(reasoning == {effort: minimal}) fails on every run. The zero-value
+half stays green by construction, which is why the node asserts the
+present key FIRST. Chat's assertion lives in
+TestChatSendsReasoningEffort; forcing the effort to "" kills that node
+too, so one mutant covers both.
+Apply with: patch -p1 --forward < device/internal/v2/llm/testdata/mutations/R-1.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/v2/llm/client.go
++++ b/device/internal/v2/llm/client.go
+@@ -419,7 +419,7 @@
+ // ever be {"effort": <string>}: reasoning:{"enabled":false} measures as
+ // HTTP 400 on this account.
+ func (c *Client) addReasoningTo(payload map[string]any) {
+-	if e := strings.TrimSpace(c.ReasoningEffort); e != "" {
++	if e := ""; e != "" {
+ 		payload["reasoning"] = map[string]any{"effort": e}
+ 	}
+ 	if c.MaxTokens > 0 {

@@ -1,0 +1,42 @@
+Mutation R-9 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: Play calls EndStream on the cancelled path,
+so the next reply is not swallowed. Node:
+player_test.go::TestCancelledPlayStillEndsStream.
+Mutant: the cancelled-path EndStream is deleted — the guard's condition is
+inverted to never fire (`closed || ctx.Err() == nil`). With the mutant, a
+barged reply WITH audio queued leaves PcmSpeaker.Flush's
+discard-until-EOS armed forever: the next turn's periods are dropped and
+the barged-in reply is silent. The node's spk.ends.Load() == 0 assertion
+fails on every run; the normal-path half (ends == 1) stays green, which is
+what isolates the cancelled path as the defect.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-9.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+*** a/device/internal/turn/player.go	2026-12-23
+--- b/device/internal/turn/player.go	2026-12-23
+***************
+*** 59,64 ****
+  	defer func() {
+  		clock.wait(ctx, &hadAudio)
+  		if !closed && ctx.Err() != nil {
+  			spk.EndStream() // release Flush's discard-until-EOS
+  		}
+  	}()
+--- 59,64 ----
+  	defer func() {
+  		clock.wait(ctx, &hadAudio)
+  		if closed || ctx.Err() == nil {
+  			spk.EndStream() // release Flush's discard-until-EOS
+  		}
+  	}()
+--- a/device/internal/turn/player.go
++++ b/device/internal/turn/player.go
+@@ -58,7 +58,7 @@
+ 	)
+ 	defer func() {
+ 		clock.wait(ctx, &hadAudio)
+-		if !closed && ctx.Err() != nil {
++		if closed || ctx.Err() == nil {
+ 			spk.EndStream() // release Flush's discard-until-EOS
+ 		}
+ 	}()

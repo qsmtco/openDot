@@ -1,0 +1,24 @@
+Mutation R-6 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: turnMu guards s.sm, so a barge during Decide
+does not race. Node: listen_test.go::TestBargeDuringDecideNoRace — a turn
+goroutine parked in Decide while onBatch barges; the mutant removes
+markSpeaking's turnMu pair, so the loop goroutine's barge (its locked
+Processing→Listening write and gate/followBuf mutations) races the turn
+goroutine's markSpeaking read of s.sm.State, and `go test -race` on the
+turn package reports the data race through this node. Without -race the
+ordering may appear benign — which is exactly why §5 pins this step to
+-race.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-6.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS (race report under -race).
+--- a/device/internal/turn/respond.go
++++ b/device/internal/turn/respond.go
+@@ -160,8 +160,6 @@
+ func (s *session) markSpeaking() {
+ 	// turnMu is a leaf lock: held only for this state check, never across
+ 	// a network call or a Play.
+-	s.turnMu.Lock()
+-	defer s.turnMu.Unlock()
+ 	if s.hooks.Follow.Enabled && s.sm.State == v2session.Processing {
+ 		_ = s.sm.AnswerReady()
+ 	}

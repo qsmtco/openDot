@@ -662,7 +662,7 @@ func (s *session) playPCM(ctx context.Context, pcm []byte) error {
 		kind:    kindPCM,
 		pcmRate: pcm16RateHz,
 	}
-	_, err := Play(s.spk, nil, s.ring, &s.playing, nil, src)
+	_, err := Play(ctx, s.spk, nil, s.ring, &s.playing, nil, src)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

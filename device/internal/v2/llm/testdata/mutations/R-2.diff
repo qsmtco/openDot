@@ -1,0 +1,26 @@
+Mutation R-2 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: post bounds one request with Client.Timeout.
+Node: client_test.go::TestPostTimeout (slow handler past a 50ms deadline).
+Mutant: post ignores the Timeout field — the derived ctx never happens and
+every post runs on the caller's ctx alone (the "no per-request timeout"
+variant). With the mutant, TestPostTimeout's first call waits for the
+handler's 2s body and returns nil (Client.Timeout was the only bound
+that could fire): the errors.Is(ErrHearTimeout) assertion fails (and the
+slow-body sentinel node TestPostTimeoutBodySlowReturnsSentinel fails
+identically).
+Apply with: patch -p1 --forward < device/internal/v2/llm/testdata/mutations/R-2.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/v2/llm/client.go
++++ b/device/internal/v2/llm/client.go
+@@ -356,8 +356,8 @@
+ 	// bounds is exactly a slow body. Both error exits classify.
+ 	var postCtx context.Context = ctx
+ 	if c.Timeout > 0 {
+-		var cancel context.CancelFunc
+-		postCtx, cancel = context.WithTimeout(ctx, c.Timeout)
++		var cancel context.CancelFunc = func() {}
++		postCtx = ctx
+ 		defer cancel()
+ 	}
+ 	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, url, bytes.NewReader(raw))

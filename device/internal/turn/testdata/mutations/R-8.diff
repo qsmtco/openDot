@@ -1,0 +1,30 @@
+Mutation R-8 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23. Claim: Play returns promptly on a cancelled ctx.
+Node: player_test.go::TestPlayReturnsOnCancelledCtx.
+Mutant: replyClock.wait's ctx select is replaced by the original
+time.Sleep(remain) — the pre-§2.6.7 body. With the mutant the cancelled
+Play still sleeps the queued audio's remaining duration, so the node's
+elapsed >= 150ms assertion fails (the queued 200ms keeps the goroutine
+parked past the 150ms bound), while the live-ctx test
+TestPlayWaitsForQueuedAudio stays green — the mutant preserves exactly the
+behaviour the old test pins.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-8.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/player.go
++++ b/device/internal/turn/player.go
+@@ -156,12 +156,8 @@
+ 	if remain <= 0 {
+ 		return
+ 	}
+-	t := time.NewTimer(remain)
+-	defer t.Stop()
+-	select {
+-	case <-t.C:
+-	case <-ctx.Done():
+-	}
++	time.Sleep(remain)
++	_ = ctx
+ }
+ 
+ func pumpOne(spk Speaker, sink Sink, ring Ring, playing *atomic.Bool, wav []byte, period []byte, transcript *string, started *bool, hadAudio *bool) error {

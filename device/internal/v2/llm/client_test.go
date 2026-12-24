@@ -3,11 +3,13 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestChatToolCallAndBodyError(t *testing.T) {
@@ -189,5 +191,162 @@ func TestEmbed(t *testing.T) {
 	_, err = c.Embed(context.Background(), "amazon/titan-embed-text-v2", "shop")
 	if err == nil || strings.Contains(err.Error(), "sk-or-v1-embed-token") {
 		t.Fatal(err)
+	}
+}
+
+// R-1: Hear carries reasoning.effort from the client field, and a zero-value
+// client sends neither key — the existing zero-field tests depend on that.
+func TestHearSendsReasoningEffort(t *testing.T) {
+	var gotEffort, gotTokens any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		if json.Unmarshal(body, &req) != nil {
+			t.Fatal("json")
+		}
+		gotEffort, _ = req["reasoning"]
+		gotTokens = req["max_tokens"]
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"heard\":\"hi\",\"answer\":\"yo\"}"}}]}`)
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, Token: "tok", HTTP: srv.Client(), ReasoningEffort: "minimal", MaxTokens: 256}
+	if _, err := c.Hear(context.Background(), "m", "", nil, []byte("wav"), nil); err != nil {
+		t.Fatal(err)
+	}
+	reasoning, ok := gotEffort.(map[string]any)
+	if !ok || reasoning["effort"] != "minimal" {
+		t.Fatalf("reasoning %#v, want {effort: minimal}", gotEffort)
+	}
+	if gotTokens != float64(256) {
+		t.Fatalf("max_tokens %#v, want 256", gotTokens)
+	}
+
+	// A zero-value client (the shape every existing test and the runtime
+	// fakes build) must send NEITHER key.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		if json.Unmarshal(body, &req) != nil {
+			t.Fatal("json")
+		}
+		if _, ok := req["reasoning"]; ok {
+			t.Fatalf("empty effort still sent reasoning: %s", body)
+		}
+		if _, ok := req["max_tokens"]; ok {
+			t.Fatalf("zero MaxTokens still sent max_tokens: %s", body)
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"heard\":\"hi\",\"answer\":\"yo\"}"}}]}`)
+	}))
+	defer srv2.Close()
+	c2 := &Client{Endpoint: srv2.URL, Token: "tok", HTTP: srv2.Client()}
+	if _, err := c2.Hear(context.Background(), "m", "", nil, []byte("wav"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// R-1's Chat half: the same keys on the non-audio path, and absent when unset.
+func TestChatSendsReasoningEffort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		if json.Unmarshal(body, &req) != nil {
+			t.Fatal("json")
+		}
+		reasoning, _ := req["reasoning"].(map[string]any)
+		if reasoning["effort"] != "low" {
+			t.Fatalf("reasoning %#v, want {effort: low}", req["reasoning"])
+		}
+		if req["max_tokens"] != float64(80) {
+			t.Fatalf("max_tokens %#v, want 80", req["max_tokens"])
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, Token: "tok", HTTP: srv.Client(), ReasoningEffort: " low ", MaxTokens: 80}
+	if _, err := c.Chat(context.Background(), "m", []Message{{Role: "user", Content: "hi"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// R-2: Client.Timeout bounds one post; zero Timeout does not.
+func TestPostTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Unconditional write, no select on r.Context(): with Timeout
+		// cleared the call must succeed however long the handler slept,
+		// so the second half below proves zero Timeout does not bound
+		// the request. (Selecting on r.Context() would race the write
+		// and flake this half.)
+		time.Sleep(2 * time.Second)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"late"}}]}`)
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, Token: "tok", HTTP: srv.Client(), Timeout: 50 * time.Millisecond}
+	if _, err := c.Chat(context.Background(), "m", nil, nil); !errors.Is(err, ErrHearTimeout) {
+		t.Fatalf("err %v, want ErrHearTimeout", err)
+	}
+	// Zero Timeout must not bound the request: the caller ctx gets far
+	// more headroom than the handler's 2 s sleep, so the response lands
+	// and the error is nil (a caller-deadline race would surface as
+	// context deadline exceeded).
+	c.Timeout = 0
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Chat(ctx, "m", nil, nil); err != nil {
+		t.Fatalf("no timeout set, got %v", err)
+	}
+}
+
+// R-10's llm half: the DOMINANT timeout case is a slow BODY, not slow
+// headers. A Do-only guard never fires here — the sentinel must come from
+// the ReadAll exit.
+func TestPostTimeoutBodySlowReturnsSentinel(t *testing.T) {
+	bodySent := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		// Flush the headers now; dribble the body past the deadline.
+		w.(http.Flusher).Flush()
+		close(bodySent)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		io.WriteString(w, `{"choices":[]}`)
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, Token: "tok", HTTP: srv.Client(), Timeout: 100 * time.Millisecond}
+	_, err := c.Chat(context.Background(), "m", nil, nil)
+	if !errors.Is(err, ErrHearTimeout) {
+		t.Fatalf("err %v, want ErrHearTimeout from the slow-body exit", err)
+	}
+	select {
+	case <-bodySent:
+	default:
+		t.Fatal("handler never flushed its headers")
+	}
+}
+
+// The cancel classification: when the CALLER's ctx is cancelled, post
+// keeps the flattened transport error (ErrHearTimeout must not fire) —
+// the caller classifies its own cancel via ctx.Err().
+func TestPostCallerCancelIsNotTheSentinel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{Endpoint: srv.URL, Token: "tok", HTTP: srv.Client(), Timeout: 5 * time.Second}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	_, err := c.Chat(ctx, "m", nil, nil)
+	if err == nil || errors.Is(err, ErrHearTimeout) {
+		t.Fatalf("err %v, want the caller's cancel, not the sentinel", err)
 	}
 }

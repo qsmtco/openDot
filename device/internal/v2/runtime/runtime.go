@@ -401,6 +401,14 @@ func (rt *Runtime) Decide(ctx context.Context, wav []byte) (turn.Decision, error
 	}
 	msg, err := client.Hear(ctx, model, rt.hearingSystem(cfg, interrupted), hist, wav, rt.visible(cfg))
 	if err != nil {
+		// A post-internal timeout is a REAL failure, not a cancel: the
+		// deadline lived inside post, so this ctx is still live and the
+		// ctx.Err() check below would misread it. The sentinel is
+		// returned as-is; turn responds to a live-ctx failure with the
+		// log line and the red LED, and there is no retry (§2.1).
+		if errors.Is(err, llm.ErrHearTimeout) {
+			return turn.Decision{}, llm.ErrHearTimeout
+		}
 		// llm.Hear flattens its error ("llm: ..."), so a cancel of ctx
 		// during the request is indistinguishable from a real failure
 		// by value. ctx.Err() still tells the truth here, inside Decide:
@@ -890,7 +898,13 @@ func (rt *Runtime) client(cfg opendotcfg.File) *llm.Client {
 	if cfg.Token == "" {
 		return nil
 	}
-	return &llm.Client{Token: cfg.Token, Endpoint: strings.TrimSpace(cfg.ToolEndpoint)}
+	return &llm.Client{
+		Token:           cfg.Token,
+		Endpoint:        strings.TrimSpace(cfg.ToolEndpoint),
+		ReasoningEffort: strings.TrimSpace(cfg.V2.ReasoningEffort),
+		MaxTokens:       cfg.V2.HearMaxTokens,
+		Timeout:         time.Duration(cfg.V2.HearTimeoutSeconds) * time.Second,
+	}
 }
 
 func (rt *Runtime) stage(readback string, run func(context.Context) (string, error), after func()) outcome {

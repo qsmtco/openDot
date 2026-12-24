@@ -1,0 +1,31 @@
+Mutation R-5 — SPEC-turn-responsiveness.md §7
+Registered 2026-12-23; regenerated 2026-12-24 after the audit-r1 BUG #1a fix
+(gen snapshot in speak, threaded into turn) shifted the anchor and made the
+bare mutant non-compiling (declared-and-not-used gen). The mutant now
+silences gen explicitly and restores the inline teardown.
+Claim: respond runs off the loop goroutine, so a barge during playback
+opens a capture. Node:
+listen_test.go::TestBargeDuringReplyOpensCapture — routes through the real
+speak() with a blockingSpeaker, barges once during Play, then discriminates
+on deafUntil: the unmutated stale teardown skips holdEar before arming it;
+the mutant's inline holdEar arms it inside the read window.
+Mutant: the off-loop turn is replaced by the old inline teardown
+(respond + holdEar + afterSpeak on the speak caller), so the stale-skip
+never happens and holdEar always runs.
+Apply with: patch -p1 --forward < device/internal/turn/testdata/mutations/R-5.diff
+(dry-run first with --dry-run; live only when auditing).
+Expected: the node FAILS.
+--- a/device/internal/turn/listen.go
++++ b/device/internal/turn/listen.go
+@@ -525,7 +525,10 @@
+ 	s.turnMu.Unlock()
+ 	paint(s.ring, 180, 120, 0)
+ 	s.turnBusy.Store(true)
+-	go s.turn(cfg, WAV(utt), gen)
++	_ = gen // mutant: inline teardown below
++	end := s.respond(cfg, WAV(utt))
++	s.holdEar()
++	s.afterSpeak(end)
+ }
+ 
+ // turn runs one reply off the loop goroutine, so onBatch keeps draining the

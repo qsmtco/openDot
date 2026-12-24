@@ -593,6 +593,19 @@ footer{
     <label class="check"><input type="checkbox" name="ackPrefetch" value="1" {{if .Cfg.AckPrefetch}}checked{{end}}><span>Prefetch the next answer during the ack</span></label>
     <label class="check"><input type="checkbox" name="ackSideTalk" value="1" {{if .Cfg.AckSideTalk}}checked{{end}}><span>Ignore speech addressed to someone else</span></label>
     <label class="check"><input type="checkbox" name="ackFastPath" value="1" {{if .Cfg.AckFastPath}}checked{{end}}><span>Answer thanks and goodbye without the tool model</span></label>
+    <div class="grid-2">
+      <label>Reasoning effort
+        <select name="reasoningEffort">
+          <option value="minimal" {{if eq .Cfg.V2.ReasoningEffort "minimal"}}selected{{end}}>minimal</option>
+          <option value="low" {{if eq .Cfg.V2.ReasoningEffort "low"}}selected{{end}}>low</option>
+          <option value="medium" {{if eq .Cfg.V2.ReasoningEffort "medium"}}selected{{end}}>medium</option>
+          <option value="high" {{if eq .Cfg.V2.ReasoningEffort "high"}}selected{{end}}>high</option>
+        </select>
+      </label>
+      <label>Hear timeout (s)<input name="hearTimeoutSeconds" type="number" min="1" max="120" value="{{.Cfg.V2.HearTimeoutSeconds}}"></label>
+    </div>
+    <label>Hear max tokens<input name="hearMaxTokens" type="number" min="1" max="4096" value="{{if ne .Cfg.V2.HearMaxTokens 0}}{{.Cfg.V2.HearMaxTokens}}{{end}}"></label>
+    <p class="hint">Bounds how long the tool model may think. Blank max tokens keeps the current setting; the default is off.</p>
     <label>Answer instructions<textarea name="instructions">{{.Cfg.Instructions}}</textarea></label>
     <p class="hint">Sent to the tool model with CORE. An empty box sends nothing extra.</p>
   </section>
